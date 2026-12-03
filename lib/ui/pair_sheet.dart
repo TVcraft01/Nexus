@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:flutter/cupertino.dart'
     show CupertinoPageRoute, CupertinoTextField;
 import 'package:flutter/foundation.dart'
-    show TargetPlatform, defaultTargetPlatform;
+    show TargetPlatform, defaultTargetPlatform, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
     show Clipboard, ClipboardData, HapticFeedback;
@@ -64,6 +64,25 @@ class _NearbyPick extends StatelessWidget {
     );
   }
 }
+
+/// What the sheet says when this device has no address to be reached at.
+///
+/// The one transport that needs no network at all is the offline QR handshake,
+/// and a person whose Wi-Fi is off needs to be told that before they conclude
+/// pairing is broken.
+const String kNexusNoNetworkHint =
+    'No network on this device — Wi-Fi and mobile data are off. A nearby '
+    'device cannot be reached, but offline QR pairing still works: open More '
+    'ways to connect → Pair without a network.';
+
+/// The key the no-network notice is drawn under, so a test finds it without
+/// matching the sentence word for word.
+const Key kNexusNoNetworkBanner = ValueKey<String>('pair-no-network');
+
+/// How the sheet reads this device's addresses. A test replaces it to stand on
+/// a phone with every radio off.
+@visibleForTesting
+Future<List<String>> Function()? debugPairSheetAddressProbe;
 
 /// Opens the pairing sheet. If [nearby] is given, the "Enter code" tab is
 /// pre-filled with that device's address and port.
@@ -142,6 +161,10 @@ class _PairSheetState extends State<_PairSheet> {
   bool _pairing = false;
   String? _error;
 
+  /// True when this device has no address to be reached at — every radio off,
+  /// or a network that has not handed one out yet.
+  bool _noNetwork = false;
+
   /// Camera scanning needs a real camera; the phone can scan, desktop types.
   bool get _canScan =>
       defaultTargetPlatform == TargetPlatform.android ||
@@ -193,10 +216,22 @@ class _PairSheetState extends State<_PairSheet> {
     // No artificial delay: a pending timer outlives widget tests (and the
     // sheet itself) and fails them on dispose.
     if (!mounted) return;
-    if (widget.mesh.qrShown?.address?.isNotEmpty == true) return;
-    final ips = await detectAllIpv4s();
-    if (!mounted || ips.isEmpty) return;
+    if (widget.mesh.qrShown?.address?.isNotEmpty == true) {
+      if (_noNetwork) setState(() => _noNetwork = false);
+      return;
+    }
+    final probe = debugPairSheetAddressProbe ?? detectAllIpv4s;
+    final ips = await probe();
+    if (!mounted) return;
+    if (ips.isEmpty) {
+      // No address at all: a QR can still be shown (offline pairing uses only
+      // the two screens), but nothing can dial this device, and the sheet says
+      // so instead of letting the other side time out.
+      if (!_noNetwork) setState(() => _noNetwork = true);
+      return;
+    }
     setState(() {
+      _noNetwork = false;
       _session = widget.mesh.beginQrPairing();
     });
   }
@@ -436,6 +471,38 @@ class _PairSheetState extends State<_PairSheet> {
       controller: widget.scroll,
       padding: const EdgeInsets.only(top: NexusSpace.sm, bottom: NexusSpace.lg),
       children: [
+        if (_noNetwork) ...[
+          Container(
+            key: kNexusNoNetworkBanner,
+            padding: const EdgeInsets.all(12),
+            margin: const EdgeInsets.only(bottom: NexusSpace.md),
+            decoration: BoxDecoration(
+              color: NexusColors.warn.withValues(alpha: 0.10),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: NexusColors.warn.withValues(alpha: 0.4),
+              ),
+            ),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.wifi_off_rounded,
+                  size: 18,
+                  color: NexusColors.warn,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    kNexusNoNetworkHint,
+                    style: NexusType.caption.copyWith(
+                      color: NexusColors.text,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         Text(
           nearby.isEmpty
               ? 'No devices nearby yet. Open Devices → Add device on the other '
@@ -657,7 +724,45 @@ class _PairSheetState extends State<_PairSheet> {
               label: const Text('Show a new code'),
             ),
           const SizedBox(height: 14),
+          _buildPairingNotice(context),
           _buildInboundRequests(context),
+        ],
+      ),
+    );
+  }
+
+  /// A pairing that did not finish, in the mesh's words.
+  ///
+  /// The half that exists is already undone by the time this draws; the notice
+  /// is what stops the user believing a pairing happened because they tapped
+  /// Allow.
+  Widget _buildPairingNotice(BuildContext context) {
+    final notice = widget.mesh.pairingNotice;
+    if (notice == null) return const SizedBox.shrink();
+    return Container(
+      key: const ValueKey<String>('pair-notice'),
+      padding: const EdgeInsets.all(12),
+      margin: const EdgeInsets.only(bottom: 8),
+      decoration: BoxDecoration(
+        color: NexusColors.warn.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: NexusColors.warn.withValues(alpha: 0.4)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            notice,
+            style: NexusType.caption.copyWith(color: NexusColors.text),
+          ),
+          const SizedBox(height: 6),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              onPressed: widget.mesh.clearPairingNotice,
+              child: const Text('Dismiss'),
+            ),
+          ),
         ],
       ),
     );
@@ -704,8 +809,10 @@ class _PairSheetState extends State<_PairSheet> {
                     Expanded(
                       child: FilledButton(
                         onPressed: () async {
+                          // By request, not by pid: two people scanning the
+                          // same code are two answers, not one shared row.
                           final ok = await widget.mesh.acceptQrPairing(
-                            req.pairingId,
+                            req.key,
                           );
                           if (!mounted) return;
                           setState(
@@ -720,8 +827,8 @@ class _PairSheetState extends State<_PairSheet> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: OutlinedButton(
-                        onPressed: () =>
-                            widget.mesh.rejectQrPairing(req.pairingId),
+                                                  onPressed: () =>
+                              widget.mesh.rejectQrPairing(req.key),
                         child: const Text('Deny'),
                       ),
                     ),

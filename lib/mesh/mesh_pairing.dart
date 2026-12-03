@@ -24,13 +24,51 @@ mixin _MeshPairing on _MeshBase {
   /// Single-use guard: pids already consumed (accepted, rejected, expired).
   final Set<String> _usedQrPids = {};
 
-  /// Inbound QR requests awaiting the shower's explicit tap (pid -> request).
+  /// How often a stranger may make this device do pairing work, and how long
+  /// they wait after spending the allowance.
+  ///
+  /// Every pairing frame costs key derivations before there is anything to
+  /// verify, so the budget is the only thing that stops a flood from anywhere
+  /// on the network. See [PairingAttemptLimiter].
+  final PairingAttemptLimiter _pairingLimits = PairingAttemptLimiter();
+
+  /// Pairing frames refused for rate — a number a test can read instead of
+  /// timing a socket.
+  int _pairingAttemptsRefused = 0;
+
+  @visibleForTesting
+  int get debugPairingAttemptsRefused => _pairingAttemptsRefused;
+
+  @visibleForTesting
+  PairingAttemptLimiter get debugPairingLimits => _pairingLimits;
+
+  /// A sentence for the user when a pairing did not finish and was undone, or
+  /// null. The pair sheet shows it; [clearPairingNotice] dismisses it.
+  String? pairingNotice;
+
+  /// Dismisses [pairingNotice] once the user has read it.
+  void clearPairingNotice() {
+    if (pairingNotice == null) return;
+    pairingNotice = null;
+    notifyListeners();
+  }
+
+  void _setPairingNotice(String notice) => pairingNotice = notice;
+
+  /// Inbound QR requests awaiting the shower's explicit tap, keyed by the
+  /// request's own id — not by pid, so two people scanning the same code are
+  /// two requests rather than one overwriting the other.
   final Map<String, QrInboundRequest> _qrInbound = {};
 
   /// Inbound QR requests, newest last. The pair sheet renders this.
+  ///
+  /// Also where a reserved accept that never received its socket is given up:
+  /// the sheet reads this every frame, and an accept that expired without a
+  /// request would otherwise leave the shower believing a pairing happened.
   List<QrInboundRequest> get pendingQrRequests {
     final now = DateTime.now().millisecondsSinceEpoch;
     _qrInbound.removeWhere((_, r) => now >= r.expiryMs);
+    _prunePendingAccepts(now);
     return _qrInbound.values.toList();
   }
 
@@ -43,6 +81,13 @@ mixin _MeshPairing on _MeshBase {
   /// [_rejectPairing].
   @override
   Future<void> _tryPairingFrame(Socket socket, String enc) async {
+    // The budget comes first: it costs one map lookup, and everything below
+    // costs a key derivation. A frame from an address that has spent its
+    // allowance is dropped before it can make this device do that work.
+    if (!_pairingLimits.admit(_sourceAddress(socket) ?? '')) {
+      _pairingAttemptsRefused++;
+      return;
+    }
     // v2 QR handshake first: the shown token's pid|nonce key. A scan only
     // ever stages a request for explicit accept — never pairs on receipt.
     final shown = qrShown;
@@ -70,7 +115,8 @@ mixin _MeshPairing on _MeshBase {
           jsonDecode(utf8.decode(spentClear)) as Map<String, dynamic>,
         );
         if (spentMsg.type == NexusMessage.pairRequest) {
-          debugPrint('NEXUS mesh: qr-request <- ${spentMsg.from} (pid spent)');
+          // No pid in the log: the pairing id is pairing material.
+          debugPrint('NEXUS mesh: qr-request replayed after use');
           await _rejectPairing(
             socket,
             spentKey,
@@ -101,7 +147,7 @@ mixin _MeshPairing on _MeshBase {
     }
     if (msg.type == NexusMessage.pairRequest) {
       if (!active) {
-        debugPrint('NEXUS mesh: pair-request <- ${msg.from} (code spent)');
+        debugPrint('NEXUS mesh: pair-request replayed after use');
         await _rejectPairing(
           socket,
           key,
@@ -111,7 +157,7 @@ mixin _MeshPairing on _MeshBase {
         );
         return;
       }
-      debugPrint('NEXUS mesh: pair-request <- ${msg.from} (code matched)');
+      debugPrint('NEXUS mesh: pair-request matched a shown code');
       await _handlePairRequest(msg, socket, provenByCode: true);
     }
   }
@@ -159,15 +205,14 @@ mixin _MeshPairing on _MeshBase {
       port: store.port,
     );
     qrShown = token;
-    debugPrint(
-      'NEXUS mesh: qr-shown pid=${token.pairingId} '
-      'code=${token.code} exp=${token.expiryMs}',
-    );
+    // No pid and no code here: both are pairing material, and a log line is a
+    // log line. The expiry is enough to tell a stale QR from a fresh one.
+    debugPrint('NEXUS mesh: qr-shown exp=${token.expiryMs}');
     // Audit-only, no save here: showing happens on the UI thread (and in
     // widget tests under a fake clock where real file I/O never lands),
     // so a fire-and-forget write could wedge the store chain that stop()
     // flushes. The event persists with the next save (accept/deny/pair).
-    store.logPairingEvent('qr-shown', 'pid=${token.pairingId}');
+    store.logPairingEvent('qr-shown');
     notifyListeners();
     return PairingSession(
       code: token.code,
@@ -195,30 +240,28 @@ mixin _MeshPairing on _MeshBase {
   /// Device A explicitly accepts an inbound QR request: the ONLY path that
   /// pairs from a QR scan. Marks the pid single-use, stores the peer,
   /// answers accept on the request socket's key, and audit-logs.
-  Future<bool> acceptQrPairing(String pid) async {
-    final req = _qrInbound[pid];
+  /// Accepts one staged request, named by its request id (a pairing id is
+  /// still understood, for a caller that only has that).
+  Future<bool> acceptQrPairing(String request) async {
+    _prunePendingAccepts(DateTime.now().millisecondsSinceEpoch);
+    final req = _requestFor(request);
     if (req == null || req.expired) {
-      _qrInbound.remove(pid);
+      if (req != null) _qrInbound.remove(req.key);
       return false;
     }
     final shown = qrShown;
-    if (shown == null || shown.pairingId != pid || shown.expired) {
+    if (shown == null || shown.pairingId != req.pairingId || shown.expired) {
       return false;
     }
-    final socket = _qrSockets[pid];
-    final msg = _qrMsgs[pid];
-    final key = _qrKeys[pid];
+    final socket = _qrSockets[req.key];
+    final msg = _qrMsgs[req.key];
+    final key = _qrKeys[req.key];
     if (socket != null && msg != null && key != null) {
-      _qrInbound.remove(pid);
-      _qrSockets.remove(pid);
-      _qrMsgs.remove(pid);
-      _qrKeys.remove(pid);
-      store.logPairingEvent('qr-accepted', 'pid=$pid');
-      await _completeQrAccept(msg, socket, shown, key);
-      return true;
+      store.logPairingEvent('qr-accepted');
+      return _completeQrAccept(msg, socket, shown, key, req.key);
     }
-    _markQrUsed(pid);
-    _qrInbound.remove(pid);
+    _markQrUsed(req.pairingId);
+    _qrInbound.remove(req.key);
     final secret = _qrSecret(shown);
     final peer = PairedDevice(
       id: req.fromDeviceLabel,
@@ -233,34 +276,92 @@ mixin _MeshPairing on _MeshBase {
     // completes the moment it arrives (see _handleQrRequest). Notify first
     // so the sheet redraws spent state on the next frame. No save here
     // (same reason as beginQrPairing): the accept persists when the socket
-    // lands in _completeQrAccept.
-    _pendingQrAccept[pid] = peer;
-    store.logPairingEvent('qr-accepted', 'pid=$pid');
+    // lands in _completeQrAccept. The reservation expires with the token, and
+    // then it is withdrawn rather than left as a half pairing.
+    _pendingQrAccept[req.key] = _PendingAccept(
+      peer,
+      shown.pairingId,
+      shown.expiryMs,
+    );
+    store.logPairingEvent('qr-accepted');
     notifyListeners();
     return true;
   }
 
+  /// The staged request [request] names, by request id or by pairing id.
+  QrInboundRequest? _requestFor(String request) {
+    final direct = _qrInbound[request];
+    if (direct != null) return direct;
+    for (final req in _qrInbound.values) {
+      if (req.pairingId == request) return req;
+    }
+    return null;
+  }
+
   /// Device A explicitly denies an inbound QR request. Single-use: the pid
   /// can never pair afterwards.
-  Future<void> rejectQrPairing(String pid, [String reason = 'Denied']) async {
-    _markQrUsed(pid);
-    _qrInbound.remove(pid);
-    _pendingQrAccept.remove(pid);
-    final socket = _qrSockets.remove(pid);
-    final msg = _qrMsgs.remove(pid);
-    final key = _qrKeys.remove(pid);
+  Future<void> rejectQrPairing(
+    String request, [
+    String reason = 'Denied',
+  ]) async {
+    final req = _requestFor(request);
+    final requestId = req?.key ?? request;
+    final pid = req?.pairingId;
+    if (pid != null) _markQrUsed(pid);
+    _qrInbound.remove(requestId);
+    _pendingQrAccept.remove(requestId);
+    final socket = _qrSockets.remove(requestId);
+    final msg = _qrMsgs.remove(requestId);
+    final key = _qrKeys.remove(requestId);
     if (socket != null && msg != null && key != null) {
       await _rejectPairing(socket, key, msg.from, reason);
     }
-    store.logPairingEvent('qr-denied', 'pid=$pid $reason');
+    store.logPairingEvent('qr-denied', redactPairingDetail(reason));
     notifyListeners();
   }
 
-  /// Pids the shower accepted but whose request socket has not arrived yet.
-  final Map<String, PairedDevice> _pendingQrAccept = {};
+  /// An accept whose request socket has not arrived yet. Expires with the
+  /// token: past that, the reservation is withdrawn and the user is told.
+  final Map<String, _PendingAccept> _pendingQrAccept = {};
 
-  /// Live inbound QR request sockets, kept so the explicit Allow tap can
-  /// answer on the same connection the scanner is waiting on.
+  /// Withdraws a reserved accept that outlived its chance, with a sentence
+  /// instead of a pairing that never completes. Reads then mutates: the sheet
+  /// calls this from `pendingQrRequests`, so it must not notify.
+  void _prunePendingAccepts(int nowMs) {
+    final expired = <String>[];
+    for (final entry in _pendingQrAccept.entries) {
+      if (nowMs >= entry.value.expiryMs) expired.add(entry.key);
+    }
+    for (final requestId in expired) {
+      _pendingQrAccept.remove(requestId);
+      _audit('qr-accept-expired', '');
+      _setPairingNotice(
+        'The other device never finished pairing, so this one undid its half. '
+        'Nothing is paired — show a fresh code and try again.',
+      );
+    }
+  }
+
+  /// Expires every reserved accept as if its token had run out. A test names
+  /// the moment instead of waiting two minutes for one.
+  @visibleForTesting
+  void debugExpirePendingAccepts() =>
+      _prunePendingAccepts(DateTime.now().millisecondsSinceEpoch + 600000);
+
+  /// Removes and answers the reservation that belongs to [from] on [pid].
+  _PendingAccept? _takePendingAccept(String pid, String from) {
+    for (final entry in _pendingQrAccept.entries.toList()) {
+      final pending = entry.value;
+      if (pending.pairingId == pid && pending.peer.id == from) {
+        _pendingQrAccept.remove(entry.key);
+        return pending;
+      }
+    }
+    return null;
+  }
+
+  /// Live inbound QR request sockets, keyed by request id, kept so the explicit
+  /// Allow tap can answer on the same connection the scanner waits on.
   final Map<String, Socket> _qrSockets = {};
   final Map<String, NexusMessage> _qrMsgs = {};
   final Map<String, Uint8List> _qrKeys = {};
@@ -273,7 +374,7 @@ mixin _MeshPairing on _MeshBase {
   /// async zone. Production always stages via [_handleQrRequest].
   @visibleForTesting
   void stageInboundQrForTest(QrInboundRequest req) {
-    _qrInbound[req.pairingId] = req;
+    _qrInbound[req.key] = req;
     notifyListeners();
   }
 
@@ -281,12 +382,14 @@ mixin _MeshPairing on _MeshBase {
   /// audit-logs. Revoking an unknown id is a no-op that still logs.
   Future<void> revokePairing(String id) async {
     await forgetDevice(id);
-    store.logPairingEvent('revoked', 'id=$id');
+    store.logPairingEvent('revoked');
     await store.save();
   }
 
   void _audit(String event, [String detail = '']) {
-    store.logPairingEvent(event, detail);
+    // Redacted centrally: an event that grows a pid or a code at its call site
+    // still cannot write one down.
+    store.logPairingEvent(event, redactPairingDetail(detail));
     unawaited(store.save());
   }
 
@@ -347,9 +450,7 @@ mixin _MeshPairing on _MeshBase {
     QrPairingToken shown,
     Uint8List key,
   ) async {
-    debugPrint(
-      'NEXUS mesh: qr-request raw from=${msg.from} pid=${shown.pairingId}',
-    );
+    debugPrint('NEXUS mesh: qr-request raw from=${msg.from}');
     if (!store.pairingEnabled) {
       debugPrint('NEXUS mesh: qr-request refused (pairing off)');
       await _rejectPairing(
@@ -368,6 +469,9 @@ mixin _MeshPairing on _MeshBase {
       return;
     }
     final peerPort = (payload['port'] as num?)?.toInt() ?? store.port;
+    // A request id of its own: two people can scan the same QR, and the second
+    // one must be a second row rather than an overwrite of the first.
+    final requestId = _newId();
     final req = QrInboundRequest(
       pairingId: shown.pairingId,
       fromDeviceLabel: msg.from,
@@ -375,40 +479,110 @@ mixin _MeshPairing on _MeshBase {
       expiryMs: shown.expiryMs,
       address: socket.remoteAddress.address,
       port: peerPort,
+      requestId: requestId,
     );
-    _qrInbound[shown.pairingId] = req;
-    _qrSockets[shown.pairingId] = socket;
-    _qrMsgs[shown.pairingId] = msg;
-    _qrKeys[shown.pairingId] = key;
-    _audit('qr-request-got', 'pid=${shown.pairingId} from=${msg.from}');
-    debugPrint(
-      'NEXUS mesh: qr-request staged pid=${shown.pairingId} '
-      'code=${shown.code} awaiting-confirm',
-    );
+    _qrInbound[requestId] = req;
+    _qrSockets[requestId] = socket;
+    _qrMsgs[requestId] = msg;
+    _qrKeys[requestId] = key;
+    _audit('qr-request-got');
+    debugPrint('NEXUS mesh: qr-request staged awaiting-confirm');
     // If A already tapped Allow before the socket arrived, complete now.
-    final pre = _pendingQrAccept.remove(shown.pairingId);
+    final pre = _takePendingAccept(shown.pairingId, msg.from);
     if (pre != null) {
-      await _completeQrAccept(msg, socket, shown, key);
+      await _completeQrAccept(msg, socket, shown, key, requestId);
       return;
     }
     notifyListeners();
+  }
+
+  /// Sends one frame on a pairing socket, answering whether it went out.
+  ///
+  /// The answer is what a pairing is allowed to depend on: a peer that never
+  /// receives the accept has paired with nobody, and this side must not keep a
+  /// record that says otherwise.
+  Future<bool> _sendPairFrame(
+    Socket socket,
+    NexusMessage msg,
+    Uint8List key,
+  ) async {
+    try {
+      final enc = await encryptToB64(encodeJson(msg.toJson()), key);
+      socket.add(FrameDecoder.encodeFrame(encodeJson({'enc': enc})));
+      await socket.flush();
+      return true;
+    } catch (_) {
+      _dropSocket(socket);
+      return false;
+    }
+  }
+
+  /// Undoes this device's half of a pairing that could not be completed, and
+  /// says so. Both sides store, or neither does.
+  Future<void> _rollbackPairing(PairedDevice peer, String why) async {
+    _paired.remove(peer.id);
+    _forgetSessionKey(peer.id);
+    _controlKeys.remove(peer.id);
+    _peerVersions.remove(peer.id);
+    _verified.remove(peer.id);
+    _lastSeen.remove(peer.id);
+    _nearby.remove(peer.id);
+    store.removePaired(peer.id);
+    await store.save();
+    _setPairingNotice(
+      'Pairing did not finish ($why), so nothing was paired here. Show a '
+      'fresh code and try again.',
+    );
+    _audit('pairing-rolled-back');
+    // Nothing about the failure is safe to name in a log: it is a peer id at
+    // best, and this is the path where something already went wrong.
+    debugPrint('NEXUS mesh: pairing rolled back');
+    notifyListeners();
+  }
+
+  /// Rejects every other pending request for [pid] once one of them has been
+  /// accepted: the code is single-use, and the others were waiting on a code
+  /// that can no longer pair them.
+  void _rejectOtherRequests(String pid, String accepted) {
+    for (final req in _qrInbound.values.toList()) {
+      if (req.pairingId != pid || req.key == accepted) continue;
+      final requestId = req.key;
+      final socket = _qrSockets.remove(requestId);
+      final msg = _qrMsgs.remove(requestId);
+      final key = _qrKeys.remove(requestId);
+      _qrInbound.remove(requestId);
+      _pendingQrAccept.remove(requestId);
+      if (socket != null && msg != null && key != null) {
+        unawaited(
+          _rejectPairing(
+            socket,
+            key,
+            msg.from,
+            'That QR was already used. Show a fresh code and try again.',
+          ),
+        );
+      }
+    }
   }
 
   /// Completes an accepted QR pairing on the request socket: stores the peer
   /// and answers accept on the same key. Only called from [_tryPairingFrame]
   /// after [acceptQrPairing] (explicit tap) — or immediately when the tap
   /// raced ahead of the socket.
-  Future<void> _completeQrAccept(
+  Future<bool> _completeQrAccept(
     NexusMessage msg,
     Socket socket,
     QrPairingToken shown,
     Uint8List key,
+    String requestId,
   ) async {
     _markQrUsed(shown.pairingId);
-    _qrInbound.remove(shown.pairingId);
-    _qrSockets.remove(shown.pairingId);
-    _qrMsgs.remove(shown.pairingId);
-    _qrKeys.remove(shown.pairingId);
+    _qrInbound.remove(requestId);
+    _qrSockets.remove(requestId);
+    _qrMsgs.remove(requestId);
+    _qrKeys.remove(requestId);
+    // The code is spent on this accept; anyone else waiting on it is answered.
+    _rejectOtherRequests(shown.pairingId, requestId);
     final payload = msg.payload;
     final name = (payload['name'] as String?) ?? 'Paired device';
     final platform = (payload['platform'] as String?) ?? 'other';
@@ -429,8 +603,8 @@ mixin _MeshPairing on _MeshBase {
     await store.save();
     qrShown = null;
     _noteSeen(peer.id, verified: true);
-    _audit('paired', 'pid=${shown.pairingId} peer=${peer.id}');
-    debugPrint('NEXUS mesh: qr-accept -> ${peer.id} pid=${shown.pairingId}');
+    _audit('paired');
+    debugPrint('NEXUS mesh: qr-accept');
     final reply = NexusMessage(
       type: NexusMessage.pairAccept,
       from: identity.id,
@@ -444,14 +618,14 @@ mixin _MeshPairing on _MeshBase {
       id: _newId(),
       ts: DateTime.now().millisecondsSinceEpoch,
     );
-    try {
-      final enc = await encryptToB64(encodeJson(reply.toJson()), key);
-      socket.add(FrameDecoder.encodeFrame(encodeJson({'enc': enc})));
-      await socket.flush();
-    } catch (_) {
-      _dropSocket(socket);
+    // Both sides or neither: a scanner that never gets this frame has stored
+    // nothing and is still waiting, so this side must not keep the peer.
+    if (!await _sendPairFrame(socket, reply, key)) {
+      await _rollbackPairing(peer, 'the other device stopped answering');
+      return false;
     }
     notifyListeners();
+    return true;
   }
 
   /// The other side: verify the pairing request and accept it.
@@ -467,10 +641,6 @@ mixin _MeshPairing on _MeshBase {
       debugPrint('NEXUS mesh: refused unproven pair-request <- ${msg.from}');
       return;
     }
-    if (!store.pairingEnabled) {
-      debugPrint('NEXUS mesh: pair-request refused (pairing off)');
-      return;
-    }
     if (!pendingCodeActive) {
       // We should not even be able to decrypt without a pending code, but
       // guard anyway.
@@ -478,6 +648,19 @@ mixin _MeshPairing on _MeshBase {
     }
     final code = pendingCode!;
     final key = await derivePairingKey(code);
+    if (!store.pairingEnabled) {
+      // Silence here is a scanner waiting twelve seconds for an answer that
+      // never comes. The code decrypted, so this device has the key and can
+      // say the one true thing: pairing is off.
+      debugPrint('NEXUS mesh: pair-request refused (pairing off)');
+      await _rejectPairing(
+        socket,
+        key,
+        msg.from,
+        'Pairing is off on this device.',
+      );
+      return;
+    }
     final payload = msg.payload;
     final name = (payload['name'] as String?) ?? 'Unknown device';
     final platform = (payload['platform'] as String?) ?? 'other';
@@ -505,7 +688,7 @@ mixin _MeshPairing on _MeshBase {
     pendingCode = null;
     pendingCodeExpiry = null;
     _noteSeen(peer.id, verified: true);
-    _audit('paired', 'code peer=${peer.id}');
+    _audit('paired');
 
     // Reply on the same socket, encrypted with the same code-derived key.
     final reply = NexusMessage(
@@ -520,12 +703,11 @@ mixin _MeshPairing on _MeshBase {
       id: _newId(),
       ts: DateTime.now().millisecondsSinceEpoch,
     );
-    try {
-      final enc = await encryptToB64(encodeJson(reply.toJson()), key);
-      socket.add(FrameDecoder.encodeFrame(encodeJson({'enc': enc})));
-      await socket.flush();
-    } catch (_) {
-      _dropSocket(socket);
+    // The scanner only stores its half after reading this frame; if it never
+    // leaves, this half must not stay either.
+    if (!await _sendPairFrame(socket, reply, key)) {
+      await _rollbackPairing(peer, 'the other device stopped answering');
+      return;
     }
     notifyListeners();
   }
@@ -584,7 +766,7 @@ mixin _MeshPairing on _MeshBase {
       );
     }
     if (token.expired) {
-      _audit('qr-expired', 'pid=${token.pairingId}');
+      _audit('qr-expired');
       return PairResult.failure(
         'That QR expired. Ask the other device to show a fresh code.',
       );
@@ -622,15 +804,12 @@ mixin _MeshPairing on _MeshBase {
       );
     }
     if (token.expired) {
-      _audit('qr-expired', 'pid=${token.pairingId}');
+      _audit('qr-expired');
       return PairResult.failure(
         'That QR expired. Ask the other device to show a fresh code.',
       );
     }
-    debugPrint(
-      'NEXUS mesh: qr-request -> $address:${token.port} '
-      'pid=${token.pairingId} code=${token.code}',
-    );
+    debugPrint('NEXUS mesh: qr-request -> $address:${token.port}');
     final key = await derivePairingKey(MeshService.qrSecretFor(token));
     Socket socket;
     try {
@@ -674,7 +853,7 @@ mixin _MeshPairing on _MeshBase {
     final decoder = FrameDecoder();
     final timeout = Timer(const Duration(seconds: 12), () {
       if (!completer.isCompleted) {
-        _audit('qr-request-sent', 'pid=${token.pairingId} (awaiting confirm)');
+        _audit('qr-request-sent');
         completer.complete(
           PairResult.failure(
             'Request sent — waiting for the other device to tap Allow (code ${token.code}).',
@@ -697,9 +876,7 @@ mixin _MeshPairing on _MeshBase {
             jsonDecode(utf8.decode(clear)) as Map<String, dynamic>,
           );
           if (msg.type == NexusMessage.pairAccept) {
-            debugPrint(
-              'NEXUS mesh: qr-accept <- ${msg.from} pid=${token.pairingId}',
-            );
+            debugPrint('NEXUS mesh: qr-accept <- ${msg.from}');
             if (!completer.isCompleted) {
               _paired[msg.from] = PairedDevice(
                 id: msg.from,
@@ -714,13 +891,13 @@ mixin _MeshPairing on _MeshBase {
               store.upsertPaired(_paired[msg.from]!.toJson());
               await store.save();
               _noteSeen(msg.from, verified: true);
-              _audit('paired', 'pid=${token.pairingId} peer=${msg.from}');
+              _audit('paired');
               completer.complete(PairResult.ok(_paired[msg.from]!.name));
             }
             return;
           } else if (msg.type == NexusMessage.pairReject) {
             if (!completer.isCompleted) {
-              _audit('qr-denied', 'pid=${token.pairingId}');
+              _audit('qr-denied');
               completer.complete(
                 PairResult.failure(
                   (msg.payload['reason'] as String?) ??
@@ -940,7 +1117,10 @@ mixin _MeshPairing on _MeshBase {
     final result = await completer.future;
     timeout.cancel();
     socket.destroy();
-    debugPrint('NEXUS mesh: pairWith -> ${result.ok ? 'ok' : result.error}');
+    debugPrint(
+      'NEXUS mesh: pairWith -> '
+      '${result.ok ? 'ok' : redactPairingDetail(result.error ?? 'failed')}',
+    );
     notifyListeners();
     return result;
   }
@@ -983,4 +1163,14 @@ mixin _MeshPairing on _MeshBase {
     await store.save();
     notifyListeners();
   }
+}
+
+/// An accept the shower tapped before the request's socket arrived, held so the
+/// request completes on arrival and withdrawn when the token expires.
+class _PendingAccept {
+  const _PendingAccept(this.peer, this.pairingId, this.expiryMs);
+
+  final PairedDevice peer;
+  final String pairingId;
+  final int expiryMs;
 }

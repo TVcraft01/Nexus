@@ -2,7 +2,7 @@
 <!--
   Android Auto Backup rules for API < 31 (android:fullBackupContent).
 
-  Two things must never leave this phone in a backup:
+  Nothing that is a pairing secret may leave this phone in a backup:
 
     file      nexus/state.json
       The app's own JSON store, which holds pairing secrets, remembered facts
@@ -20,10 +20,19 @@
       The namespace's wrapped key file (see flutter_secure_storage's
       FlutterSecureStorageConfig.getEffectiveKeyStoragePrefsName).
 
+    sharedpref  FlutterSharedPreferences.xml
+      Every ordinary preference the app writes. It used to carry the
+      `pair_transfer_token` and the `paired_devices` list (with each peer's
+      token in it); both now live in the secure store, and the whole file is
+      excluded anyway so a value added by a later build cannot leak by default.
+      A backup of this file is worth nothing exact and costs a copy of whatever
+      happens to be in it.
+
   data_extraction_rules.xml carries the same excludes for API 31+.
 -->
 <full-backup-content>
     <exclude domain="file" path="nexus/state.json" />
     <exclude domain="sharedpref" path="nexus.xml" />
     <exclude domain="sharedpref" path="FlutterSecureKeyStorage:nexus.xml" />
+    <exclude domain="sharedpref" path="FlutterSharedPreferences.xml" />
 </full-backup-content>

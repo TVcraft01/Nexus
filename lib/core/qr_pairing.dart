@@ -249,6 +249,15 @@ class QrInboundRequest {
   final String address;
   final int port;
 
+  /// This request's own id, unique per arrival.
+  ///
+  /// The shower's pending list is keyed by it rather than by [pairingId]: two
+  /// people can scan the same QR at the same time, and one request replacing
+  /// the other is exactly how a pairing half-happens. Empty on a request built
+  /// by a test that does not care about that, in which case [key] falls back to
+  /// [pairingId].
+  final String requestId;
+
   const QrInboundRequest({
     required this.pairingId,
     required this.fromDeviceLabel,
@@ -256,7 +265,12 @@ class QrInboundRequest {
     required this.expiryMs,
     required this.address,
     required this.port,
+    this.requestId = '',
   });
+
+  /// The map key for this request: never empty, and unique unless a test built
+  /// two requests with the same [pairingId] and no [requestId].
+  String get key => requestId.isEmpty ? pairingId : requestId;
 
   bool get expired =>
       DateTime.now().millisecondsSinceEpoch >= expiryMs;
