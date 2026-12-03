@@ -45,6 +45,7 @@ import '../core/pair_invite.dart' show PairIdentity;
 import '../core/pair_token.dart' show PairToken;
 import '../core/paired_devices.dart' show PairedDevice, PairedDevices;
 import '../core/store.dart' show ControlPath;
+import 'signed_control_peers.dart' show SignedControlPeers;
 
 /// The port the listener answers on, and the one a pairing code advertises.
 ///
@@ -391,14 +392,14 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
   /// moment the clock window closes. See [_rememberControlNonce].
   final Map<String, DateTime> _controlNonces = <String, DateTime>{};
 
-  /// Senders that have proved the transfer token at least once this process.
+  /// Senders that have proved a signature, kept across restarts by
+  /// [SignedControlPeers].
   ///
-  /// Once a device has shown it can sign, it never gets the unsigned path
-  /// again: otherwise an attacker who can strip a header would get the weaker
-  /// branch for a peer that had already demonstrated the stronger one. The set
-  /// is per process on purpose — a restart forgets, and the badge is what the
-  /// user sees either way.
-  final Set<String> _signingPeers = <String>{};
+  /// This is the rule that has to outlive the process: a device that has shown
+  /// it can sign never gets an unsigned request accepted again, on this run or
+  /// the next one. Memory alone lost that at every restart, which is exactly
+  /// when an attacker would try the weaker branch.
+  final SignedControlPeers _signers = SignedControlPeers.instance;
 
   /// How the control endpoints find the name this shell stores for a paired
   /// device — and therefore whether the sender is paired at all.
@@ -1095,13 +1096,14 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
   ///   and the nonce is fresh.
   /// - **unverified** — no signature, but the sender is a device this shell has
   ///   paired. That is the legacy case: a build that predates signing, or a
-  ///   peer whose only secret travelled one way. It is metered, because the day
-  ///   this stops happening is the day the path can be deleted. The name shown
-  ///   is the one this shell stores for it, never the claimed one, so a forged
-  ///   `x-nexus-name` has nowhere to surface.
-  /// - **refused** — everything else. A deliberately signed request that does
-  ///   not verify is never downgraded to the unverified path: a device that has
-  ///   signed once is locked to signing for the life of the process.
+  ///   peer whose only secret travelled one way. **No longer accepted.** An id
+  ///   is a header the caller writes, so "a device this shell knows" was a
+  ///   claim from anything on the network, and the unsigned branch is gone:
+  ///   every control request must sign, on every path.
+  /// - **refused** — everything else, including every unsigned request. A
+  ///   deliberately signed request that does not verify is never downgraded to
+  ///   the unverified path, and a device that has signed once is locked to
+  ///   signing for good (see [SignedControlPeers]).
   ///
   /// On a fresh install with no token of its own there is nothing to verify
   /// against, so every signed request is refused — and an unsigned one from a
@@ -1171,7 +1173,7 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
       if (!_rememberControlNonce(senderId, nonce)) {
         return const _ControlGate.refused();
       }
-      _signingPeers.add(senderId);
+      await _signers.add(senderId);
       final String? stored = _storedNameOf(senderId);
       return _ControlGate(
         verified: true,
@@ -1181,18 +1183,14 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
       );
     }
 
-    // No signature at all. A peer that has proved the token before is not
-    // allowed back onto this path — that is the downgrade.
-    if (_signingPeers.contains(senderId)) {
-      return const _ControlGate.refused();
+    // No signature at all. Refused, even for a device this shell knows: the
+    // device id is a header the caller writes, so accepting it was accepting a
+    // claim from anything on the network that had ever seen a pairing. The id
+    // being known is not proof that this request came from that device.
+    if (await _signers.contains(senderId)) {
+      debugPrint('CONTROL: unsigned request from a signing peer, refused');
     }
-    final String? stored = _storedNameOf(senderId);
-    if (stored == null) return const _ControlGate.refused();
-    return _ControlGate(
-      verified: false,
-      path: ControlPath.unsigned,
-      name: stored,
-    );
+    return const _ControlGate.refused();
   }
 
   /// The per-pair control key [id] may sign with, or null when the mesh has no

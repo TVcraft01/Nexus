@@ -355,25 +355,22 @@ void main() {
       expect(status, HttpStatus.unauthorized);
     });
 
-    test('an unsigned ping from a paired device shows our name, badged', () async {
+    test('an unsigned ping from a paired device is refused', () async {
+      // The case the old rule accepted: the id in the header is a device this
+      // shell knows. The id is still only a header, so the request has to prove
+      // itself or be refused.
       final _Peer known = await receiverKnowing('Kitchen tablet');
-      final Future<NexusPing> arriving = known.service.pings.first;
 
       final int status = await _post(
         known.port,
         kNexusPingPath,
         headers: <String, String>{
           kHeaderDevice: senderId,
-          // The claimed name is the attack the badge does not have to stop:
-          // it never reaches the screen.
           kHeaderName: 'Your bank',
         },
       );
 
-      expect(status, HttpStatus.ok);
-      final NexusPing ping = await arriving.timeout(const Duration(seconds: 2));
-      expect(ping.verified, isFalse);
-      expect(ping.deviceName, 'Kitchen tablet');
+      expect(status, HttpStatus.unauthorized);
     });
 
     test('a device that signed once cannot fall back to unsigned', () async {
@@ -470,13 +467,12 @@ void main() {
       );
     });
 
-    test('a fresh install with no token accepts unsigned, refuses signed', () async {
-      // Nothing to verify against yet: a signed request is a claim this build
-      // cannot check, so it is refused — while an unsigned one from a device
-      // the shell knows is shown, badged.
+    test('a fresh install with no token refuses unsigned and signed alike', () async {
+      // Nothing to verify against is not a reason to trust a claim: an
+      // unsigned request is refused because it proves nothing, and a signed one
+      // is refused because this build cannot check it.
       final _Peer fresh = await receiverKnowing('Kitchen tablet', emptyToken: true);
       expect(fresh.service.token, isEmpty);
-      final Future<NexusPing> arriving = fresh.service.pings.first;
 
       expect(
         await _post(
@@ -487,10 +483,8 @@ void main() {
             kHeaderName: 'Kitchen tablet',
           },
         ),
-        HttpStatus.ok,
+        HttpStatus.unauthorized,
       );
-      final NexusPing ping = await arriving.timeout(const Duration(seconds: 2));
-      expect(ping.verified, isFalse);
 
       final int ts = DateTime.now().millisecondsSinceEpoch;
       expect(

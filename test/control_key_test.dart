@@ -292,19 +292,24 @@ void main() {
       expect(ping.verified, isTrue);
     });
 
-    test('a sender with no key in the row and no mesh key goes unsigned', () async {
+    test('a sender with no key in the row and no mesh key is refused', () async {
+      // The old legacy path accepted an unsigned request from a device this
+      // shell knows. The id is a header the caller writes, so knowing it proved
+      // nothing: the request is refused rather than badged.
       final _Link receiver = await knowing(null);
       final _Link sender = await _link();
       addTearDown(sender.dispose);
 
-      final Future<NexusPing> arriving = receiver.service.pings.first;
-      await sender.service.ping(receiver.row());
+      final List<NexusPing> seen = <NexusPing>[];
+      receiver.service.pings.listen(seen.add);
 
-      final NexusPing ping = await arriving.timeout(
-        const Duration(seconds: 2),
+      final NexusRequestResult result = await sender.service.ping(
+        receiver.row(),
       );
-      expect(ping.verified, isFalse, reason: 'this is the legacy path');
-      expect(ping.deviceName, 'Kitchen tablet');
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+
+      expect(result.ok, isFalse);
+      expect(seen, isEmpty);
     });
 
     test('a build from before this pass is still understood', () async {
@@ -463,13 +468,7 @@ void main() {
       );
     });
 
-    test('an accepted unsigned ping is metered with the peer version', () async {
-      final List<String> lines = <String>[];
-      debugPrint = (String? message, {int? wrapWidth}) {
-        lines.add(message ?? '');
-      };
-      addTearDown(() => debugPrint = debugPrintThrottled);
-
+    test('an unsigned ping is refused and metered on no path', () async {
       final _Link receiver = await knowing(null);
       receiver.service.peerVersionLookup = (String id) =>
           id == _me ? '1.0.4' : null;
@@ -484,16 +483,13 @@ void main() {
         kHeaderName: 'Your bank',
       });
 
-      expect(status, HttpStatus.ok);
+      expect(status, HttpStatus.unauthorized);
       await Future<void>.delayed(const Duration(milliseconds: 100));
-      expect(
-        lines.where((String l) => l.startsWith('control: unsigned from')),
-        <String>['control: unsigned from Kitchen tablet 1.0.4'],
-      );
-      expect(metered, <String>['unsigned|$_me|Kitchen tablet|1.0.4']);
+      // Refused requests are not acceptances, so the meter must not move.
+      expect(metered, isEmpty);
     });
 
-    test('a peer that never announced a version is metered as unknown', () async {
+    test('an unsigned ping is never printed as an acceptance', () async {
       final List<String> lines = <String>[];
       debugPrint = (String? message, {int? wrapWidth}) {
         lines.add(message ?? '');
@@ -511,7 +507,7 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(
         lines.where((String l) => l.startsWith('control: unsigned from')),
-        <String>['control: unsigned from Kitchen tablet unknown'],
+        isEmpty,
       );
     });
 

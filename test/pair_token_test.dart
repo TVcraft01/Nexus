@@ -8,15 +8,25 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus/core/pair_invite.dart';
 import 'package:nexus/core/pair_token.dart';
 import 'package:nexus/core/paired_devices.dart';
+import 'package:nexus/core/secret_store.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  late MemorySecretStore secrets;
+
   setUp(() {
+    // The token belongs in the platform secret store now; a test stands in an
+    // in-memory one so the value is observable without a plugin.
+    secrets = MemorySecretStore();
+    debugSecretStore = secrets;
     SharedPreferences.setMockInitialValues(<String, Object>{});
     PairToken.debugReset();
   });
 
-  tearDown(PairToken.debugReset);
+  tearDown(() {
+    PairToken.debugReset();
+    debugSecretStore = null;
+  });
 
   test('is long, url-safe, and stays the same across reads', () async {
     final String first = await PairToken.current();
@@ -33,6 +43,7 @@ void main() {
 
   test('a fresh install gets a fresh token', () async {
     final String first = await PairToken.current();
+    secrets.values.clear();
     SharedPreferences.setMockInitialValues(<String, Object>{});
     PairToken.debugReset();
     final String second = await PairToken.current();
