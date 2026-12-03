@@ -16,6 +16,10 @@ const _excluded = <String, String>{
   'nexus/state.json': 'file',
   'nexus.xml': 'sharedpref',
   'FlutterSecureKeyStorage:nexus.xml': 'sharedpref',
+  // Every ordinary preference. It used to hold the pairing token and the
+  // paired list (with each peer's token), and excluding the file means a
+  // value added by a later build cannot leak by default.
+  'FlutterSharedPreferences.xml': 'sharedpref',
 };
 
 void main() {
@@ -82,6 +86,25 @@ void main() {
       source,
       contains("storageKey = 'nexus.identity.v1'"),
       reason: 'versioned key, so a v2 can never misread v1 bytes',
+    );
+  });
+
+  test('the pairing secrets use that namespace and a versioned key', () async {
+    final source = await File('lib/core/secret_store.dart').readAsString();
+    expect(source, contains("namespace = 'nexus'"));
+    expect(source, contains('storageNamespace: namespace'));
+
+    final token = await File('lib/core/pair_token.dart').readAsString();
+    expect(
+      token,
+      contains("kPairTokenKey = 'nexus.pairing.transfer.v1'"),
+      reason: 'the token is in the secure store, not in preferences',
+    );
+    final devices = await File('lib/core/paired_devices.dart').readAsString();
+    expect(
+      devices,
+      contains("key = 'nexus.pairing.devices.v1'"),
+      reason: 'peer tokens moved with it',
     );
   });
 }

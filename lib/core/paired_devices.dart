@@ -22,6 +22,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'identity.dart';
 import 'pair_invite.dart';
+import 'secret_store.dart';
 
 /// One device in the paired list.
 class PairedDevice {
@@ -232,8 +233,9 @@ class MemoryPairedDevicesStore implements PairedDevicesStore {
   }
 }
 
-/// SharedPreferences-backed store used in production: one JSON list under one
-/// key, which is the whole of what a pairing record needs.
+/// SharedPreferences-backed store, kept for the one job it still has: reading
+/// the list a build before the secret-store move wrote, so the migration has a
+/// source. New writes never land here — see [SecurePairedDevicesStore].
 class SharedPrefsPairedDevicesStore implements PairedDevicesStore {
   /// The key the list is stored under.
   static const String key = 'paired_devices';
@@ -278,6 +280,90 @@ class SharedPrefsPairedDevicesStore implements PairedDevicesStore {
       key,
       jsonEncode(devices.map((PairedDevice d) => d.toJson()).toList()),
     );
+  }
+
+  /// Deletes the stored list. Called once, by the migration into the secure
+  /// store, so the peer tokens stop existing in the backed-up preference file.
+  Future<void> removeStored() async {
+    final SharedPreferences? prefs = await _instance();
+    if (prefs == null) return;
+    await prefs.remove(key);
+  }
+}
+
+/// The production store: the paired list in the platform secret store.
+///
+/// A pairing record carries [PairedDevice.code], the peer's transfer token, and
+/// a token in SharedPreferences is a token in Android's cloud backup. The list
+/// is one JSON blob under one key, which is the whole of what a pairing record
+/// needs — this is only the same blob somewhere it cannot be backed up.
+///
+/// The first read moves a list written by an older build out of preferences and
+/// deletes the old copy. Running it twice is a no-op: the secure copy answers,
+/// and the preference is already gone.
+class SecurePairedDevicesStore implements PairedDevicesStore {
+  /// The key the list is stored under in the secret store.
+  static const String key = 'nexus.pairing.devices.v1';
+
+  SecurePairedDevicesStore({
+    SecretStore? secrets,
+    PairedDevicesStore? legacy,
+  }) : _secrets = secrets ?? secretStore,
+       _legacy = legacy ?? SharedPrefsPairedDevicesStore();
+
+  final SecretStore _secrets;
+  final PairedDevicesStore _legacy;
+
+  static List<PairedDevice>? _decode(String? raw) {
+    if (raw == null) return null;
+    Object? decoded;
+    try {
+      decoded = jsonDecode(raw);
+    } catch (_) {
+      return null;
+    }
+    if (decoded is! List) return null;
+    final devices = <PairedDevice>[];
+    for (final Object? row in decoded) {
+      final PairedDevice? device = PairedDevice.fromJson(row);
+      if (device != null) devices.add(device);
+    }
+    return devices;
+  }
+
+  @override
+  Future<List<PairedDevice>?> read() async {
+    String? raw;
+    try {
+      raw = await _secrets.read(key);
+    } catch (error) {
+      debugPrint('PAIR: no secret store (${error.runtimeType})');
+    }
+    final List<PairedDevice>? secure = _decode(raw);
+    if (secure != null) return secure;
+
+    final List<PairedDevice>? old = await _legacy.read();
+    if (old == null) return null;
+    // Migrate, not just read: a list left in the preference would keep the peer
+    // tokens in the backed-up file for good.
+    await write(old);
+    if (_legacy is SharedPrefsPairedDevicesStore) {
+      await _legacy.removeStored();
+    }
+    return old;
+  }
+
+  @override
+  Future<void> write(List<PairedDevice> devices) async {
+    try {
+      await _secrets.write(
+        key,
+        jsonEncode(devices.map((PairedDevice d) => d.toJson()).toList()),
+      );
+    } catch (error) {
+      debugPrint('PAIR: could not store the paired list '
+          '(${error.runtimeType})');
+    }
   }
 }
 
@@ -341,7 +427,7 @@ set debugDemoDevices(bool? value) => _demoDevicesOverride = value;
 /// The shell's paired list, as one object the Devices tab listens to.
 class PairedDevices extends ChangeNotifier {
   PairedDevices({PairedDevicesStore? store, List<PairedDevice>? seed})
-    : _store = store ?? SharedPrefsPairedDevicesStore(),
+    : _store = store ?? SecurePairedDevicesStore(),
       _devices = List<PairedDevice>.of(seed ?? _initialRows());
 
   /// The list a fresh install starts with: this machine, and nothing else.

@@ -25,6 +25,7 @@ import '../core/identity.dart';
 import '../core/memory.dart';
 import '../core/network_info.dart';
 import '../core/pair_payload.dart';
+import '../core/pairing_redact.dart';
 import '../core/qr_pairing.dart';
 import '../core/protocol.dart';
 import '../core/query_log.dart';
@@ -37,6 +38,7 @@ import 'connection_supervisor.dart';
 import 'connectivity_monitor.dart';
 import 'discovery.dart';
 import 'mesh_transport.dart';
+import 'pairing_limiter.dart';
 import 'serial_bridge.dart';
 import 'tcp_discovery.dart';
 import 'sync_service.dart';
@@ -1354,6 +1356,16 @@ abstract class _MeshBase extends ChangeNotifier
   }) async {
     var peerId = _peerIdForSocket(socket);
     if (peerId == null || !_paired.containsKey(peerId)) {
+      // A socket that has never managed to say who it is has a budget: after a
+      // few unidentified frames it is closed rather than allowed to keep this
+      // device decrypting against every pairing it has.
+      if ((_identifyMisses[socket] ?? 0) >=
+          MeshService.maxUnidentifiedFramesPerSocket) {
+        _identifyMisses.remove(socket);
+        _unidentifiedSocketsDropped++;
+        _dropSocket(socket);
+        return;
+      }
       peerId = await _identifySender(socket, enc);
       if (peerId == null) {
         await _tryPairingFrame(socket, enc);
@@ -1388,22 +1400,44 @@ abstract class _MeshBase extends ChangeNotifier
     );
   }
 
+  /// Which paired device sent [enc], by trying their keys — bounded work.
+  ///
+  /// The loop used to try every pairing this device has, so the cost of one
+  /// unauthenticated frame grew with the size of the paired list. The cap makes
+  /// it a constant; the pairing that is usually speaking is the one that wrote
+  /// most recently, and it is tried first because `_paired` keeps insertion
+  /// order for the devices this shell paired.
   Future<String?> _identifySender(Socket socket, String enc) async {
-    for (final peer in _paired.values.toList()) {
+    final peers = _paired.values.toList();
+    final limit = peers.length < MeshService.maxIdentifyCandidates
+        ? peers.length
+        : MeshService.maxIdentifyCandidates;
+    for (var i = 0; i < limit; i++) {
+      final peer = peers[i];
       try {
         final key = await _sessionKeyFor(peer);
         final clear = await decryptFromB64(enc, key);
         final decoded = jsonDecode(utf8.decode(clear));
         if (decoded is Map<String, dynamic> && decoded['from'] == peer.id) {
           _inboundPeer[socket] = peer.id;
+          _identifyMisses.remove(socket);
           return peer.id;
         }
       } catch (_) {
         // wrong key for this peer — try the next one
       }
     }
+    _identifyMisses[socket] = (_identifyMisses[socket] ?? 0) + 1;
     return null;
   }
+
+  /// Frames on one socket that did not prove a sender, and sockets closed for
+  /// it. Read by a test that pins the budget without timing a flood.
+  final Map<Socket, int> _identifyMisses = {};
+  int _unidentifiedSocketsDropped = 0;
+
+  @visibleForTesting
+  int get debugUnidentifiedSocketsDropped => _unidentifiedSocketsDropped;
 
   String? _peerIdForSocket(Socket socket) {
     for (final entry in _outbound.entries) {
@@ -1413,6 +1447,7 @@ abstract class _MeshBase extends ChangeNotifier
   }
 
   void _dropSocket(Socket socket) {
+    _identifyMisses.remove(socket);
     _inboundPeer.remove(socket);
     for (final entry in _outbound.entries.toList()) {
       if (identical(entry.value, socket)) {
@@ -2161,6 +2196,20 @@ class MeshService extends _MeshBase
     with _MeshPairing, _MeshRelay, _MeshSync, _MeshFiles, _MeshOffline {
   /// The canonical mesh port.
   static const int defaultPort = 51820;
+
+  /// How many paired devices one unidentified frame is decrypted against.
+  ///
+  /// A constant, so the work an anonymous frame can ask for does not grow with
+  /// the paired list. Eight is more than a person has devices and enough to
+  /// find the one that has just restarted.
+  static const int maxIdentifyCandidates = 8;
+
+  /// How many frames a socket may fail to attribute before it is closed.
+  ///
+  /// Reaching this means the connection is either a stranger guessing keys or
+  /// a pairing in progress — and a pairing proves itself in its first frame,
+  /// so a handful of misses is all an honest socket ever needs.
+  static const int maxUnidentifiedFramesPerSocket = 4;
 
   /// The ports to try, in order, when dialling one address of a peer: the
   /// canonical mesh port first, then the peer's announced (stored) port.
