@@ -113,4 +113,26 @@ void main() {
       expect(WakeWord.isCreated, isFalse);
     });
   });
+
+  // The iOS build carries no openWakeWord native half (the plugin is vendored
+  // Android-only: third_party/open_wake_word), so its FFI symbols do not exist
+  // in the executable. A controller built without the gate — as this one is —
+  // must therefore refuse at engine init, before any symbol lookup and before
+  // the microphone is asked for.
+  test('a controller built directly on iOS refuses, and stays quiet', () async {
+    await asPlatform(TargetPlatform.iOS, () async {
+      expect(wakeWordEngineFor(), isA<UnsupportedWakeWordEngine>());
+
+      final controller = WakeWordController();
+      expect(await controller.start(), isFalse);
+      expect(controller.running, isFalse);
+      await controller.stop();
+    });
+  });
+
+  test('Android builds the real engine, not the stub', () async {
+    await asPlatform(TargetPlatform.android, () async {
+      expect(wakeWordEngineFor(), isA<OpenWakeWordEngine>());
+    });
+  });
 }

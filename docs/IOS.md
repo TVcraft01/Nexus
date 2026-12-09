@@ -97,14 +97,14 @@ three declaration lines before `pub get`, then fails the build if any `.onnx` fi
 survives in `Runner.app`. Android is untouched: the APK job checks out the same commit
 and builds the manifest as written.
 
-What stays is the **ONNX Runtime itself**. It arrives through the `open_wake_word` pod
-(`onnxruntime-c`) and is linked *statically* into the `Runner` executable, so there is no
-`.framework` or `.dylib` to delete — only symbols inside the binary. Removing it would
-mean removing the dependency, which would take the wake word away from Android. So the
-honest statement is: the models are gone from the iOS bundle, the runtime's code is still
-compiled in, and nothing on iOS ever reaches it — `WakeWord.startIfSupported` refuses
-before it builds a controller (`lib/mesh/wake_word.dart`), which is what
-`test/wake_word_platform_gating_test.dart` asserts.
+What stays is the **wake-word plugin's Android half** only. The iOS half is not in the pod
+graph at all: the repository vendors the plugin in `third_party/open_wake_word` (upstream
+0.3.0, `android/`, `src/` and `lib/` byte for byte) and declares no iOS platform, so
+CocoaPods never asks for the `onnxruntime-c` pod that stopped the build. Nothing on iOS
+ever reaches the plugin either — `WakeWord.startIfSupported` refuses before it builds a
+controller, and the default engine on a platform without the native half is a stub that
+says the wake word does not work on this iPhone and does nothing (`lib/mesh/wake_word.dart`),
+which is what `test/wake_word_platform_gating_test.dart` asserts.
 
 ### What comes out is not installable as-is
 
@@ -171,30 +171,28 @@ Re-sign before the 7 days run out, or the app stops opening.
 
 ## Why `llamadart` and `open_wake_word` are still dependencies
 
-Neither can be excluded for iOS alone: `pubspec.yaml` has no per-platform dependency
-switch, so removing either would also remove it from Android, where both are used.
+`pubspec.yaml` has no per-platform dependency switch, so neither package can be dropped
+for iOS alone; removing either would also remove it from Android, where both are used. So
+both stay, and the iOS build is arranged around them instead.
 
-- **`llamadart`** ships an iOS framework and compiles, but nothing calls it there —
-  `kOnDeviceAiPlatforms` is `{android, linux}`, so the on-device model is never offered
-  and never loaded on iOS.
-- **`open_wake_word`** needed two Podfile changes to build at all (see below). It is not
-  used on iOS; `supportsWakeWord` is Android-only, and its three models are stripped from
-  the iOS bundle at build time (the Podfile changes, and why the runtime still comes
-  along, are above).
+- **`llamadart`** ships no pod at all (its native runtimes arrive through a build hook),
+  and nothing calls it on iOS — `kOnDeviceAiPlatforms` is `{android, linux}`, so the
+  on-device model is never offered and never loaded.
+- **`open_wake_word`** is vendored: `pubspec.yaml` keeps the pub.dev version and
+  `dependency_overrides` points at `third_party/open_wake_word`, which is upstream 0.3.0
+  with the iOS half removed. Its Android half — `android/`, `src/`, `lib/` — is unchanged,
+  so the wake word builds and runs exactly as before on the phone that has it.
 
-### The two Podfile changes, and why
+### Why the copy, and not a Podfile change
 
-1. **`use_frameworks! :linkage => :static`.** `open_wake_word` pulls in the
-   `onnxruntime-c` pod, which ships a *statically linked* binary. CocoaPods refuses that
-   combination under dynamic frameworks:
-   `[!] The 'Pods-Runner' target has transitive dependencies that include statically linked binaries`.
-2. **A `post_install` header path for the `open_wake_word` target.** Its podspec searches
-   `${PODS_ROOT}/onnxruntime-c/include`, a directory that pod never creates — it ships a
-   framework, so the headers live inside `onnxruntime.xcframework`. The plugin's iOS half
-   had never been compiled, and failed with
-   `'onnxruntime_cxx_api.h' file not found with <angled> include`.
-
-Both are in `ios/Podfile`, with the same reasoning in comments.
+The Podfile used to carry two workarounds for this plugin (`:linkage => :static` and a
+`post_install` header path for `${PODS_ROOT}/onnxruntime-c/include`). Both were there to
+make an unused iOS half compile, and neither could fix the first failure it hit on a clean
+machine: `pod install` downloads `onnxruntime-c` 1.17.1 from
+`https://onnxruntimepackages.z14.web.core.windows.net/pod-archive-onnxruntime-c-1.17.1.zip`,
+and that URL now answers **404**. No Podfile can make a dead download work; only leaving
+the pod out of the graph can. `use_frameworks! :linkage => :static` stays, because every
+pod left in the graph is a source pod that links either way.
 
 ---
 

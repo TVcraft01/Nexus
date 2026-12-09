@@ -12,6 +12,10 @@ include: package:flutter_lints/flutter.yaml
 analyzer:
   exclude:
     - build/**
+    # Vendored code we do not own and must not tidy: open_wake_word, copied from
+    # pub.dev with its Android half unchanged (see third_party/open_wake_word).
+    # Its lints are upstream's business, not this project's.
+    - third_party/**
     - android/**
     - ios/**
     - web/**
