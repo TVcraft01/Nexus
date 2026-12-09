@@ -17,17 +17,28 @@ final _identity = DeviceInfo(
   platform: 'linux',
 );
 
-/// A bound socket that hears its own loopback probe and records every send.
+/// Every target anything sent to, in order. One list for the whole fake
+/// network: the service sends from its own socket and receives on another
+/// (see `DiscoveryService._sender`), so "who sent" is not what this test is
+/// about — "was the neighbour dialled" is.
+final List<InternetAddress> _sentTo = <InternetAddress>[];
+
+/// The listener on each port of the fake network.
+final Map<int, _RecordingSocket> _net = <int, _RecordingSocket>{};
+
+/// A socket on the fake network: what it sends arrives at the listener on the
+/// destination port, and its own loopback probe comes back the way a real
+/// network delivers it.
 class _RecordingSocket implements DiscoverySocket {
-  _RecordingSocket(this.port);
+  _RecordingSocket(this.port) {
+    _net[port] = this;
+  }
 
   @override
   final int port;
 
   @override
   InternetAddress get address => InternetAddress.anyIPv4;
-
-  final List<InternetAddress> targets = <InternetAddress>[];
 
   void Function(List<int> data, InternetAddress from, int fromPort)? _onData;
 
@@ -40,20 +51,24 @@ class _RecordingSocket implements DiscoverySocket {
 
   @override
   int send(List<int> data, InternetAddress target, int targetPort) {
-    targets.add(target);
-    // The receive probe is a loopback datagram: hand it back, so the service
-    // stays healthy and this test measures announcing, not the repair path.
-    if (target == InternetAddress.loopbackIPv4) {
-      _onData?.call(data, InternetAddress.loopbackIPv4, targetPort);
-    }
+    _sentTo.add(target);
+    // Deliver to whoever is listening on the destination port — the receive
+    // probe reaches the receive socket this way, exactly as a peer's packet
+    // would, and the service stays healthy so this test measures announcing.
+    _net[targetPort]?.deliver(data, targetPort);
     return data.length;
   }
+
+  void deliver(List<int> data, int targetPort) =>
+      _onData?.call(data, InternetAddress.loopbackIPv4, targetPort);
 
   @override
   void joinMulticast(InternetAddress group, [NetworkInterface? iface]) {}
 
   @override
-  void close() {}
+  void close() {
+    if (identical(_net[port], this)) _net.remove(port);
+  }
 }
 
 Future<void> _waitFor(
@@ -68,16 +83,11 @@ Future<void> _waitFor(
 
 void main() {
   test('an unparseable stored address does not silence announcing', () async {
-    final List<_RecordingSocket> sockets = <_RecordingSocket>[];
     final DiscoveryService service = DiscoveryService(
       identity: _identity,
       onDiscovered: (_) {},
       port: 45997,
-      socketFactory: (address, port) async {
-        final _RecordingSocket socket = _RecordingSocket(port);
-        sockets.add(socket);
-        return socket;
-      },
+      socketFactory: (address, port) async => _RecordingSocket(port),
       probeWait: const Duration(milliseconds: 1),
       probeTries: 3,
       repairBackoff: Duration.zero,
@@ -93,12 +103,15 @@ void main() {
     await service.start();
     await _waitFor(() => service.status.announced >= 1);
 
-    expect(service.status.announced, greaterThanOrEqualTo(1),
-        reason: 'the good addresses and multicast must still be announced to');
-    expect(service.status.failedSends, 0);
-    expect(sockets.single.targets, contains(DiscoveryService.group));
     expect(
-      sockets.single.targets,
+      service.status.announced,
+      greaterThanOrEqualTo(1),
+      reason: 'the good addresses and multicast must still be announced to',
+    );
+    expect(service.status.failedSends, 0);
+    expect(_sentTo, contains(DiscoveryService.group));
+    expect(
+      _sentTo,
       contains(InternetAddress('192.168.1.100')),
       reason: 'the parseable stored neighbour is still dialled',
     );

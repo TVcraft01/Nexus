@@ -30,9 +30,27 @@ Future<void> _waitFor(
   }
 }
 
+/// The fake network: one listener per port.
+///
+/// A packet leaves from one socket and arrives at the socket bound to the
+/// destination port — which is what a loopback network does, and what the
+/// service now relies on: its receive probe is sent from a socket of its own,
+/// not from the socket that is listening (see `DiscoveryService._sender`). A
+/// fake that delivered a socket's own send back to itself could no longer model
+/// the path it is here to test.
+final Map<int, DiscoverySocket> _net = <int, DiscoverySocket>{};
+
+/// Delivers a datagram to whatever is listening on [targetPort].
+void _deliver(List<int> data, int targetPort) {
+  final DiscoverySocket? target = _net[targetPort];
+  if (target is _LoopbackSocket) target.deliver(data, targetPort);
+}
+
 /// A bound socket that never hears anything — the phone's launch socket.
 class _DeafSocket implements DiscoverySocket {
-  _DeafSocket(this.port);
+  _DeafSocket(this.port) {
+    _net[port] = this;
+  }
 
   @override
   final int port;
@@ -47,7 +65,10 @@ class _DeafSocket implements DiscoverySocket {
       data.length;
 
   @override
-  void close() => closed = true;
+  void close() {
+    closed = true;
+    if (identical(_net[port], this)) _net.remove(port);
+  }
 
   @override
   void joinMulticast(InternetAddress group, [NetworkInterface? iface]) {}
@@ -58,12 +79,16 @@ class _DeafSocket implements DiscoverySocket {
   ) {}
 }
 
-/// A socket whose loopback datagrams come straight back: a healthy one.
+/// A socket on the fake network: what one socket sends reaches the listener on
+/// the destination port, and [deaf] kills its reception the way a lost
+/// interface does.
 ///
 /// [deaf] can be flipped mid-test to model an interface that went away under a
 /// socket that was healthy a second earlier.
 class _LoopbackSocket implements DiscoverySocket {
-  _LoopbackSocket(this.port);
+  _LoopbackSocket(this.port) {
+    _net[port] = this;
+  }
 
   @override
   final int port;
@@ -76,6 +101,12 @@ class _LoopbackSocket implements DiscoverySocket {
 
   void Function(List<int> data, InternetAddress from, int fromPort)? _onData;
 
+  /// Hands [data] to this socket's listener unless it is deaf.
+  void deliver(List<int> data, int targetPort) {
+    if (deaf) return;
+    _onData?.call(data, InternetAddress.loopbackIPv4, targetPort);
+  }
+
   @override
   void listen(
     void Function(List<int> data, InternetAddress from, int fromPort) onData,
@@ -85,7 +116,7 @@ class _LoopbackSocket implements DiscoverySocket {
 
   @override
   int send(List<int> data, InternetAddress target, int targetPort) {
-    if (!deaf) _onData?.call(data, InternetAddress.loopbackIPv4, targetPort);
+    _deliver(data, targetPort);
     return data.length;
   }
 
@@ -93,7 +124,10 @@ class _LoopbackSocket implements DiscoverySocket {
   void joinMulticast(InternetAddress group, [NetworkInterface? iface]) {}
 
   @override
-  void close() => closed = true;
+  void close() {
+    closed = true;
+    if (identical(_net[port], this)) _net.remove(port);
+  }
 }
 
 /// A service whose probe is fast enough for a unit test.
@@ -133,7 +167,9 @@ void main() {
     expect(service.status.selfCheck, isTrue);
     expect(service.status.udpUnavailable, isFalse);
     expect(service.status.canReceive, isTrue);
-    expect(sockets, hasLength(2), reason: 'the deaf socket was replaced');
+    // Three factory calls: the deaf receive socket, the socket every packet
+    // leaves from, and the receive socket that replaced the deaf one.
+    expect(sockets, hasLength(3), reason: 'the deaf socket was replaced');
     expect(sockets.first, isA<_DeafSocket>());
     expect((sockets.first as _DeafSocket).closed, isTrue);
   });
@@ -152,7 +188,8 @@ void main() {
 
     expect(service.repairs, DiscoveryService.repairAttempts);
     expect(service.repairSuccesses, 0);
-    expect(binds, 1 + DiscoveryService.repairAttempts);
+    // One receive socket, one sending socket, and one rebind per attempt.
+    expect(binds, 2 + DiscoveryService.repairAttempts);
     expect(service.status.selfCheck, isFalse);
     expect(service.status.canReceive, isFalse);
     expect(service.status.describe(), contains('cannot receive UDP discovery'));
@@ -182,7 +219,8 @@ void main() {
 
     // The interface went away under the socket that was healthy a moment ago,
     // and the device is now on a different address.
-    sockets.single.deaf = true;
+    // The receive socket is the first one made; the second is the sender.
+    sockets.first.deaf = true;
     ips = <String>{'192.168.10.4'};
 
     await _waitFor(() => service.repairs >= 1 && service.status.selfCheck == true);
