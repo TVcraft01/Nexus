@@ -237,7 +237,9 @@ Or build once and install the APK:
 flutter build apk --release
 # → build/app/outputs/flutter-apk/app-release.apk
 #   dev.nexus.nexus (matches the installed app, so an over-install keeps your
-#   pairing). The release build is signed by android/app/nexus-release.jks.
+#   pairing). The release build is signed by the owner's own key at
+#   android/app/nexus-release.jks, which is not in the repo; see "The Android
+#   signing key" in README.md. Without it the build stops and says so.
 adb install -r build/app/outputs/flutter-apk/app-release.apk
 ```
 

@@ -115,6 +115,75 @@ A Play Store bundle is built alongside it at
 The first launch offers to download a model (469 MB or 771 MB). Nothing else is
 required to start using the assistant.
 
+### The Android signing key (do this once)
+
+Android only installs an update over an app that is signed with the **same key**.
+So Nexus needs one key of its own. That key must never be in this repository.
+
+**Why.** The key file and its password are all anyone needs to build an app that
+Android accepts as Nexus, and to send it to you as an update. The first key was
+committed here by mistake. It is deleted now, and you must treat it as dead.
+
+You need `keytool`. It comes with the Java JDK you already installed for Android
+builds. On Windows it is in `C:\Program Files\Java\jdk-…\bin`.
+
+**1. Make the key.** Run this from the top folder of the repository (the one with
+`pubspec.yaml` in it). Copy all four lines at once.
+
+```bash
+keytool -genkeypair -v \
+  -keystore android/app/nexus-release.jks \
+  -storetype JKS \
+  -alias nexus -keyalg RSA -keysize 2048 -validity 10000
+```
+
+What each part does:
+
+- `-genkeypair` makes a new key and its public certificate.
+- `-keystore android/app/nexus-release.jks` writes them into that file.
+- `-storetype JKS` writes the file in the format Gradle expects.
+- `-alias nexus` names the key inside the file. Keep this name.
+- `-keysize 2048 -validity 10000` makes a strong key that lasts about 27 years.
+
+`keytool` then asks for a password twice, then for your name, organization and
+city. The password is the answer that matters. The rest can be anything.
+
+**2. Write the password into a file git never sees.** Make the file
+`android/key.properties` (next to `android/app/build.gradle.kts`) with these four
+lines, and put your own password where it says `CHANGE_ME` (both lines):
+
+```properties
+storeFile=nexus-release.jks
+storePassword=CHANGE_ME
+keyAlias=nexus
+keyPassword=CHANGE_ME
+```
+
+- `storeFile` is the key file, seen from `android/app/`.
+- `storePassword` is the password you typed in step 1.
+- `keyAlias` is the name you gave the key.
+- `keyPassword` is the password of the key itself. If you pressed Enter at that
+  question, it is the same password again.
+
+`android/key.properties`, `*.jks` and `*.keystore` are in `.gitignore`, so git
+never sees them. Never move this file into the repo, and never paste its
+contents into a chat, an issue or a log.
+
+**3. Build.** `flutter build apk --release` now signs with your key. If
+`android/key.properties` is missing, the build stops and tells you so in one
+line. Debug builds work with no key at all.
+
+**If you already installed an app signed with the old key,** uninstall it first.
+Android will not install an update over an app whose signature changed.
+
+**Keep a private copy of `nexus-release.jks` and its password.** If you lose
+them, you cannot publish an update that Android will install.
+
+A secret scan (gitleaks) is ready for this repository: it runs on every push and
+pull request and fails when it finds a key file, a password or a token. It is
+committed as its own change, because a GitHub token without the `workflow`
+scope cannot write into `.github/workflows/`.
+
 ### Linux Desktop
 
 The release build is a self-contained folder — the binary plus its Flutter
