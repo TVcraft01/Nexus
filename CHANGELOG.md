@@ -69,6 +69,15 @@ sprint and earlier work is not listed. The format follows
 
 ### Security
 
+- **The Android signing key and its password are out of the repository.** The
+  keystore was committed and its password was written into
+  `android/app/build.gradle.kts`, so anyone could sign an app that Android
+  installs as an update to Nexus. The file is deleted, the password now comes
+  from `android/key.properties` (gitignored; a release build without it stops
+  with one sentence, debug builds still work), and the old key is dead — the
+  owner makes a new one with the command in the README. A gitleaks job, added
+  as its own change, runs on every push and pull request and fails on a
+  keystore, `key.properties`, a `.env` file, a token or a password.
 - **The offline-pairing identity lives in the platform secret store, not in the
   app's JSON file.** Android Keystore (through a `nexus`-namespaced secure
   store), the Keychain on iOS and macOS, libsecret on Linux, and a 0600 file in

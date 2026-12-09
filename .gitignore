@@ -47,3 +47,15 @@ app.*.map.json
 # Widget Preview related
 .widget_preview/
 .freebuff/
+
+# Signing key and secrets — never in the repo. The Android signing key is the
+# one file that decides whether Android installs an APK as Nexus; with it and
+# its password, anyone can sign an app the phone accepts as an update. The old
+# key was committed here by mistake and is dead. See "The Android signing key"
+# in README.md, and the gitleaks job in .github/workflows/secrets.yml, which
+# stops the next one.
+key.properties
+android/key.properties
+*.jks
+*.keystore
+.env
