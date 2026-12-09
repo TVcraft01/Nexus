@@ -79,9 +79,12 @@ void main() {
               ),
             )
             .toList();
-        // Three on a fresh install: the file manager sits behind Settings →
-        // Advanced now, so the bar holds Home, Devices and Settings.
-        expect(labels.length, 3, reason: 'three destinations, no more');
+        // Four on a fresh install: the file manager sits behind Settings →
+        // Advanced now, and the chat is a destination of its own — the home is
+        // the grid of jobs, so the bar holds Home, Devices, Chat and Settings.
+        expect(labels.length, 4, reason: 'four destinations, no more');
+        // Two: the tab, and the chat page's own title behind it.
+        expect(find.text('Chat'), findsWidgets);
         for (final Text label in labels) {
           expect(label.maxLines, 1, reason: '${label.data} must stay one line');
           expect(label.softWrap, isFalse, reason: '${label.data} must not wrap');
