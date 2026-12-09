@@ -214,21 +214,13 @@ mixin _MeshRelay on _MeshBase {
   ) async {
     final peer = _paired[deviceId];
     if (peer == null) return false;
-    final text = result.dispatch is AgentMessage
-        ? (result.dispatch! as AgentMessage).text
-        : null;
     return await _sendEnc(
       peer,
       NexusMessage(
         type: NexusMessage.agentResult,
         from: identity.id,
         to: deviceId,
-        payload: {
-          'requestId': requestId,
-          'status': result.status.name,
-          'message': result.message,
-          if (text != null && text.isNotEmpty) 'text': text,
-        },
+        payload: agentResultPayload(result, requestId),
         id: _newId(),
         ts: DateTime.now().millisecondsSinceEpoch,
       ),
@@ -552,7 +544,18 @@ mixin _MeshRelay on _MeshBase {
         // and now, because both are properties of *this* frame and this
         // session: whether it proved itself ([agentFrameProven]), and what the
         // user has said this device accepts ([NexusStore.agentPolicy]).
-        if (!encrypted) return;
+        final refusal = refusePeerActionFrame(
+          encrypted: encrypted,
+          paired: _paired.containsKey(msg.from),
+        );
+        if (refusal != null) {
+          // Dropped, and said out loud in the log the Developer panel shows:
+          // an unpaired device asking this one to do something is exactly the
+          // line its owner needs to be able to find.
+          debugPrint('NEXUS mesh: $refusal ${msg.from}');
+          LogService.instance.log('$refusal ${msg.from}');
+          return;
+        }
         final raw = msg.payload['request'];
         if (raw is! Map<String, dynamic>) break;
         try {
@@ -586,16 +589,7 @@ mixin _MeshRelay on _MeshBase {
         if (!encrypted) return;
         final requestId = msg.payload['requestId']?.toString();
         if (requestId == null) break;
-        final status = AgentResultStatus.values.firstWhere(
-          (s) => s.name == msg.payload['status'],
-          orElse: () => AgentResultStatus.unavailable,
-        );
-        final text = msg.payload['text']?.toString();
-        final result = AgentDispatchResult(
-          status: status,
-          message: msg.payload['message']?.toString() ?? '',
-          dispatch: text != null && text.isNotEmpty ? AgentMessage(text) : null,
-        );
+        final result = agentResultFromPayload(msg.payload);
         final pending = _pendingAgentResults.remove(requestId);
         if (pending != null && !pending.isCompleted) pending.complete(result);
         notifyListeners();
@@ -662,4 +656,45 @@ mixin _MeshRelay on _MeshBase {
     }
   }
 
+}
+
+/// The payload of an `agent.result` frame: the status, the sentence, an optional
+/// plain text answer, and — for a read-only listing — the data that sentence
+/// describes.
+///
+/// One function, because the shape is read by the peer that receives it: a key
+/// renamed here and not there is a list that silently arrives empty.
+Map<String, dynamic> agentResultPayload(
+  AgentDispatchResult result,
+  String requestId,
+) {
+  final text = result.dispatch is AgentMessage
+      ? (result.dispatch! as AgentMessage).text
+      : null;
+  return <String, dynamic>{
+    'requestId': requestId,
+    'status': result.status.name,
+    'message': result.message,
+    if (text != null && text.isNotEmpty) 'text': text,
+    // A listing travels as data, next to the sentence that describes it: the
+    // status and the sentence alone cannot carry a folder's contents.
+    if (result.data != null && result.data!.isNotEmpty) 'data': result.data,
+  };
+}
+
+/// The [AgentDispatchResult] an `agent.result` payload describes. A payload
+/// with no readable `data` gives a result with no data — never half a list.
+AgentDispatchResult agentResultFromPayload(Map<String, dynamic> payload) {
+  final AgentResultStatus status = AgentResultStatus.values.firstWhere(
+    (AgentResultStatus value) => value.name == payload['status'],
+    orElse: () => AgentResultStatus.unavailable,
+  );
+  final String? text = payload['text']?.toString();
+  final Object? data = payload['data'];
+  return AgentDispatchResult(
+    status: status,
+    message: payload['message']?.toString() ?? '',
+    dispatch: text != null && text.isNotEmpty ? AgentMessage(text) : null,
+    data: data is Map ? Map<String, dynamic>.from(data) : null,
+  );
 }

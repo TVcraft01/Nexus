@@ -22,6 +22,7 @@ import '../core/relay_client.dart';
 import '../core/crypto.dart';
 import '../core/file_fetch.dart';
 import '../core/identity.dart';
+import '../core/log_service.dart';
 import '../core/memory.dart';
 import '../core/network_info.dart';
 import '../core/pair_payload.dart';
@@ -2157,6 +2158,26 @@ abstract class _MeshBase extends ChangeNotifier
 /// The mesh service the rest of the app sees. Its public API is exactly what
 /// it was before the split; each concern lives in its own part file as a mixin
 /// over the one state object above.
+/// Why a peer action frame is not allowed in, or null when it is.
+///
+/// Named and separate so the rule can be read and tested without a socket: the
+/// frame must have arrived encrypted on this session's key, and the identity it
+/// says it is from must be one this device has paired with. Anything else is
+/// dropped, not answered — a stranger learns nothing about this device, not even
+/// that it exists.
+@visibleForTesting
+String? refusePeerActionFrame({
+  required bool encrypted,
+  required bool paired,
+}) {
+  if (!encrypted) return 'Dropped a peer action that was not encrypted.';
+  if (!paired) {
+    return 'Dropped a peer action from an identity this device has not paired '
+        'with.';
+  }
+  return null;
+}
+
 class MeshService extends _MeshBase
     with _MeshPairing, _MeshRelay, _MeshSync, _MeshFiles, _MeshOffline {
   /// The canonical mesh port.

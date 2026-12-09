@@ -95,6 +95,17 @@ class Capability {
 }
 
 const Set<String> _phone = {'android'};
+const Set<String> _desktop = {'linux', 'windows'};
+
+/// The three PC-control verbs, which are answered by the PC they are sent to
+/// and never advertised as this device's own capabilities.
+const Set<String> _pcControlIds = <String>{
+  AgentActions.pcOpenPath,
+  AgentActions.pcFocusWindow,
+  AgentActions.pcRunSaved,
+  AgentActions.pcList,
+  AgentActions.pcBrowse,
+};
 const Set<String> _anyDevice = {'android', 'linux', 'windows', 'macos'};
 
 /// The sections the help answer prints, in the order it prints them. Each is
@@ -357,6 +368,22 @@ const List<Capability> kCapabilities = [
   // --- Finding devices -------------------------------------------------
   Capability(AgentActions.findDevice, 'Find device'),
   Capability(AgentActions.ringDevice, 'Ring device'),
+
+  // --- PC control --------------------------------------------------------
+  // No canonical example: these are not sentences a person says, they are
+  // keyed requests a paired phone sends (a path, a window title, the id of a
+  // command saved on the PC), so there is no phrasing to verify. Their reach is
+  // the two desktops whose executor can run them, and the phone is the side
+  // that asks.
+  Capability(AgentActions.pcOpenPath, 'Open on the PC', platforms: _desktop),
+  Capability(AgentActions.pcFocusWindow, 'Focus a window on the PC',
+      platforms: _desktop),
+  Capability(AgentActions.pcRunSaved, 'Run a saved command on the PC',
+      platforms: _desktop),
+  Capability(AgentActions.pcList, 'See what the PC shares',
+      platforms: _desktop),
+  Capability(AgentActions.pcBrowse, 'Browse a shared folder',
+      platforms: _desktop),
 ];
 
 /// The phrasings Nexus offers for [capability]: its verified example first,
@@ -649,7 +676,12 @@ List<DeviceCapability> defaultCapabilitiesFor(String platform) {
   };
   return [
     for (final capability in kCapabilities)
-      if (capability.platforms.any(recognizedPlatforms.contains))
-        DeviceCapability(capability.id),
+      // PC control is not an offer this device makes to its peers: it is a
+      // request a paired phone sends *to* a desktop, and the desktop's own
+      // answer decides whether it runs. Advertising it would tell every phone
+      // that this device can already do the thing it is being asked for.
+      if (!_pcControlIds.contains(capability.id))
+        if (capability.platforms.any(recognizedPlatforms.contains))
+          DeviceCapability(capability.id),
   ];
 }
