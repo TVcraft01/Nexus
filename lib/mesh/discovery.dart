@@ -116,9 +116,16 @@ class _UdpDiscoverySocket implements DiscoverySocket {
     // the app down (e.g. a broadcast send refused on some platforms).
     _socket.listen((RawSocketEvent event) {
       if (event != RawSocketEvent.read) return;
-      final datagram = _socket.receive();
-      if (datagram == null) return;
-      onData(datagram.data, datagram.address, datagram.port);
+      // Drain what is queued rather than taking one datagram per event. Two
+      // announcements can land between two ticks of the event loop (a probe of
+      // our own and a peer's hello, a burst when a device joins), and taking
+      // one of them left the other sitting in the queue with no second read
+      // event promised — heard by the socket and never by the app.
+      while (true) {
+        final datagram = _socket.receive();
+        if (datagram == null) break;
+        onData(datagram.data, datagram.address, datagram.port);
+      }
     }, onError: (_) {});
   }
 }
@@ -289,6 +296,20 @@ class DiscoveryService {
   final Future<Set<String>> Function()? interfaceAddresses;
 
   DiscoverySocket? _socket;
+
+  /// The socket every packet LEAVES from — announcements, the receive probe
+  /// and unicast replies.
+  ///
+  /// Deliberately not [_socket]. A wildcard-bound UDP socket that sends is
+  /// bound by the kernel to the address it sent from, and a network that
+  /// refuses the multicast send throws (EPERM on a container with no multicast
+  /// route) and leaves that socket unable to receive anything afterwards:
+  /// measured, a socket that had just heard loopback traffic heard nothing at
+  /// all after one failed group send. Two sockets mean a bad network can cost
+  /// an announcement, never the receive path — and the receive probe then
+  /// proves the path a real peer's packet takes, not a socket talking to
+  /// itself.
+  DiscoverySocket? _sender;
   Timer? _broadcastTimer;
   Timer? _reboundTimer;
   Timer? _networkTimer;
@@ -378,10 +399,19 @@ class DiscoveryService {
       _reboundTimer ??= Timer.periodic(reboundInterval, (_) => unawaited(_rebind()));
     }
 
+    _sender ??= await _openSender();
+
     await _joinGroups();
     _socket!.listen(_onDatagram);
     debugPrint('NEXUS discovery: listening on ${_socket!.address.address}:${_socket!.port}');
-    unawaited(_probeReceive());
+    // The receive test is awaited rather than left running, because a socket
+    // that binds and stays deaf is the failure this class exists to name: a
+    // peer's announcement that arrives in the first second would otherwise be
+    // lost with the socket that was about to be replaced. A healthy socket
+    // costs one probe round trip; a deaf one is repaired before start()
+    // returns, so "listening" is true when it is said.
+    await _probeReceive(repairIfDeaf: false);
+    if (_selfCheck == false) await _repairSocket();
   }
 
   /// The id of the packet this service sends itself. Deliberately not the
@@ -412,7 +442,10 @@ class DiscoveryService {
     }));
     int sent;
     try {
-      sent = socket.send(payload, InternetAddress.loopbackIPv4, socket.port);
+      final DiscoverySocket? sender = _sender;
+      sent = sender == null
+          ? 0
+          : sender.send(payload, InternetAddress.loopbackIPv4, socket.port);
     } catch (_) {
       sent = 0;
     }
@@ -456,16 +489,22 @@ class DiscoveryService {
         if (!_started) return;
         _repairs++;
         final DiscoverySocket? previous = _socket;
+        // Close before binding, not after. The plain socket cannot take the
+        // same port twice, so binding first threw "address in use" on every
+        // attempt and left the deaf socket in place — the loop could never
+        // heal the case it was written for. The window between the two calls
+        // is ours to own: nothing else in this process wants this port.
+        previous?.close();
         try {
           _socket = await socketFactory(InternetAddress.anyIPv4, port);
         } catch (e) {
+          _socket = previous;
           debugPrint('NEXUS discovery: rebind attempt $attempt could not open '
               'port $port ($e)');
           continue;
         }
         await _joinGroups();
         _socket!.listen(_onDatagram);
-        previous?.close();
         await _probeReceive(repairIfDeaf: false);
         if (_selfCheck == true) {
           _repairSuccesses++;
@@ -556,6 +595,17 @@ class DiscoveryService {
     await _probeReceive();
   }
 
+  /// Opens the sending socket, or null when this device cannot open one at
+  /// all — which is reported as a failed send rather than thrown at the caller.
+  Future<DiscoverySocket?> _openSender() async {
+    try {
+      return await socketFactory(InternetAddress.anyIPv4, 0);
+    } catch (e) {
+      debugPrint('NEXUS discovery: no socket to send from ($e)');
+      return null;
+    }
+  }
+
   Future<void> _joinGroups() async {
     final socket = _socket;
     if (socket == null) return;
@@ -582,7 +632,7 @@ class DiscoveryService {
       'port': _tcpPort,
       if (ramBytes != null) 'ram': ramBytes,
     }));
-    final socket = _socket;
+    final socket = _sender;
     if (socket == null) return;
 
     // A stored neighbour is parsed, not trusted. One unparseable entry (a
@@ -656,6 +706,7 @@ class DiscoveryService {
     int fromPort,
   ) async {
     final socket = _socket;
+
     if (socket == null) return;
     try {
       final json = jsonDecode(utf8.decode(data));
@@ -693,7 +744,7 @@ class DiscoveryService {
         'port': _tcpPort,
         if (ramBytes != null) 'ram': ramBytes,
       }));
-      socket.send(reply, from, fromPort);
+      _sender?.send(reply, from, fromPort);
     } catch (_) {
       // Garbage on the wire (or another app using this port) — ignore.
     }
@@ -714,6 +765,8 @@ class DiscoveryService {
     _networkTimer = null;
     _socket?.close();
     _socket = null;
+    _sender?.close();
+    _sender = null;
     _selfCheck = null;
     _udpUnavailable = false;
     // The multicast lock is released by the foreground service when the mesh
