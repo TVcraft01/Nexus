@@ -1,0 +1,467 @@
+// The home: a grid of jobs, not a composer.
+//
+// Nexus is a helper for tasks. The model is optional, so the screen the app
+// opens on is the list of things it can do with no model at all — files, a
+// file sent to another device, reminders, what this device can run, a
+// screenshot, the clipboard, the voice settings, and the chat as one tile
+// among them.
+//
+// Every tile leads to something that already exists on this build: a screen
+// that is already in the shell, a file that really moves, a capture the
+// platform really takes, or a list this device really holds. A job with no
+// wiring behind it is not drawn — an honest short list beats a tile that
+// opens an apology.
+import 'dart:io' show Platform;
+
+import 'package:flutter/cupertino.dart' show CupertinoActionSheetAction;
+import 'package:flutter/material.dart';
+
+import '../core/attachment_pickers.dart' show AttachmentPickers;
+import '../core/file_link.dart' show FileLink, FileSendResult;
+import '../core/paired_devices.dart' show PairedDevice, PairedDevices;
+import '../core/reminders.dart' show Reminder;
+import '../core/screen_capture.dart' show ScreenCapture, ScreenCaptureResult;
+import '../mesh/mesh_service.dart' hide PairedDevice;
+import 'components/nexus_ui.dart'
+    show NexusPressable, showNexusActions, showNexusSheet;
+import 'image_viewer_page.dart' show ImageViewerPage;
+import 'theme.dart';
+
+/// The key on each tile. Keys rather than words, so a test points at the same
+/// target a thumb does whatever the wording becomes.
+const Key kNexusTileFiles = Key('nexus-tile-files');
+const Key kNexusTileSend = Key('nexus-tile-send');
+const Key kNexusTileReminders = Key('nexus-tile-reminders');
+const Key kNexusTileActions = Key('nexus-tile-actions');
+const Key kNexusTileScreen = Key('nexus-tile-screen');
+const Key kNexusTileClipboard = Key('nexus-tile-clipboard');
+const Key kNexusTileVoice = Key('nexus-tile-voice');
+const Key kNexusTileChat = Key('nexus-tile-chat');
+
+/// The home grid.
+///
+/// It owns no state and starts no work: the tiles read the store and the mesh
+/// they are handed, and a tap does one thing. A model is never asked for, and
+/// nothing here loads one — the PC stays as light as it was before the screen
+/// existed.
+class NexusHomeGrid extends StatelessWidget {
+  const NexusHomeGrid({
+    super.key,
+    required this.mesh,
+    required this.onOpenFiles,
+    required this.onOpenChat,
+    required this.onOpenVoice,
+    required this.onOpenActions,
+    this.actionsSubtitle = 'Jobs this device can run, one tap each.',
+  });
+
+  /// The mesh, when this build has one. Null is a shell built without it: the
+  /// two tiles that need a peer say so instead of drawing a dead control.
+  final MeshService? mesh;
+
+  /// The Files page, where a peer's tree is browsed and a local file is opened.
+  final VoidCallback onOpenFiles;
+
+  /// The chat page, where typing and talking live.
+  final VoidCallback onOpenChat;
+
+  /// The actions page: the verified actions, grouped by job, plus the owner's
+  /// own buttons. A callback for the same reason the voice page is one — the
+  /// page needs the shell's action runner, which this screen never owns.
+  final VoidCallback onOpenActions;
+
+  /// What the Actions tile says. The shell replaces it with the real reason
+  /// when it has no runner, so the tile never promises a page that cannot act.
+  final String actionsSubtitle;
+
+  /// The voice page. A callback rather than a route built here, because that
+  /// page belongs to the shell's settings library and this screen is a
+  /// library of its own.
+  final VoidCallback onOpenVoice;
+
+  @override
+  Widget build(BuildContext context) {
+    final NexusPalette palette = NexusPalette.of(context);
+    final bool android = Platform.isAndroid;
+
+    final List<_JobTile> jobs = <_JobTile>[
+      _JobTile(
+        key: kNexusTileFiles,
+        icon: Icons.folder_outlined,
+        title: 'Files',
+        subtitle: 'This device, or a paired one. Open what you find.',
+        onTap: onOpenFiles,
+      ),
+      _JobTile(
+        key: kNexusTileSend,
+        icon: Icons.send_outlined,
+        title: 'Send a file',
+        subtitle: 'Pick a file, then the device to put it on.',
+        onTap: () => _sendFile(context),
+      ),
+      _JobTile(
+        key: kNexusTileReminders,
+        icon: Icons.alarm_outlined,
+        title: 'Reminders',
+        subtitle: 'What is set to ring, here and on your other devices.',
+        onTap: () => _openReminders(context),
+      ),
+      _JobTile(
+        key: kNexusTileActions,
+        icon: Icons.bolt_outlined,
+        title: 'Actions',
+        subtitle: actionsSubtitle,
+        onTap: onOpenActions,
+      ),
+      _JobTile(
+        key: kNexusTileScreen,
+        icon: Icons.photo_camera_outlined,
+        title: 'Screenshot',
+        subtitle: android
+            ? 'One frame of this screen, then look at it.'
+            : 'Takes a screenshot on the phone.',
+        onTap: () => _captureScreen(context),
+      ),
+      _JobTile(
+        key: kNexusTileClipboard,
+        icon: Icons.content_paste_outlined,
+        title: 'Send clipboard',
+        subtitle: 'Copy here, tap once, paste on the other device.',
+        onTap: () => _sendClipboard(context),
+      ),
+      _JobTile(
+        key: kNexusTileVoice,
+        icon: Icons.mic_none_outlined,
+        title: 'Voice',
+        subtitle: 'Wake word and spoken replies. Off until you turn it on.',
+        onTap: onOpenVoice,
+      ),
+      _JobTile(
+        key: kNexusTileChat,
+        icon: Icons.forum_outlined,
+        title: 'Chat',
+        subtitle: 'Type or talk. Works with or without a model.',
+        onTap: onOpenChat,
+      ),
+    ];
+
+    return ColoredBox(
+      color: palette.bg,
+      child: SafeArea(
+        bottom: false,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(
+            NexusSpace.page,
+            NexusSpace.xl,
+            NexusSpace.page,
+            NexusSpace.huge,
+          ),
+          children: <Widget>[
+            Text('Nexus', style: NexusType.display.copyWith(
+              color: palette.textPrimary,
+            )),
+            const SizedBox(height: NexusSpace.xs),
+            Text(
+              'Everything here works with no model, no network and no account.',
+              style: NexusType.body.copyWith(color: palette.textSecondary),
+            ),
+            const SizedBox(height: NexusSpace.sm),
+            Text(
+              'The model is optional. Nothing on this screen needs it.',
+              style: NexusType.caption.copyWith(color: palette.textTertiary),
+            ),
+            const SizedBox(height: NexusSpace.xxl),
+            LayoutBuilder(
+              builder: (BuildContext context, BoxConstraints constraints) {
+                // Two columns on a phone, more on a wide window. The extent is
+                // a maximum, so a 320dp phone still gets two, and a 980dp
+                // desktop column gets four or five without a second rule.
+                return GridView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  gridDelegate:
+                      const SliverGridDelegateWithMaxCrossAxisExtent(
+                        maxCrossAxisExtent: 220,
+                        mainAxisExtent: 156,
+                        crossAxisSpacing: NexusSpace.md,
+                        mainAxisSpacing: NexusSpace.md,
+                      ),
+                  itemCount: jobs.length,
+                  itemBuilder: (BuildContext context, int index) =>
+                      _Tile(job: jobs[index]),
+                );
+              },
+            ),
+            const SizedBox(height: NexusSpace.lg),
+            Text(
+              PairedDevices.instance.devices.isEmpty
+                  ? 'No device is paired yet. Files, reminders and the '
+                        'clipboard still work on this one.'
+                  : 'Paired: ${PairedDevices.instance.devices.map((PairedDevice d) => d.name).join(', ')}.',
+              style: NexusType.caption.copyWith(color: palette.textTertiary),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// A file from this device to one paired peer, through the same link the
+  /// chat's "Send to…" uses.
+  Future<void> _sendFile(BuildContext context) async {
+    final MeshService? mesh = this.mesh;
+    if (mesh == null) {
+      _say(context, 'This build has no mesh, so nothing can be sent.');
+      return;
+    }
+    // The paired list the app keeps, which is the one the chat's send sheet
+    // offers: the mesh carries the connection, not the list of who to send to.
+    final List<PairedDevice> peers = PairedDevices.instance.devices;
+    if (peers.isEmpty) {
+      _say(context, 'Nothing is paired yet. Add a device in Devices.');
+      return;
+    }
+    final AttachmentPickers pickers = AttachmentPickers.current;
+    final picked = await pickers.pickFile();
+    if (picked == null || !context.mounted) return;
+    final PairedDevice? device = await showNexusActions<PairedDevice>(
+      context: context,
+      title: const Text('Send to'),
+      actions: (BuildContext popupContext) => <Widget>[
+        for (final PairedDevice peer in peers)
+          CupertinoActionSheetAction(
+            onPressed: () => Navigator.pop(popupContext, peer),
+            child: Text(peer.name),
+          ),
+      ],
+    );
+    if (device == null || !context.mounted) return;
+    final FileSendResult result = await FileLink.instance.send(
+      path: picked.path,
+      device: device,
+    );
+    if (!context.mounted) return;
+    _say(context, result.message);
+  }
+
+  /// What is set to ring, read from the store this device already keeps.
+  Future<void> _openReminders(BuildContext context) {
+    final MeshService? mesh = this.mesh;
+    if (mesh == null) {
+      _say(context, 'This build has no mesh, so there is no reminder store.');
+      return Future<void>.value();
+    }
+    final List<Reminder> pending = <Reminder>[
+      for (final String line in mesh.store.agentReminders)
+        if (Reminder.fromJsonLine(line) case final Reminder reminder) reminder,
+    ]..sort((Reminder a, Reminder b) => a.dueAt.compareTo(b.dueAt));
+    final NexusPalette palette = NexusPalette.of(context);
+    return showNexusSheet<void>(
+      context: context,
+      builder: (BuildContext context, ScrollController controller) =>
+          ListView(
+            controller: controller,
+            padding: const EdgeInsets.fromLTRB(
+              NexusSpace.page,
+              NexusSpace.sm,
+              NexusSpace.page,
+              NexusSpace.xxl,
+            ),
+            children: <Widget>[
+              Text(
+                'Reminders',
+                style: NexusType.title.copyWith(color: palette.textPrimary),
+              ),
+              const SizedBox(height: NexusSpace.md),
+              if (pending.isEmpty)
+                Text(
+                  'Nothing is set. Ask in Chat: “remind me to call Sam at 6”.',
+                  style: NexusType.body.copyWith(color: palette.textSecondary),
+                )
+              else
+                for (final Reminder reminder in pending)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      vertical: NexusSpace.sm,
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          reminder.text,
+                          style: NexusType.rowTitle.copyWith(
+                            color: palette.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: NexusSpace.xxs),
+                        Text(
+                          reminder.fired
+                              ? 'Rang already'
+                              : _dueLabel(reminder.dueAt),
+                          style: NexusType.caption.copyWith(
+                            color: palette.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+            ],
+          ),
+    );
+  }
+
+  /// One frame of this screen, then the viewer — which already knows how to
+  /// show a picture and how to send it on.
+  Future<void> _captureScreen(BuildContext context) async {
+    final ScreenCaptureResult result = await ScreenCapture.capture();
+    if (!context.mounted) return;
+    if (!result.ok) {
+      _say(context, result.message ?? 'No screenshot was taken.');
+      return;
+    }
+    await ImageViewerPage.open(
+      context,
+      result.path!,
+      caption: 'Screenshot',
+    );
+  }
+
+  /// What is on this device's clipboard, pushed to every paired peer through
+  /// the same broadcast the Settings row uses.
+  Future<void> _sendClipboard(BuildContext context) async {
+    final MeshService? mesh = this.mesh;
+    if (mesh == null) {
+      _say(context, 'This build has no mesh, so there is nothing to send to.');
+      return;
+    }
+    if (PairedDevices.instance.devices.isEmpty) {
+      _say(context, 'Nothing is paired yet. Add a device in Devices.');
+      return;
+    }
+    String text = '';
+    try {
+      // A clipboard that never answers must not leave the tile spinning: the
+      // read is bounded, and a timeout is the same answer as an empty one.
+      text =
+          (await mesh.clipboard.readText().timeout(
+            const Duration(seconds: 2),
+          )) ??
+          '';
+    } on Object {
+      text = '';
+    }
+    if (!context.mounted) return;
+    if (text.trim().isEmpty) {
+      _say(context, 'The clipboard is empty. Copy something first.');
+      return;
+    }
+    final int sent = await mesh.broadcastClipboard(text);
+    if (!context.mounted) return;
+    _say(
+      context,
+      sent == 0
+          ? 'No paired device is reachable right now.'
+          : 'Sent to $sent ${sent == 1 ? 'device' : 'devices'}.',
+    );
+  }
+
+  static String _dueLabel(DateTime dueAt) {
+    final DateTime now = DateTime.now();
+    final Duration left = dueAt.difference(now);
+    if (left.isNegative) return 'Overdue';
+    if (left.inMinutes < 60) return 'In ${left.inMinutes} min';
+    if (left.inHours < 24) return 'In ${left.inHours} h';
+    return 'In ${left.inDays} d';
+  }
+
+  static void _say(BuildContext context, String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        duration: const Duration(seconds: 3),
+      ),
+    );
+  }
+}
+
+/// One job, as data: the tile widget is the same for all of them.
+class _JobTile {
+  const _JobTile({
+    required this.key,
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+  });
+
+  final Key key;
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+}
+
+class _Tile extends StatelessWidget {
+  const _Tile({required this.job});
+
+  final _JobTile job;
+
+  @override
+  Widget build(BuildContext context) {
+    final NexusPalette palette = NexusPalette.of(context);
+    return NexusPressable(
+      key: job.key,
+      onTap: job.onTap,
+      tint: palette.accentTint(0.08),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: palette.surface,
+          borderRadius: NexusRadius.card,
+          border: Border.all(color: palette.separator, width: 0.5),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(NexusSpace.lg),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: palette.accentTint(0.14),
+                  borderRadius: NexusRadius.row,
+                ),
+                child: Icon(job.icon, size: 20, color: palette.accent),
+              ),
+              const Spacer(),
+              // Flexible, not fixed: at a large text size the words shrink to
+              // an ellipsis instead of overflowing the tile — a 3px stripe on
+              // a 320dp phone in landscape is still a broken screen.
+              Flexible(
+                child: Text(
+                  job.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: NexusType.rowTitle.copyWith(
+                    color: palette.textPrimary,
+                  ),
+                ),
+              ),
+              const SizedBox(height: NexusSpace.xxs),
+              Flexible(
+                child: Text(
+                  job.subtitle,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: NexusType.caption.copyWith(
+                    color: palette.textSecondary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

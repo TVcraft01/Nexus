@@ -145,6 +145,15 @@ void main() {
     addTearDown(tester.view.reset);
     await tester.pumpWidget(const NexusUiApp());
     await tester.pumpAndSettle();
+    // The app opens on the grid of jobs; this file is about the composer, so
+    // it starts on the chat page — one tab away, the way a thumb gets there.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NexusTabBar),
+        matching: find.text('Chat'),
+      ),
+    );
+    await tester.pumpAndSettle();
   }
 
   /// A temporary PNG that looks like a capture.

@@ -66,6 +66,7 @@ class DeviceCapabilities {
     this.platformOverride,
     this.ramBytes,
     this.hasNfcRadio,
+    this.ramUnreadable = false,
   });
 
   /// A test seam, in the same shape as [SpeechInput.override]: a test states
@@ -93,6 +94,13 @@ class DeviceCapabilities {
   /// The NFC radio's own answer, when a platform reported one: null means "not
   /// asked yet", false means "no radio, or nobody answered".
   final bool? hasNfcRadio;
+
+  /// Says that this device's memory could not be read, as Windows and macOS
+  /// cannot. [ramBytes] alone cannot say it: null there means "read it from
+  /// the device", which on Linux answers with the machine's real memory. A
+  /// caller — or a test on a 3 GB build machine — that needs the *unreadable*
+  /// case states it here instead of hoping the host cannot be measured.
+  final bool ramUnreadable;
 
   /// The platform the app is running on, as [defaultTargetPlatform] reports it.
   TargetPlatform get platform => platformOverride ?? defaultTargetPlatform;
@@ -150,6 +158,7 @@ class DeviceCapabilities {
   /// death, not to be a second gate.
   bool supportsOnDeviceAi() {
     if (!kOnDeviceAiPlatforms.contains(platform)) return false;
+    if (ramUnreadable) return true;
     final int? ram = ramBytes ?? totalRamBytes();
     if (ram == null) return true;
     return ram >= kLlmRamFloorBytes;

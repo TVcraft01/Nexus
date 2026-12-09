@@ -103,6 +103,15 @@ void main() {
     addTearDown(tester.view.reset);
     await tester.pumpWidget(const NexusUiApp());
     await tester.pumpAndSettle();
+    // The app opens on the grid of jobs; these sentences are typed into the
+    // composer, so the shell starts on the chat page.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NexusTabBar),
+        matching: find.text('Chat'),
+      ),
+    );
+    await tester.pumpAndSettle();
   }
 
   /// Types [phrase] and presses send. Returns false when the composer refused

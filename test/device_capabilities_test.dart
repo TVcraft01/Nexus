@@ -146,10 +146,14 @@ void main() {
 
     test('does not block a platform whose memory cannot be read', () {
       // Windows and macOS answer null to `totalRamBytes`; a device that cannot
-      // be measured is not a device that has failed the measurement.
+      // be measured is not a device that has failed the measurement. The case
+      // is stated rather than inherited: a Linux build machine answers with
+      // its own RAM, so leaving `ramBytes` null here would test *that* machine
+      // (a 3 GB container would fail this) instead of the rule.
       expect(
         const DeviceCapabilities(
           platformOverride: TargetPlatform.linux,
+          ramUnreadable: true,
         ).supportsOnDeviceAi(),
         isTrue,
       );

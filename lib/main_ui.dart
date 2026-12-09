@@ -85,7 +85,8 @@ import 'package:flutter_colorpicker/flutter_colorpicker.dart'
 import 'package:google_fonts/google_fonts.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:qr_flutter/qr_flutter.dart';
-import 'package:file_selector/file_selector.dart' show openFile;
+import 'package:file_selector/file_selector.dart'
+    show getDirectoryPath, openFile;
 import 'package:share_plus/share_plus.dart' show ShareParams, SharePlus, XFile;
 import 'package:url_launcher/url_launcher.dart';
 
@@ -143,7 +144,7 @@ import 'core/agent/rollback.dart';
 import 'core/agent/tool.dart';
 import 'core/device_actions.dart' show ActionResult, DeviceActionBackend;
 import 'core/phone_actions.dart' show PhoneActionBackend;
-import 'core/store.dart' show AgentPolicy, ControlPath;
+import 'core/store.dart' show AgentPolicy, ControlPath, NexusStore;
 import 'core/pair_bridge.dart';
 import 'core/pair_invite.dart';
 import 'core/pair_token.dart';
@@ -180,7 +181,24 @@ export 'core/thought.dart' show NexusThoughtSplit, splitNexusThought;
 import 'mesh/nearby.dart' show NearbyDevices;
 import 'core/version.dart';
 import 'ui/artifact_page.dart';
+import 'core/pc_control.dart'
+    show
+        PcControl,
+        PcOutcome,
+        PcSavedCommand,
+        addPcSharedFolder,
+        approvePcCommand,
+        forgetPcApproval,
+        pcApprovedCommands,
+        pcSharedFolders,
+        removePcSharedFolder,
+        savedPcCommands,
+        writePcCommands;
+import 'core/pc_gateway.dart' show PcGateway;
+import 'core/pc_remote.dart' show PcRemote;
+import 'ui/actions_page.dart' show ActionsPage;
 import 'ui/device_executor.dart' show DeviceExecutor;
+import 'ui/home_grid.dart';
 import 'ui/image_viewer_page.dart';
 import 'ui/local_files.dart' show openLocalFile;
 import 'ui/privacy_policy_view.dart' show PrivacyPolicyView;
@@ -203,6 +221,7 @@ part 'ui/connections_view.dart';
 part 'ui/home_tab.dart';
 part 'ui/live_mode_page.dart';
 part 'ui/settings_tab.dart';
+part 'ui/this_pc_page.dart';
 
 // ---------------------------------------------------------------------------
 // Tokens
@@ -1118,6 +1137,61 @@ NexusAccent accentFromSeed(int? seed) {
 /// is also the honest answer for a shell that has nothing to run requests for.
 /// The backends are injectable for the same reason the executor's own tests
 /// inject them: a test states which platform it is.
+/// The PC-control gateway this device uses to answer a phone's request.
+///
+/// Null when there is no store to read the saved commands and the owner's own
+/// folders from — a widget test, or a build with no services. The three PC verbs
+/// then answer that they cannot run here rather than pretending.
+PcGateway? pcGatewayFor(NexusStore? store) {
+  if (store == null) return null;
+  return PcGateway(
+    control: PcControl(
+      platform: Platform.operatingSystem,
+      commands: savedPcCommands(store),
+      roots: pcSharedFolders(store),
+    ),
+    approved: pcApprovedCommands(store),
+    remember: (String id) => approvePcCommand(store, id),
+  );
+}
+
+/// The paired desktop this device may control, and the sentence that explains
+/// why there is none when there is none.
+///
+/// A control is offered only when a desktop is paired AND reachable: a button
+/// that cannot work is not drawn, and the reason is what the page prints in its
+/// place.
+(PcRemote?, String) pcControlFor(MeshService? mesh) {
+  bool sawDesktop = false;
+  for (final PairedDevice device in PairedDevices.instance.devices) {
+    if (device.isThisDevice) continue;
+    final bool desktop =
+        device.platform == 'linux' || device.platform == 'windows';
+    if (!desktop) continue;
+    sawDesktop = true;
+    if (!device.online || mesh == null) continue;
+    return (
+      PcRemote(
+        pcName: device.name,
+        send: (AgentRequest request) => mesh.sendAgentRequest(device.id, request),
+      ),
+      '',
+    );
+  }
+  if (sawDesktop) {
+    return (
+      null,
+      'Your PC is paired but not reachable right now. Open Nexus on it, on the '
+          'same network, and this page will offer the three controls.',
+    );
+  }
+  return (
+    null,
+    'No PC is paired yet. Pair one in Devices to open files, focus windows and '
+        'run saved commands from this phone.',
+  );
+}
+
 @visibleForTesting
 DeviceExecutor? launchedExecutor(
   AppServices? services, {
@@ -1315,6 +1389,10 @@ class _NexusUiAppState extends State<NexusUiApp> {
     unawaited(IconService.instance.attach());
     Onboarding.isDone().then((bool done) {
       if (mounted) setState(() => _onboarded = done);
+      // Record the visit either way: the flag now means "this device has been
+      // opened" rather than "this device has been offered a model", so a later
+      // build cannot use an absent flag to bring back a first-run gate.
+      if (!done) unawaited(Onboarding.complete());
     });
     // Read the stored mode in the background: the shell does not wait for it,
     // and only the welcome screen's exit asks whether it needs an answer.
@@ -1425,6 +1503,55 @@ class _NexusUiAppState extends State<NexusUiApp> {
     }
   }
 
+  /// A PC request from a paired phone: run it, refuse it, or ask the owner of
+  /// this PC first — and always answer the phone.
+  ///
+  /// The peer's reply carries this device's own words, so the phone cannot show
+  /// a success this PC did not report. A "no" from the owner is a refusal with a
+  /// reason, not a silence.
+  Future<AgentDispatchResult> _runPcRequest(
+    PcGateway gateway,
+    IncomingAgentAction action,
+  ) async {
+    PcOutcome outcome = await gateway.handle(action.request);
+    if (outcome.needsConfirm) {
+      final bool yes = mounted && await _askPcConfirm(outcome.message);
+      outcome = yes
+          ? await gateway.confirmed(action.request)
+          : const PcOutcome.refused(
+              'The owner of the PC said no, so nothing ran.',
+            );
+    }
+    return AgentDispatchResult(
+      status: outcome.ok
+          ? AgentResultStatus.succeeded
+          : AgentResultStatus.denied,
+      message: outcome.message,
+    );
+  }
+
+  /// The one ask a saved command needs, on the machine that will run it.
+  Future<bool> _askPcConfirm(String message) async {
+    final bool? yes = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialog) => AlertDialog(
+        title: const Text('Run a saved command?'),
+        content: Text(message),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, false),
+            child: const Text('No'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('Run it'),
+          ),
+        ],
+      ),
+    );
+    return yes ?? false;
+  }
+
   /// The line a peer-initiated action writes on the user's screen.
   ///
   /// Built from the reply's own words, never from what this shell hoped
@@ -1444,6 +1571,10 @@ class _NexusUiAppState extends State<NexusUiApp> {
   /// play?" as "Unavailable" would call the feature broken when the sentence
   /// was merely incomplete.
   Future<AgentDispatchResult> _runPeerAction(IncomingAgentAction action) async {
+    final PcGateway? pc = pcGatewayFor(widget.services?.mesh.store);
+    if (pc != null && PcGateway.handles(action.request.action)) {
+      return _runPcRequest(pc, action);
+    }
     final DeviceExecutor? executor = _executor;
     if (executor == null) {
       return const AgentDispatchResult(
@@ -1523,23 +1654,6 @@ class _NexusUiAppState extends State<NexusUiApp> {
     unawaited(Appearance.setAccentSeed(value.seed.toARGB32()));
   }
 
-  /// The user left the welcome screen — by downloading a model or by skipping.
-  /// The flag is already written by the time this runs; this only swaps the
-  /// screen, so the tap they just made moves them forward in the same frame.
-  ///
-  /// This is also where the hybrid-mode question is decided, because this is
-  /// the one moment the app knows it has a first run in front of it. A store
-  /// that could not be read counts as answered: [needsChoice] is built on
-  /// `loaded`, and [InteractionModeSetting.attach] settles that either way.
-  Future<void> _finishOnboarding() async {
-    await InteractionModeSetting.instance.attach();
-    if (!mounted) return;
-    setState(() {
-      _onboarded = true;
-      _modeChosen = !InteractionModeSetting.instance.needsChoice;
-    });
-  }
-
   /// The first-run mode was chosen: save it, and move into the shell.
   Future<void> _finishModeChoice(InteractionMode mode) async {
     await InteractionModeSetting.instance.select(mode);
@@ -1594,7 +1708,23 @@ class _NexusUiAppState extends State<NexusUiApp> {
             onDarkModeChanged: (value) => setState(() => _dark = value),
             onAccentChanged: _setAccent,
           ),
-          false => WelcomeView(onDone: _finishOnboarding),
+          // A first run opens the same app: the grid of jobs, with no download
+          // offered and nothing to set up. The model lives in Settings, and
+          // the app is complete without it.
+          false => NexusShell(
+            followSystem: _followSystem,
+            darkMode: _dark,
+            accent: _accent,
+            mesh: widget.services?.mesh,
+            services: widget.services,
+            executor: _executor,
+            peerRequest: _peerRequest,
+            onPeerRequestAnswered: _answerPeerRequest,
+            onFollowSystemChanged: (value) =>
+                setState(() => _followSystem = value),
+            onDarkModeChanged: (value) => setState(() => _dark = value),
+            onAccentChanged: _setAccent,
+          ),
           // The ground the shell would paint, with nothing on it. Deliberately
           // blank rather than a logo: a mark that appears and vanishes inside
           // one frame is a flicker, and this window is not long enough to read
@@ -2404,10 +2534,14 @@ class _NexusShellState extends State<NexusShell> {
 
   /// How many pages the stack holds right now: the Logs tab has to be able to
   /// check that the tab it is locking still exists.
-  int get _pageCount => 4 + (_developerMode ? 1 : 0);
+  int get _pageCount => 5 + (_developerMode ? 1 : 0);
 
-  /// Where Home lives, for the same reason.
-  static const int _homeIndex = 0;
+  /// Where the chat lives. Home (0) is the grid of jobs, so the conversation
+  /// keeps its own page after Settings rather than owning the first one.
+  static const int _homeIndex = 4;
+
+  /// Where Files lives, named once for the grid's tile.
+  static const int _filesIndex = 1;
 
   @override
   Widget build(BuildContext context) {
@@ -2448,20 +2582,26 @@ class _NexusShellState extends State<NexusShell> {
         pageIndex: 2,
       ),
       const NexusTabSpec(
+        'Chat',
+        Icons.forum_outlined,
+        Icons.forum_rounded,
+        pageIndex: 4,
+      ),
+      const NexusTabSpec(
         'Settings',
         Icons.settings_outlined,
         Icons.settings_rounded,
         pageIndex: 3,
       ),
       if (_developerMode)
-        // Page 4, whatever position it holds in the bar: with Files hidden it
-        // is the fourth tab and the fifth page, and reading the position as the
+        // Page 5, whatever position it holds in the bar: with Files hidden it
+        // is the fourth tab and the sixth page, and reading the position as the
         // page would open Settings instead of the logs.
         const NexusTabSpec(
           'Logs',
           Icons.terminal_outlined,
           Icons.terminal_rounded,
-          pageIndex: 4,
+          pageIndex: 5,
         ),
     ];
     // One breakpoint, measured once: above it the conversation list is a
@@ -2497,14 +2637,39 @@ class _NexusShellState extends State<NexusShell> {
     final Widget pages = IndexedStack(
       index: _tab,
       children: <Widget>[
-        // The thread's own drawer is disabled while the sidebar owns history:
-        // two ways to open the same list, one of them a panel over the other
-        // list, is the kind of duplicate a wide layout exists to remove.
-        HomeTab(
-          refreshEpoch: _homeEpoch,
-          wide: hasSidebar,
-          cramped: crampedByKeyboard,
-          onOpenSettings: () => _select(_settingsIndex),
+        // Page 0 is the grid of jobs, not the composer: the app does not open
+        // on a chat, and every tile works with no model installed.
+        NexusHomeGrid(
+          mesh: widget.mesh,
+          onOpenFiles: () => _select(_filesIndex),
+          onOpenChat: () => _select(_homeIndex),
+          onOpenVoice: () => Navigator.of(context, rootNavigator: true)
+              .push<void>(
+                MaterialPageRoute<void>(
+                  builder: (BuildContext _) => const VoiceSettingsPage(),
+                ),
+              ),
+          // The actions page needs two things only the shell has: the runner
+          // that does something on this device, and the store the owner's own
+          // buttons live in. Both are passed as they are — null is a build
+          // without them, and the page then says so in place of the list.
+          onOpenActions: () => Navigator.of(context, rootNavigator: true)
+              .push<void>(
+                MaterialPageRoute<void>(
+                  builder: (BuildContext _) {
+                    final (PcRemote?, String) pc = pcControlFor(widget.mesh);
+                    return ActionsPage(
+                      run: widget.executor?.run,
+                      store: widget.mesh?.store,
+                      pc: pc.$1,
+                      pcReason: pc.$2,
+                    );
+                  },
+                ),
+              ),
+          actionsSubtitle: widget.executor == null
+              ? 'No action runner in this build, so nothing here would run.'
+              : 'Jobs this device can run, one tap each.',
         ),
         // The index in this stack is the design: 0 is Home, 1 is Files, and
         // only the page whose index matches the selected tab does work on
@@ -2528,6 +2693,15 @@ class _NexusShellState extends State<NexusShell> {
           refreshEpoch: _settingsEpoch,
           mesh: widget.mesh,
           services: widget.services,
+        ),
+        // The thread's own drawer is disabled while the sidebar owns history:
+        // two ways to open the same list, one of them a panel over the other
+        // list, is the kind of duplicate a wide layout exists to remove.
+        HomeTab(
+          refreshEpoch: _homeEpoch,
+          wide: hasSidebar,
+          cramped: crampedByKeyboard,
+          onOpenSettings: () => _select(_settingsIndex),
         ),
         if (_developerMode) const DeveloperLogsTab(),
       ],
@@ -2643,6 +2817,11 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
+    // A rail on a short window has no room for the wordmark above five
+    // destinations and the chat list: the mark is the first thing to go, not
+    // the rows a thumb needs. Without this, a landscape phone or a short
+    // desktop window overflowed the column by a few pixels.
+    final bool short = MediaQuery.sizeOf(context).height < kNexusShortHeight;
     return Material(
       color: c.background,
       child: SafeArea(
@@ -2650,29 +2829,32 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 18, 12, 14),
-              child: Row(
-                children: <Widget>[
-                  Container(
-                    width: 28,
-                    height: 28,
-                    decoration: BoxDecoration(
-                      color: c.accent,
-                      borderRadius: const BorderRadius.all(Radius.circular(8)),
+            if (!short)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 18, 12, 14),
+                child: Row(
+                  children: <Widget>[
+                    Container(
+                      width: 28,
+                      height: 28,
+                      decoration: BoxDecoration(
+                        color: c.accent,
+                        borderRadius: const BorderRadius.all(
+                          Radius.circular(8),
+                        ),
+                      ),
+                      alignment: Alignment.center,
+                      child: Icon(
+                        Icons.auto_awesome_rounded,
+                        size: 16,
+                        color: c.onAccent,
+                      ),
                     ),
-                    alignment: Alignment.center,
-                    child: Icon(
-                      Icons.auto_awesome_rounded,
-                      size: 16,
-                      color: c.onAccent,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Text('Nexus', style: NexusType.wordmark(c)),
-                ],
+                    const SizedBox(width: 10),
+                    Text('Nexus', style: NexusType.wordmark(c)),
+                  ],
+                ),
               ),
-            ),
             for (int i = 0; i < widget.tabs.length; i++)
               _WideNavRow(
                 spec: widget.tabs[i],

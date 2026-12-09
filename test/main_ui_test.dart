@@ -46,6 +46,7 @@ import 'package:nexus/core/vision_ai_service.dart';
 import 'package:nexus/core/voice_settings.dart';
 import 'package:nexus/main_ui.dart';
 import 'package:nexus/ui/artifact_page.dart';
+import 'package:nexus/ui/home_grid.dart';
 import 'package:nexus/ui/text_file_page.dart';
 import 'package:nexus/mesh/updater.dart' show UpdateCheck, UpdateInfo;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -587,7 +588,15 @@ void main() {
     // checks), so every test starts from "never asked", and no test can leave
     // the next one with a microphone it believes is permanently refused.
     MicrophoneAccess.debugReset();
-    DeviceCapabilities.override = null;
+    // The shell's screens are the subject of this file, and several of them are
+    // the model rows: they are drawn on a machine with memory for the weights.
+    // Stating that is the point — inheriting the build machine's RAM would make
+    // these tests about the machine (a 3 GB container hides the rows) instead
+    // of about the screen. The RAM rule itself is owned by
+    // device_capabilities_test.dart, which states every case it asserts.
+    DeviceCapabilities.override = () => const DeviceCapabilities(
+      ramBytes: 8 * 1024 * 1024 * 1024,
+    );
     // Every test starts with a phone that has no hands. Only the tests about
     // actions give it a recorder, so an old test can never be the reason a new
     // one's torch came on.
@@ -635,6 +644,16 @@ void main() {
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);
     await tester.pumpWidget(const NexusUiApp());
+    await tester.pumpAndSettle();
+    // The app now opens on the grid of jobs, not on a composer. This file is
+    // about the chat and the shell's rows, so every test starts on the chat
+    // page — the grid itself has its own test below.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NexusTabBar),
+        matching: find.text('Chat'),
+      ),
+    );
     await tester.pumpAndSettle();
   }
 
@@ -764,28 +783,39 @@ void main() {
       )
       .color!;
 
-  testWidgets('opens on Home with a welcome and nothing said yet', (
+  testWidgets('opens on the grid of jobs, and the chat is one tile away', (
     tester,
   ) async {
-    await pumpShell(tester);
-
-    // The welcome is a heading, not a message: the screen used to open with an
-    // assistant sentence and a question nobody had asked, drawn by the same code
-    // as a real answer — so the first thing the app "said" was its own.
-    expect(find.text('Hey, what do you need?'), findsOneWidget);
-    expect(find.text('What’s in my Downloads?'), findsNothing);
-    expect(
-      find.textContaining('Everything stays on your devices'),
-      findsNothing,
-    );
-    expect(find.byType(NexusChatBubble), findsNothing);
-    expect(find.byTooltip(kNexusCopyTooltip), findsNothing);
-    expect(find.text('Message Nexus'), findsOneWidget);
+    // Pumped without the pumpShell shortcut, because the first screen is the
+    // subject here: the app must not open on a composer.
+    tester.view.physicalSize = const Size(1170, 2532);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(const NexusUiApp());
+    await tester.pumpAndSettle();
 
     final home = tester.widget<IndexedStack>(find.byType(IndexedStack));
     expect(home.index, 0);
+    for (final Key tile in <Key>[
+      kNexusTileFiles,
+      kNexusTileSend,
+      kNexusTileReminders,
+      kNexusTileActions,
+      kNexusTileScreen,
+      kNexusTileClipboard,
+      kNexusTileVoice,
+      kNexusTileChat,
+    ]) {
+      expect(find.byKey(tile), findsOneWidget);
+    }
+    expect(find.text('Message Nexus'), findsNothing);
+    expect(find.byType(TextField), findsNothing);
+    expect(find.text('Download Recommended AI'), findsNothing);
 
-    // The composer starts as a mic, because there is nothing to send.
+    // The chat is a tile, not the centre: one tap, then the composer.
+    await tester.tap(find.byKey(kNexusTileChat));
+    await tester.pumpAndSettle();
+    expect(find.text('Message Nexus'), findsOneWidget);
     expect(micButton(), findsOneWidget);
     expect(sendButton(), findsNothing);
   });
@@ -1768,11 +1798,15 @@ void main() {
   ) async {
     await pumpShell(tester);
 
-    expect(tabIconColor(tester, Icons.home_rounded), kNexusAccent);
+    // pumpShell lands on Chat, so Chat is the lit destination and the two
+    // beside it are not.
+    expect(tabIconColor(tester, Icons.forum_rounded), kNexusAccent);
+    expect(tabIconColor(tester, Icons.home_outlined), isNot(kNexusAccent));
     expect(tabIconColor(tester, Icons.folder_outlined), isNot(kNexusAccent));
 
     await openTab(tester, 'Files', 1);
     expect(tabIconColor(tester, Icons.folder_rounded), kNexusAccent);
+    expect(tabIconColor(tester, Icons.forum_outlined), isNot(kNexusAccent));
     expect(tabIconColor(tester, Icons.home_outlined), isNot(kNexusAccent));
   });
 
@@ -2224,7 +2258,7 @@ void main() {
       greaterThan(settingsBefore),
     );
 
-    await openTab(tester, 'Home', 0);
+    await openTab(tester, 'Chat', 4);
     await tester.pumpAndSettle();
     expect(tester.widget<HomeTab>(home).refreshEpoch, greaterThan(homeBefore));
   });
@@ -2477,7 +2511,7 @@ void main() {
         .controller!;
     expect(controller.offset, greaterThan(0));
 
-    await openTab(tester, 'Home', 0);
+    await openTab(tester, 'Chat', 4);
     await openTab(tester, 'Settings', 3);
 
     expect(controller.offset, 0);
@@ -2509,7 +2543,7 @@ void main() {
     await openTab(tester, 'Settings', 3);
     await tapSwitchOn(tester, 'Use your device’s light or dark setting');
     await tapSwitchOn(tester, 'Dark mode');
-    await openTab(tester, 'Home', 0);
+    await openTab(tester, 'Chat', 4);
 
     expect(pillIn(NexusUiColors.dark.surface), findsWidgets);
     expect(pillIn(NexusUiColors.light.surface), findsNothing);
@@ -4772,7 +4806,7 @@ void main() {
     await openTab(tester, 'Settings', 3);
     await tapSwitchOn(tester, 'Use your device’s light or dark setting');
     await tapSwitchOn(tester, 'Dark mode');
-    await openTab(tester, 'Home', 0);
+    await openTab(tester, 'Chat', 4);
 
     await openLive(tester);
     expect(
@@ -5015,6 +5049,14 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpWidget(const NexusUiApp());
     await tester.pumpAndSettle();
+    // A relaunch opens on the grid; the chat is one tile away.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NexusTabBar),
+        matching: find.text('Chat'),
+      ),
+    );
+    await tester.pumpAndSettle();
 
     expect(find.text('what is a mesh?'), findsOneWidget);
     expect(find.text(ollama.reply), findsOneWidget);
@@ -5120,7 +5162,7 @@ void main() {
 
     // Nothing was deleted on the way through Settings.
     expect(chat.hasChat, isTrue);
-    await openTab(tester, 'Home', 0);
+    await openTab(tester, 'Chat', 4);
     expect(find.text('what is a mesh?'), findsOneWidget);
   });
 
@@ -5235,6 +5277,14 @@ void main() {
     expect(chat.entries.last.system, isTrue);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpWidget(const NexusUiApp());
+    await tester.pumpAndSettle();
+    // A relaunch opens on the grid; the chat is one tile away.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NexusTabBar),
+        matching: find.text('Chat'),
+      ),
+    );
     await tester.pumpAndSettle();
     expect(find.byKey(kNexusSystemBubble), findsOneWidget);
     expect(find.text('Flashlight on.'), findsOneWidget);
@@ -6025,7 +6075,7 @@ void main() {
     await openTab(tester, 'Settings', 3);
     await tapSwitchOn(tester, 'Use your device’s light or dark setting');
     await tapSwitchOn(tester, 'Dark mode');
-    await openTab(tester, 'Home', 0);
+    await openTab(tester, 'Chat', 4);
     await openLive(tester);
 
     ollama.reply = 'A long answer that is still being read out.';

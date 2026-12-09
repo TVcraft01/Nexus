@@ -19,6 +19,7 @@ import 'package:flutter/foundation.dart'
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus/core/chat_log.dart';
+import 'package:nexus/core/device_capabilities.dart';
 import 'package:nexus/core/local_ai_service.dart';
 import 'package:nexus/core/local_library.dart';
 import 'package:nexus/core/log_service.dart';
@@ -66,6 +67,12 @@ void main() {
     LocalAiService.override = () => const _SilentBrain();
     ChatLog.override = () => ChatLog(store: MemoryChatLogStore());
     Onboarding.debugOverride = true;
+    // This file is about what each platform is offered, not about how much
+    // memory the build machine has: a phone with room for the weights is
+    // stated, so the rows under test are the rows every such phone sees.
+    DeviceCapabilities.override = () => const DeviceCapabilities(
+      ramBytes: 8 * 1024 * 1024 * 1024,
+    );
     LocalLibrary.override = () => const _EmptyLibrary();
     SystemPrompt.override = null;
     SystemPrompt.debugReset();
@@ -77,6 +84,7 @@ void main() {
     ChatLog.override = null;
     ChatLog.debugReset();
     Onboarding.debugOverride = null;
+    DeviceCapabilities.override = null;
     LocalLibrary.override = null;
     SystemPrompt.override = null;
     SystemPrompt.debugReset();

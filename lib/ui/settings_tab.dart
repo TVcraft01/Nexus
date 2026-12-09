@@ -161,6 +161,12 @@ class _SettingsTabState extends State<SettingsTab> {
   /// wake word is Android-only (openWakeWord over ONNX Runtime) and spoken
   /// replies are the platform's own TTS, wired up for Android here; a device
   /// with neither gets no Voice section rather than a screen of dead switches.
+  /// Whether this build runs on a desktop, where the folder picker and the
+  /// shell a saved command needs both exist. The page writes the two lists the
+  /// phone reads, so it is shown only where those lists can be used.
+  bool get _thisPcAvailable =>
+      widget.services != null && (Platform.isLinux || Platform.isWindows);
+
   bool get _voiceSupported =>
       DeviceCapabilities.current.supportsWakeWord ||
       DeviceCapabilities.current.supportsSpokenReplies;
@@ -716,7 +722,7 @@ class _SettingsTabState extends State<SettingsTab> {
               trailing: const NexusChevron(),
               onTap: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
-                  builder: (routeContext) => const _VoiceSettingsPage(),
+                  builder: (routeContext) => const VoiceSettingsPage(),
                 ),
               ),
             ),
@@ -812,6 +818,26 @@ class _SettingsTabState extends State<SettingsTab> {
               );
             },
           ),
+          // The two lists a paired phone is allowed to use. They are the
+          // reason the phone's Open and Run controls can do anything at all, so
+          // the row sits here, next to what Nexus may touch, rather than in a
+          // developer screen.
+          if (_thisPcAvailable) ...<Widget>[
+            const NexusSectionLabel('This PC'),
+            NexusRow(
+              key: kNexusThisPcRow,
+              title: 'This PC',
+              subtitle: 'Folders and commands a paired phone may use',
+              leading: const NexusIconTile(Icons.desktop_windows_outlined),
+              trailing: const NexusChevron(),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (BuildContext _) =>
+                      ThisPcPage(store: widget.services!.mesh.store),
+                ),
+              ),
+            ),
+          ],
           const NexusSectionLabel('Connections'),
           NexusRow(
             key: kNexusConnectionsRow,
@@ -1639,14 +1665,14 @@ class _IconPicker extends StatelessWidget {
 
 /// The one pushed page in the shell, so the back gesture has something real to
 /// do: the voice controls the Settings tab points at.
-class _VoiceSettingsPage extends StatefulWidget {
-  const _VoiceSettingsPage();
+class VoiceSettingsPage extends StatefulWidget {
+  const VoiceSettingsPage({super.key});
 
   @override
-  State<_VoiceSettingsPage> createState() => _VoiceSettingsPageState();
+  State<VoiceSettingsPage> createState() => _VoiceSettingsPageState();
 }
 
-class _VoiceSettingsPageState extends State<_VoiceSettingsPage> {
+class _VoiceSettingsPageState extends State<VoiceSettingsPage> {
   late final VoiceSettings _voice = VoiceSettings.instance;
 
   @override
