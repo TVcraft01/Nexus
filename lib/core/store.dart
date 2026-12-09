@@ -526,6 +526,54 @@ class NexusStore {
     _agentSection()['reminders'] = List<String>.of(value);
   }
 
+  /// The owner's own one-tap buttons, as JSON strings (see
+  /// `core/saved_buttons.dart`). Strings rather than a schema so an entry a
+  /// newer build wrote is skipped rather than crashing an older one.
+  List<String> get savedButtons {
+    final Object? raw = _data['savedButtons'];
+    return raw is List
+        ? raw.whereType<String>().toList()
+        : const <String>[];
+  }
+
+  set savedButtons(List<String> value) {
+    _data['savedButtons'] = List<String>.of(value);
+  }
+
+  /// The commands the owner saved on this PC — the only text a paired device
+  /// may ask to run (see `core/pc_control.dart`). JSON strings for the same
+  /// reason the buttons are.
+  List<String> get pcCommands {
+    final Object? raw = _data['pcCommands'];
+    return raw is List ? raw.whereType<String>().toList() : const <String>[];
+  }
+
+  set pcCommands(List<String> value) {
+    _data['pcCommands'] = List<String>.of(value);
+  }
+
+  /// The folders this PC lets a paired phone open files from. Empty means none
+  /// have been shared yet, and every path request is refused.
+  List<String> get pcRoots {
+    final Object? raw = _data['pcRoots'];
+    return raw is List ? raw.whereType<String>().toList() : const <String>[];
+  }
+
+  set pcRoots(List<String> value) {
+    _data['pcRoots'] = List<String>.of(value);
+  }
+
+  /// The saved commands the owner has already said yes to, by id — the yes he
+  /// gave on the PC itself the first time a phone asked for one.
+  List<String> get pcApprovals {
+    final Object? raw = _data['pcApprovals'];
+    return raw is List ? raw.whereType<String>().toList() : const <String>[];
+  }
+
+  set pcApprovals(List<String> value) {
+    _data['pcApprovals'] = List<String>.of(value);
+  }
+
   Map<String, dynamic> _agentSection() =>
       _data.putIfAbsent('agent', () => <String, dynamic>{})
           as Map<String, dynamic>;
