@@ -11,6 +11,11 @@
 **/DerivedData/
 Icon?
 **/Pods/
+# Not committed on purpose. A committed Podfile.lock that falls out of step
+# with the Podfile makes Xcode refuse to build with "The sandbox is not in
+# sync with the Podfile.lock". CI installs the pods from scratch every build
+# instead (see the "Install CocoaPods from scratch" step in codemagic.yaml).
+**/Podfile.lock
 **/.symlinks/
 profile
 xcuserdata
