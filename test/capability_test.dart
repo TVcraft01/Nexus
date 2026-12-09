@@ -78,6 +78,11 @@ const _allActionIds = <String>[
   AgentActions.findDevice,
   AgentActions.ringDevice,
   AgentActions.fileFetch,
+  AgentActions.pcOpenPath,
+  AgentActions.pcFocusWindow,
+  AgentActions.pcRunSaved,
+  AgentActions.pcList,
+  AgentActions.pcBrowse,
 ];
 
 /// The exact capability set this device used to hand-write for a phone.

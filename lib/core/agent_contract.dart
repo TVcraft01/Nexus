@@ -100,6 +100,20 @@ abstract final class AgentActions {
   /// request travels phone -> PC; the PC locates the file and streams it
   /// back. No cloud, no model — a deterministic, local-only transfer.
   static const fileFetch = 'file.fetch';
+
+  // --- PC control: what a paired phone may ask a desktop to do ----------
+  // Keyed requests, not sentences: a path, a window title, or the id of a
+  // command saved on the PC. See `core/pc_control.dart` for the rules.
+  static const pcOpenPath = 'pc.open';
+  static const pcFocusWindow = 'pc.focus';
+  static const pcRunSaved = 'pc.run';
+
+  /// Read-only: the folders this PC shares and the names of its saved commands.
+  /// The phone shows a picker instead of asking a person to type an id.
+  static const pcList = 'pc.list';
+
+  /// Read-only: one level of one shared folder, so the phone can pick a file.
+  static const pcBrowse = 'pc.browse';
 }
 
 /// "play hotline bling on spotify": the known music players the assistant
@@ -486,10 +500,16 @@ class AgentDispatchResult {
   final String message;
   final AgentDispatch? dispatch;
 
+  /// The list a read-only action answered with (a PC share list, a folder
+  /// listing). Null for every other answer, and never sent when empty, so an
+  /// ordinary reply still fits in a message and a sentence.
+  final Map<String, dynamic>? data;
+
   const AgentDispatchResult({
     required this.status,
     this.message = '',
     this.dispatch,
+    this.data,
   });
 }
 
