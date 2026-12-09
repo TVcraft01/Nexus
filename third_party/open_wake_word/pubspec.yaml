@@ -1,0 +1,52 @@
+name: open_wake_word
+description: "Vendored openWakeWord FFI plugin: Android only. A Flutter FFI plugin for openWakeWord, providing efficient on-device wake word detection."
+version: 0.3.0
+homepage: https://github.com/gustavotr/open-wake-word-flutter
+repository: https://github.com/gustavotr/open-wake-word-flutter
+issue_tracker: https://github.com/gustavotr/open-wake-word-flutter/issues
+
+# This is open_wake_word 0.3.0 from pub.dev, copied into the repository and
+# changed in exactly one way: the `ios` half is gone.
+#
+# Why: its iOS podspec depends on the `onnxruntime-c` pod, and that pod's
+# download URL is dead —
+#
+#   https://onnxruntimepackages.z14.web.core.windows.net/pod-archive-onnxruntime-c-1.17.1.zip
+#   curl: (22) The requested URL returned error: 404
+#
+# so `pod install` stops before a single line of iOS code is compiled.
+#
+# The wake word runs on Android only (`DeviceCapabilities.supportsWakeWord` ==
+# Android; see lib/mesh/wake_word.dart). Its iOS half was never used: it had
+# never even been compiled by its author. So this copy keeps `android/`, `src/`
+# and `lib/` byte for byte, and declares no iOS platform. Flutter then hands
+# iOS CocoaPods no podspec from this plugin, and nothing from onnxruntime is in
+# the pod graph. Android builds exactly as it did from pub.dev.
+#
+# The rest of the file is the upstream one.
+
+environment:
+  sdk: ^3.9.2
+  flutter: '>=3.3.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  plugin_platform_interface: ^2.0.2
+  path_provider: ^2.1.5
+  ffi: ^2.1.3
+
+dev_dependencies:
+  ffigen: ^13.0.0
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  plugin:
+    # No `ios:` entry, on purpose — see the note above. An FFI plugin with no
+    # iOS platform contributes no pod, so `pod install` never asks for
+    # onnxruntime-c.
+    platforms:
+      android:
+        ffiPlugin: true

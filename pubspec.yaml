@@ -29,6 +29,11 @@ dependencies:
   url_launcher: ^6.2.0
   web_socket_channel: ^3.0.0
   llamadart: ^0.11.1
+  # Vendored, Android-only copy: `dependency_overrides` below points here.
+  # Upstream 0.3.0's iOS podspec depends on the `onnxruntime-c` pod, whose
+  # archive URL is dead (404), so `pod install` failed before any iOS code was
+  # compiled. The copy keeps the Android half untouched and declares no iOS
+  # platform, so iOS gets no pod from it — see third_party/open_wake_word.
   open_wake_word: ^0.3.0
   google_fonts: ^6.3.3
   # The PC's Ollama, over HTTP on the local network — see
@@ -54,6 +59,18 @@ dependencies:
     sdk: flutter
   share_plus: ^13.3.1
   dartssh2: ^4.1.0
+
+# The wake word is a plugin with a native half, and its pub.dev iOS half cannot
+# be installed: `onnxruntime-c` 1.17.1 is fetched from a URL that now answers
+# 404, which stopped `pod install` and the whole unsigned iOS build with it.
+#
+# The copy in third_party/open_wake_word is upstream 0.3.0 with the iOS half
+# removed — no podspec, no pod dependency — and its Android half unchanged, so
+# the wake word still runs on the platform that has it. Nothing changes for
+# Android; iOS stops asking CocoaPods for a pod it cannot download.
+dependency_overrides:
+  open_wake_word:
+    path: third_party/open_wake_word
 
 dev_dependencies:
   flutter_test:

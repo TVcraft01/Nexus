@@ -6,6 +6,7 @@ import 'package:flutter/services.dart' show EventChannel, MethodChannel;
 import 'package:open_wake_word/open_wake_word.dart';
 
 import '../core/device_capabilities.dart' show DeviceCapabilities;
+import '../core/device_actions.dart' show gapAnswer;
 
 /// The wake word ("Hey Jarvis" placeholder; a trained `nexus.onnx` later).
 ///
@@ -39,6 +40,13 @@ abstract class WakeWordEngine {
 }
 
 /// The real on-device openWakeWord engine (FFI + ONNX Runtime).
+///
+/// Android only. The plugin's native half is not in the iOS build — the copy in
+/// `third_party/open_wake_word` declares no iOS platform, because upstream's
+/// iOS podspec needs the `onnxruntime-c` pod and that pod's archive URL is dead
+/// (404), which stopped `pod install`. So on iOS the FFI symbols this class
+/// looks up do not exist, and [UnsupportedWakeWordEngine] is the engine that
+/// gets built instead.
 class OpenWakeWordEngine implements WakeWordEngine {
   @override
   Future<bool> init() => OpenWakeWord.init(
@@ -55,6 +63,54 @@ class OpenWakeWordEngine implements WakeWordEngine {
 
   @override
   void destroy() => OpenWakeWord.destroy();
+}
+
+/// The engine on a platform that has none: no FFI, no ONNX, no microphone.
+///
+/// This is the second line of defence. [WakeWord.startIfSupported] refuses
+/// before a controller is built, so the app never gets here; a controller built
+/// directly — by a test, or by a future caller that forgot the gate — still
+/// reports the truth once and touches nothing native. `init` returning false is
+/// what every other failure path returns, so [WakeWordController.start] stops
+/// with the same sentence it would use for a denied microphone.
+///
+/// The sentence is [gapAnswer], not a bare verdict: it names what could not
+/// happen and the system that can do it, which is the rule every "Nexus cannot
+/// do that here" answer in this app follows (`test/platform_gap_test.dart`).
+class UnsupportedWakeWordEngine implements WakeWordEngine {
+  const UnsupportedWakeWordEngine();
+
+  @override
+  Future<bool> init() async {
+    debugPrint(
+      'NEXUS wake: ${gapAnswer('listen for "${WakeWordModels.keywordSpoken}"', 'your phone')}',
+    );
+    return false;
+  }
+
+  @override
+  void processAudio(Int16List chunk) {}
+
+  @override
+  bool get isActivated => false;
+
+  @override
+  void destroy() {}
+}
+
+/// The engine this build can actually run.
+///
+/// One question, asked once: does this platform carry the openWakeWord native
+/// half ([DeviceCapabilities.supportsWakeWord])? Android builds the real
+/// engine; every other platform gets the stub, which is honest about it and
+/// loads no library. Choosing here, rather than inside
+/// [OpenWakeWordEngine.init], keeps the FFI lookup itself out of reach on a
+/// platform that has no library to look it up in.
+WakeWordEngine wakeWordEngineFor([DeviceCapabilities? capabilities]) {
+  final onDevice = capabilities ?? DeviceCapabilities.current;
+  return onDevice.supportsWakeWord
+      ? OpenWakeWordEngine()
+      : const UnsupportedWakeWordEngine();
 }
 
 /// Platform side of the wake word: the Kotlin AudioRecord loop. The same
@@ -119,7 +175,7 @@ class WakeWordController {
     WakeWordPlatform? platform,
     this.cooldown = const Duration(seconds: 3),
     this.listenWindow = const Duration(seconds: 5),
-  }) : engine = engine ?? OpenWakeWordEngine(),
+  }) : engine = engine ?? wakeWordEngineFor(),
        platform = platform ?? WakeWordPlatform();
 
   final WakeWordEngine engine;

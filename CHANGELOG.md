@@ -51,6 +51,13 @@ sprint and earlier work is not listed. The format follows
 
 ### Fixed
 
+- **The unsigned iOS build no longer stops at `pod install`.** The wake-word
+  plugin's iOS half depended on the `onnxruntime-c` pod, and that pod's archive
+  URL now answers 404, so `pod install` died before a line of iOS code was
+  compiled. The plugin is vendored in `third_party/open_wake_word`: its Android
+  half is unchanged, and it declares no iOS platform, so iOS gets no pod from
+  it. Android keeps the wake word; on iOS the engine now says it is not
+  available on this platform and does nothing.
 - **The pair screen could be filled in but never submitted.** The submit
   buttons read the text field when the page was built, and typing does not
   rebuild the page, so "Use this code" and "Check answer" stayed disabled with
