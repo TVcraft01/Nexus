@@ -5,8 +5,48 @@ workflows:
     environment:
       flutter: stable
     scripts:
-      - name: Get Flutter packages
-        script: flutter pub get
+      # Clean first, so nothing from an earlier build survives: flutter clean
+      # drops build/, .dart_tool/ and ios/Flutter/Generated.xcconfig, which is
+      # the file the Podfile reads Flutter's paths from.
+      - name: Clean and get Flutter packages
+        script: |
+          flutter clean
+          flutter pub get
+
+      # Why this step deletes the lock instead of trusting it:
+      #
+      # The build after it once failed with
+      #
+      #   Error (Xcode): The sandbox is not in sync with the Podfile.lock.
+      #   Run 'pod install' or update your CocoaPods installation.
+      #
+      # `pod install` had run and finished in under a second, because a
+      # Podfile.lock from the cached checkout matched the pods it expected and
+      # the plugin set had changed underneath it. A lock file that is out of
+      # step with the Podfile makes Xcode refuse to build.
+      #
+      # So the lock is removed and the pods are installed again from the
+      # Podfile and pubspec.lock. --repo-update also refreshes the CocoaPods
+      # spec repo, so a new or moved pod version does not fail here.
+      #
+      # Do not add `pod deintegrate` here: the Xcode project keeps its
+      # CocoaPods setup. Only the resolved pods are made fresh.
+      - name: Install CocoaPods from scratch
+        script: |
+          set -e
+          cd ios
+          rm -f Podfile.lock
+          rm -rf Pods
+          pod install --repo-update
+          # Xcode compares these two files to decide the sandbox is in sync.
+          # If they differ, fail here with a clear line instead of inside Xcode.
+          test -f Pods/Manifest.lock
+          if ! diff -q Podfile.lock Pods/Manifest.lock; then
+            echo "Podfile.lock and Pods/Manifest.lock differ after pod install"
+            exit 1
+          fi
+          echo "CocoaPods is in sync: $(grep -c '^  - ' Podfile.lock) pod entries"
+
       - name: Build iOS without signing
         script: flutter build ios --release --no-codesign
     artifacts:
