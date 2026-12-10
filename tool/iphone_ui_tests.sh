@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Run every phone test on the attached iPhone, and keep the pictures it takes.
+#
+#     tool/iphone_ui_tests.sh                 # the owner's iPhone 6s
+#     tool/iphone_ui_tests.sh <udid>          # any other attached iPhone
+#
+# Each test is one `flutter drive` run against a debug build of this app: the
+# app starts with its own providers, its own store and its own mesh, and the
+# test inside it moves through the real screens. The screenshots land in
+# `screenshots/` on this PC, named after the test that took them.
+#
+# `iproxy` is not used: a phone attached by USB is reached directly over the
+# usbmux socket, which `flutter` already speaks. `iproxy` is only for forwarding
+# a device port to a host that cannot talk to the phone itself — for example a
+# Linux machine driving an iPhone over the network — and this is neither.
+#
+# A debug build needs a development provisioning profile for this app's bundle
+# id. If the profile refuses it, the build fails and this script stops with the
+# build's own last lines; nothing below is run on a guess.
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 1
+
+UDID="${1:-d9be148c5044f445208a591d41ea2c427da44fbc}"
+DRIVER="test_driver/integration_test.dart"
+OUT="screenshots"
+
+TESTS=(
+  phone_home_cards_test
+  phone_reminders_test
+  phone_add_reminder_test
+  phone_no_model_test
+  phone_tabs_and_cards_test
+)
+
+# Every picture a full run must leave behind. A test that passes without its
+# screenshot is not a run anybody can look at, so a missing file fails here.
+SHOTS=(
+  01-home-cards
+  02-home-cards-bottom
+  03-reminders-sheet-open
+  04-reminders-sheet-closed
+  05-reminder-draft-and-keyboard
+  06-chat-no-model
+  07-chat-no-model-settings
+  08-home
+  09-tab-devices
+  09-tab-chat
+  09-tab-settings
+  10-card-files
+  11-card-reminders
+  12-card-actions
+  13-card-voice
+  14-card-screenshot
+  15-card-chat
+)
+
+echo "== iPhone $UDID =="
+if ! flutter devices 2>/dev/null | grep -q "$UDID"; then
+  echo "This phone is not attached: no device answers to $UDID."
+  echo "Attach it by USB, unlock it, and tap Trust if the phone asks."
+  exit 1
+fi
+
+rm -rf "$OUT"
+mkdir -p "$OUT"
+
+flutter pub get || exit 1
+
+for test in "${TESTS[@]}"; do
+  echo
+  echo "== $test =="
+  log="/tmp/${test}.log"
+  flutter drive \
+    --driver="$DRIVER" \
+    --target="integration_test/${test}.dart" \
+    -d "$UDID" 2>&1 | tee "$log"
+  status="${PIPESTATUS[0]}"
+  if [ "$status" -ne 0 ]; then
+    echo
+    echo "STOPPED: $test did not pass on the phone (flutter drive exit $status)."
+    echo "The last lines of $log:"
+    tail -30 "$log"
+    exit "$status"
+  fi
+done
+
+echo
+echo "== screenshots =="
+missing=0
+for name in "${SHOTS[@]}"; do
+  if [ -f "$OUT/$name.png" ]; then
+    echo "  $OUT/$name.png"
+  else
+    echo "  MISSING $OUT/$name.png"
+    missing=$((missing + 1))
+  fi
+done
+
+if [ "$missing" -ne 0 ]; then
+  echo
+  echo "$missing screenshot(s) were not written. The test run is not proof."
+  exit 1
+fi
+
+echo
+echo "All ${#TESTS[@]} tests passed on the phone, and all ${#SHOTS[@]} screenshots are in $OUT/."

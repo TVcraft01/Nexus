@@ -32,6 +32,9 @@ migrate_working_dir/
 .pub/
 /build/
 /coverage/
+# The pictures the phone tests take (`tool/iphone_ui_tests.sh`). Output, not
+# source: they are the proof of one run on one phone, not something to commit.
+/screenshots/
 
 # Symbolication related
 app.*.symbols
