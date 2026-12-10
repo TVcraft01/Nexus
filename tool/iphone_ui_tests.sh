@@ -25,6 +25,7 @@ DRIVER="test_driver/integration_test.dart"
 OUT="screenshots"
 
 TESTS=(
+  phone_talk_card_test
   phone_home_cards_test
   phone_reminders_test
   phone_add_reminder_test
@@ -52,6 +53,9 @@ SHOTS=(
   13-card-voice
   14-card-screenshot
   15-card-chat
+  16-card-talk
+  17-talk-not-here
+  18-talk-type-instead
 )
 
 echo "== iPhone $UDID =="

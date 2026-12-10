@@ -94,6 +94,7 @@ Future<void> _pumpGrid(
           onOpenChat: () => opened.add('chat'),
           onOpenVoice: () => opened.add('voice'),
           onOpenActions: () => opened.add('actions'),
+          onTalk: () => opened.add('talk'),
           onAddReminder: () => opened.add('add-reminder'),
         ),
       ),

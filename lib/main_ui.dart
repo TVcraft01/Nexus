@@ -2644,6 +2644,13 @@ class _NexusShellState extends State<NexusShell> {
           mesh: widget.mesh,
           onOpenFiles: () => _select(_filesIndex),
           onOpenChat: () => _select(_homeIndex),
+          // Talking is the chat tab's job, so the tile switches there and asks
+          // it to start a session: one microphone, one permission ask, one
+          // page — the same path the composer's live button uses.
+          onTalk: () {
+            _select(_homeIndex);
+            requestTalk();
+          },
           onOpenVoice: () => Navigator.of(context, rootNavigator: true)
               .push<void>(
                 MaterialPageRoute<void>(

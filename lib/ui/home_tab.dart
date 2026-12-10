@@ -71,6 +71,17 @@ final ValueNotifier<String?> kChatDraft = ValueNotifier<String?>(null);
 /// Puts [text] in the Chat field the next time that tab is shown.
 void fillChatDraft(String text) => kChatDraft.value = text;
 
+/// A request to start live conversation, from outside this tab.
+///
+/// The Home grid's Talk tile is the one writer: the tile is drawn by the shell,
+/// but the microphone, the recognizer and the live page all belong to this tab,
+/// so the tile asks rather than reaching in. A number, not a bool, so two taps
+/// in a row are two requests and the second is not swallowed by the first.
+final ValueNotifier<int> kTalkRequest = ValueNotifier<int>(0);
+
+/// Asks the Chat tab to open live conversation.
+void requestTalk() => kTalkRequest.value++;
+
 /// The interpreter the composer reads half-commands with. Const and stateless,
 /// like the ones in fast_path.dart and system_actions.dart.
 const CommandInterpreter _commands = CommandInterpreter();
@@ -593,6 +604,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // put there: the composer is built with the shell, so it is listening even
     // while another tab is on screen.
     kChatDraft.addListener(_takeChatDraft);
+    kTalkRequest.addListener(_takeTalkRequest);
     // Where the answers come from: one file check and one HTTP probe, read once
     // when the screen opens rather than per message.
     unawaited(_readBrain());
@@ -783,6 +795,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     _hiveWatch?.cancel();
     _hiveWatch = null;
     kChatDraft.removeListener(_takeChatDraft);
+    kTalkRequest.removeListener(_takeTalkRequest);
     _message
       ..removeListener(_onChanged)
       ..dispose();
@@ -2580,6 +2593,17 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // with that transcript a moment later, which is what fills the field.
     _logMic('mic:release ${_stamp()}');
     unawaited(SpeechInput.current.finish());
+  }
+
+  /// The Home grid's Talk tile was tapped: start a live session here.
+  ///
+  /// The same path the composer's live button takes, permission ask included,
+  /// so the tile cannot become a second way into the microphone with its own
+  /// rules. A refusal is answered by that path too — the dialog that offers the
+  /// system settings page — which is why nothing is caught here.
+  void _takeTalkRequest() {
+    if (!mounted) return;
+    unawaited(_openLive());
   }
 
   /// Opens live conversation: the keyboard goes, the dark page comes up, and the
