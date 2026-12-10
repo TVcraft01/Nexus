@@ -27,6 +27,7 @@ OUT="screenshots"
 TESTS=(
   phone_talk_card_test
   phone_dream_card_test
+  phone_first_run_test
   phone_home_cards_test
   phone_reminders_test
   phone_add_reminder_test
@@ -60,6 +61,11 @@ SHOTS=(
   19-card-learn
   20-learn-sheet
   21-learn-next
+  22-first-run
+  23-first-run-reminder
+  24-first-run-actions
+  25-first-run-pair
+  26-first-run-skipped
 )
 
 echo "== iPhone $UDID =="

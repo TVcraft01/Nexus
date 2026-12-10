@@ -44,6 +44,14 @@ const Key kNexusTalkTypeInstead = Key('nexus-talk-type-instead');
 /// The card that shows what the app has learned, and what it could learn.
 const Key kNexusLearnCard = Key('nexus-learn-card');
 
+/// The first-run card and its four rows, by key rather than by wording.
+const Key kNexusFirstRunCard = Key('nexus-first-run-card');
+const Key kNexusFirstRunReminder = Key('nexus-first-run-reminder');
+const Key kNexusFirstRunActions = Key('nexus-first-run-actions');
+const Key kNexusFirstRunPair = Key('nexus-first-run-pair');
+const Key kNexusFirstRunModel = Key('nexus-first-run-model');
+const Key kNexusFirstRunSkip = Key('nexus-first-run-skip');
+
 /// The button in its sheet that runs a first pass when there is nothing yet.
 const Key kNexusLearnStartPass = Key('nexus-learn-start-pass');
 
@@ -93,8 +101,16 @@ class NexusHomeGrid extends StatelessWidget {
     required this.onTalk,
     this.onTryPhrase,
     this.onAddReminder,
+    this.onOpenSettings,
+    this.onPair,
+    this.firstRun = false,
     this.actionsSubtitle = 'Jobs this device can run.',
   });
+
+  /// Forces the first-run examples on, for a test on a device that has already
+  /// been opened once. The app never sets it; the phone tests do.
+  @visibleForTesting
+  static bool? debugForceFirstRun;
 
   /// The mesh, when this build has one. Null is a shell built without it: the
   /// two tiles that need a peer say so instead of drawing a dead control.
@@ -134,6 +150,17 @@ class NexusHomeGrid extends StatelessWidget {
   /// Puts a phrase in the Chat field and switches there. Null is a build with
   /// nowhere to put the words, and the Learn sheet then only opens Chat.
   final void Function(String phrase)? onTryPhrase;
+
+  /// The Settings tab, for the optional model download offered on a first run.
+  final VoidCallback? onOpenSettings;
+
+  /// The pairing sheet, for the third example. Null is a build with no mesh,
+  /// and that row then says so instead of opening nothing.
+  final VoidCallback? onPair;
+
+  /// True on the first run of a fresh install: the three examples are drawn
+  /// above the grid, and they go away for good once the app has been opened.
+  final bool firstRun;
 
   @override
   Widget build(BuildContext context) {
@@ -230,6 +257,19 @@ class NexusHomeGrid extends StatelessWidget {
               'The model is optional. Nothing on this screen needs it.',
               style: NexusType.caption.copyWith(color: palette.textTertiary),
             ),
+            // A first run is three things that work now, not a download
+            // prompt: the model is the fourth row, and Skip is the way past
+            // all of it.
+            if (firstRun || NexusHomeGrid.debugForceFirstRun == true) ...<Widget>[
+              const SizedBox(height: NexusSpace.lg),
+              _FirstRunCard(
+                onAddReminder: onAddReminder,
+                onOpenActions: onOpenActions,
+                onPair: onPair,
+                onOpenSettings: onOpenSettings,
+                onOpenChat: onOpenChat,
+              ),
+            ],
             const SizedBox(height: NexusSpace.xxl),
             LayoutBuilder(
               builder: (BuildContext context, BoxConstraints constraints) {
@@ -697,6 +737,171 @@ class _HomeListState extends State<_HomeList> {
     ),
     children: widget.children,
   );
+}
+
+/// The first run: three things that work with no model, no network and nothing
+/// paired, then the optional download, then Skip.
+///
+/// Every row opens a real screen with the work already started — a reminder in
+/// the Chat field, the jobs this device can run, the pairing sheet — because a
+/// first run that only explains is a first run the owner closes.
+class _FirstRunCard extends StatefulWidget {
+  const _FirstRunCard({
+    required this.onAddReminder,
+    required this.onOpenActions,
+    required this.onOpenSettings,
+    required this.onOpenChat,
+    this.onPair,
+  });
+
+  final VoidCallback? onAddReminder;
+  final VoidCallback onOpenActions;
+  final VoidCallback? onOpenSettings;
+  final VoidCallback onOpenChat;
+  final VoidCallback? onPair;
+
+  @override
+  State<_FirstRunCard> createState() => _FirstRunCardState();
+}
+
+class _FirstRunCardState extends State<_FirstRunCard> {
+  /// Skip is this session's answer only: the card is drawn on a first run and
+  /// never again, so there is nothing to remember past the screen.
+  bool _hidden = false;
+
+  @override
+  Widget build(BuildContext context) {
+    if (_hidden) return const SizedBox.shrink();
+    final NexusPalette palette = NexusPalette.of(context);
+    final VoidCallback? reminder = widget.onAddReminder;
+    final VoidCallback? pair = widget.onPair;
+    return DecoratedBox(
+      key: kNexusFirstRunCard,
+      decoration: BoxDecoration(
+        color: palette.surface,
+        borderRadius: NexusRadius.card,
+        border: Border.all(color: palette.separator, width: 0.5),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(NexusSpace.lg),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              'Start here. No download needed.',
+              style: NexusType.rowTitle.copyWith(color: palette.textPrimary),
+            ),
+            const SizedBox(height: NexusSpace.xxs),
+            Text(
+              'Three things that work right now, on this device.',
+              style: NexusType.caption.copyWith(color: palette.textSecondary),
+            ),
+            const SizedBox(height: NexusSpace.sm),
+            _FirstRunRow(
+              key: kNexusFirstRunReminder,
+              icon: Icons.alarm_outlined,
+              title: 'Add a reminder',
+              subtitle: 'It rings even when Nexus is closed.',
+              onTap: reminder ?? widget.onOpenChat,
+            ),
+            _FirstRunRow(
+              key: kNexusFirstRunActions,
+              icon: Icons.bolt_outlined,
+              title: 'Run a job this device can do',
+              subtitle: 'Alarms, calls, apps — what this phone can really do.',
+              onTap: widget.onOpenActions,
+            ),
+            _FirstRunRow(
+              key: kNexusFirstRunPair,
+              icon: Icons.devices_outlined,
+              title: 'Pair a device',
+              subtitle: pair == null
+                  ? 'No mesh in this build.'
+                  : 'Your PC or your phone, on the same Wi-Fi.',
+              onTap: pair,
+            ),
+            const Divider(height: NexusSpace.xl),
+            _FirstRunRow(
+              key: kNexusFirstRunModel,
+              icon: Icons.auto_awesome_outlined,
+              title: 'Download the AI (optional)',
+              subtitle: 'Settings → Brain. Everything above works without it.',
+              onTap: widget.onOpenSettings,
+            ),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                key: kNexusFirstRunSkip,
+                onPressed: () => setState(() => _hidden = true),
+                child: const Text('Skip'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// One example on the first-run card: a title, one line, and a chevron.
+class _FirstRunRow extends StatelessWidget {
+  const _FirstRunRow({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final NexusPalette palette = NexusPalette.of(context);
+    return NexusPressable(
+      onTap: onTap,
+      enabled: onTap != null,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: NexusSpace.sm),
+        child: Row(
+          children: <Widget>[
+            Icon(icon, size: 20, color: palette.accent),
+            const SizedBox(width: NexusSpace.md),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    title,
+                    style: NexusType.rowTitle.copyWith(
+                      color: onTap == null
+                          ? palette.textTertiary
+                          : palette.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: NexusSpace.xxs),
+                  Text(
+                    subtitle,
+                    style: NexusType.caption.copyWith(
+                      color: palette.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Icon(
+              Icons.chevron_right_rounded,
+              size: 20,
+              color: palette.textTertiary,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 /// What the app has learned, and what it could still learn, from its own log.

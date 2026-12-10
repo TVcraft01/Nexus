@@ -202,6 +202,7 @@ import 'ui/device_executor.dart' show DeviceExecutor;
 import 'ui/home_grid.dart';
 import 'ui/image_viewer_page.dart';
 import 'ui/local_files.dart' show openLocalFile;
+import 'ui/pair_sheet.dart' show showPairSheet;
 import 'ui/privacy_policy_view.dart' show PrivacyPolicyView;
 import 'ui/remote_files_page.dart' show RemoteFilesPage;
 import 'ui/server_agent_page.dart';
@@ -1713,6 +1714,7 @@ class _NexusUiAppState extends State<NexusUiApp> {
           // offered and nothing to set up. The model lives in Settings, and
           // the app is complete without it.
           false => NexusShell(
+            firstRun: true,
             followSystem: _followSystem,
             darkMode: _dark,
             accent: _accent,
@@ -2369,7 +2371,12 @@ class NexusShell extends StatefulWidget {
     this.executor,
     this.peerRequest,
     this.onPeerRequestAnswered,
+    this.firstRun = false,
   });
+
+  /// True when this is the first run of a fresh install: Home draws the three
+  /// examples that work with no model, and the optional download after them.
+  final bool firstRun;
 
   /// The running mesh, when the app started one.
   ///
@@ -2657,6 +2664,13 @@ class _NexusShellState extends State<NexusShell> {
             _select(_homeIndex);
             fillChatDraft(phrase);
           },
+          // The first run's three examples, and the optional download after
+          // them. Pairing is the shell's, because the sheet needs the mesh.
+          firstRun: widget.firstRun,
+          onOpenSettings: () => _select(_settingsIndex),
+          onPair: widget.mesh == null
+              ? null
+              : () => unawaited(showPairSheet(context, mesh: widget.mesh!)),
           onOpenVoice: () => Navigator.of(context, rootNavigator: true)
               .push<void>(
                 MaterialPageRoute<void>(
