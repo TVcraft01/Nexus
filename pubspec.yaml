@@ -80,6 +80,11 @@ dev_dependencies:
   # from the Flutter SDK itself, and is not in the app's runtime dependencies.
   integration_test:
     sdk: flutter
+  # The host half of those tests: it receives each screenshot the app takes and
+  # writes it to the PC (`test_driver/integration_test.dart`). Dev-only, from the
+  # Flutter SDK itself, and not in the app's runtime dependencies.
+  flutter_driver:
+    sdk: flutter
 
   flutter_lints: ^6.0.0
   flutter_launcher_icons: ^0.14.4
