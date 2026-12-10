@@ -55,11 +55,19 @@ SHOTS=(
 )
 
 echo "== iPhone $UDID =="
-if ! flutter devices 2>/dev/null | grep -q "$UDID"; then
-  echo "This phone is not attached: no device answers to $UDID."
-  echo "Attach it by USB, unlock it, and tap Trust if the phone asks."
-  exit 1
-fi
+# One read of the list, then a match in the shell: `grep -q` closes the pipe as
+# soon as it finds the line, and `flutter devices` then ends on a broken pipe.
+devices="$(flutter devices 2>/dev/null)"
+case "$devices" in
+  *"$UDID"*) ;;
+  *)
+    echo "No device answers to $UDID."
+    echo "Attach the phone by USB (unlock it, and tap Trust), or boot the simulator."
+    echo "flutter devices says:"
+    echo "$devices"
+    exit 1
+    ;;
+esac
 
 rm -rf "$OUT"
 mkdir -p "$OUT"
