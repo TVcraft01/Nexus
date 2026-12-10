@@ -572,28 +572,42 @@ class _Tile extends StatelessWidget {
                 ),
                 child: Icon(job.icon, size: 20, color: palette.accent),
               ),
-              const Spacer(),
-              // Flexible, not fixed: at a large text size the words shrink to
-              // an ellipsis instead of overflowing the tile — a 3px stripe on
-              // a 320dp phone in landscape is still a broken screen.
-              Flexible(
-                child: Text(
-                  job.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: NexusType.rowTitle.copyWith(
-                    color: palette.textPrimary,
-                  ),
-                ),
-              ),
-              const SizedBox(height: NexusSpace.xxs),
-              Flexible(
-                child: Text(
-                  job.subtitle,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: NexusType.caption.copyWith(
-                    color: palette.textSecondary,
+              // Icon at the top, words at the bottom, and the words get the
+              // room they need — that is what this Align is for. The subtitle
+              // used to sit in a Flexible beside a Spacer, which made the two
+              // *share* the leftover height: the subtitle was given about a
+              // third of what it needed, was laid out a line taller than that,
+              // and its last line was painted past the card's edge. "What will
+              // ring, and when" was cut that way. Now nothing competes: the
+              // only flexible child is the subtitle itself, so it ellipsizes
+              // (at a very large text size) instead of being clipped.
+              Expanded(
+                child: Align(
+                  alignment: Alignment.bottomLeft,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        job.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: NexusType.rowTitle.copyWith(
+                          color: palette.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: NexusSpace.xxs),
+                      Flexible(
+                        child: Text(
+                          job.subtitle,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: NexusType.caption.copyWith(
+                            color: palette.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
