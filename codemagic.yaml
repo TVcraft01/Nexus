@@ -100,26 +100,75 @@ workflows:
         script: |
           set -uo pipefail
 
-          # A 375 x 667 iPhone: the SE (3rd generation) when this Xcode has it,
-          # otherwise any other SE or an iPhone 8 — all of them are that size.
-          sim_type="com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation"
-          runtime="$(xcrun simctl list runtimes --json | python3 -c '
+          # A 375-point-wide iPhone, which is what the fixes were measured on:
+          # the SE is 375 x 667 and the 13 mini is 375 x 812. The newest Xcode
+          # runtimes no longer accept the SE's device type, so the order below
+          # is a list of tries, not a preference. The pictures' own pixel size
+          # says how wide the screen really was, so the run can be checked.
+          sim="$(xcrun simctl list devices available --json | python3 -c '
           import json, sys
-          best = ""
-          for r in json.load(sys.stdin)["runtimes"]:
-              if r["platform"] != "iOS" or not r["isAvailable"]:
-                  continue
-              if r["identifier"] > best:
-                  best = r["identifier"]
-          print(best)
+          want = [
+              "iPhone SE (3rd generation)",
+              "iPhone 13 mini",
+              "iPhone SE (2nd generation)",
+              "iPhone 8",
+          ]
+          devices = json.load(sys.stdin)["devices"]
+          for name in want:
+              for runtime in devices:
+                  for device in devices[runtime]:
+                      if device["name"] == name:
+                          print(device["udid"])
+                          sys.exit(0)
           ')"
-          sim="$(xcrun simctl list devices available | grep -E "iPhone (SE|8)" | head -1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')"
+
           if [ -z "$sim" ]; then
-            echo "No 375 x 667 device in this Xcode; creating one on $runtime"
-            sim="$(xcrun simctl create "Nexus 375x667" "$sim_type" "$runtime")"
+            echo "No 375-point iPhone simulator yet; creating one."
+            xcrun simctl list runtimes --json > /tmp/runtimes.json
+            xcrun simctl list devicetypes --json > /tmp/devicetypes.json
+            sim="$(python3 -c '
+          import json, subprocess, sys
+          runtimes = [
+              r for r in json.load(open("/tmp/runtimes.json"))["runtimes"]
+              if r["platform"] == "iOS" and r["isAvailable"]
+              and "-iPhone" not in r["identifier"]
+          ]
+          runtimes.sort(key=lambda r: r["version"], reverse=True)
+          types = {
+              t["name"]: t["identifier"]
+              for t in json.load(open("/tmp/devicetypes.json"))["devicetypes"]
+          }
+          for name in [
+              "iPhone SE (3rd generation)",
+              "iPhone 13 mini",
+              "iPhone SE (2nd generation)",
+              "iPhone 8",
+          ]:
+              if name not in types:
+                  print("no device type for " + name, file=sys.stderr)
+                  continue
+              for runtime in runtimes:
+                  made = subprocess.run(
+                      ["xcrun", "simctl", "create", "Nexus " + name,
+                       types[name], runtime["identifier"]],
+                      capture_output=True, text=True)
+                  if made.returncode == 0:
+                      print(made.stdout.strip())
+                      sys.exit(0)
+                  print(name + " will not pair with " + runtime["name"]
+                        + ": " + made.stderr.strip(), file=sys.stderr)
+          ')"
           fi
+
+          if [ -z "$sim" ]; then
+            echo "No iPhone simulator could be made on this Xcode."
+            xcrun simctl list runtimes | head -20
+            xcrun simctl list devicetypes | grep -i iphone | head -30
+            exit 1
+          fi
+
           echo "Simulator: $sim"
-          xcrun simctl list devices | grep -i "$sim" || true
+          xcrun simctl list devices | grep "$sim" || true
 
           # The software keyboard, not the Mac's own: the "Add a reminder" test
           # asks the window for its keyboard inset, and a connected hardware
@@ -127,8 +176,16 @@ workflows:
           defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
 
           xcrun simctl boot "$sim" || true
-          open -a Simulator || true
+          # Not `open -a Simulator`: the Mac has several Xcodes, so the app is
+          # named by the path of the one this build uses.
+          open -a "$(xcode-select -p)/Applications/Simulator.app" || true
           xcrun simctl bootstatus "$sim" -b
+
+          # How big the screen really is, in pixels, before a test runs. It is
+          # kept with the screenshots, so the run can be checked rather than
+          # assumed: a 375-point screen at 2x is 750 pixels wide.
+          xcrun simctl io "$sim" screenshot /tmp/simulator-before.png || true
+          file /tmp/simulator-before.png || true
 
           # The same command the phone run uses: five tests, and a failure when
           # a picture that should have been taken is not there.
@@ -139,6 +196,7 @@ workflows:
           # failure is the thing worth looking at.
           mkdir -p "$CM_EXPORT_DIR/screenshots"
           cp -R screenshots/. "$CM_EXPORT_DIR/screenshots/" 2>/dev/null || true
+          cp /tmp/simulator-before.png "$CM_EXPORT_DIR/screenshots/" 2>/dev/null || true
           ls -l screenshots 2>/dev/null || true
           exit "$status"
     artifacts:
