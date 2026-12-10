@@ -20,7 +20,9 @@ import 'package:flutter/material.dart';
 
 import '../core/attachment_pickers.dart' show AttachmentPickers;
 import '../core/device_capabilities.dart' show DeviceCapabilities;
+import '../core/dream.dart' show DreamInsight, DreamPass;
 import '../core/mic_access.dart' show MicrophoneAccess;
+import '../core/query_log.dart' show QueryLog;
 import '../core/file_link.dart' show FileLink, FileSendResult;
 import '../core/paired_devices.dart' show PairedDevice, PairedDevices;
 import '../core/reminder_alarms.dart' show ReminderAlarms, ReminderPermission;
@@ -38,6 +40,15 @@ const Key kNexusTileTalk = Key('nexus-tile-talk');
 
 /// The button in the Talk tile's explanation sheet that goes to Chat.
 const Key kNexusTalkTypeInstead = Key('nexus-talk-type-instead');
+
+/// The card that shows what the app has learned, and what it could learn.
+const Key kNexusLearnCard = Key('nexus-learn-card');
+
+/// The button in its sheet that runs a first pass when there is nothing yet.
+const Key kNexusLearnStartPass = Key('nexus-learn-start-pass');
+
+/// The button on one phrase that puts it back in the Chat field.
+const Key kNexusLearnTryInChat = Key('nexus-learn-try-in-chat');
 const Key kNexusTileFiles = Key('nexus-tile-files');
 const Key kNexusTileSend = Key('nexus-tile-send');
 const Key kNexusTileReminders = Key('nexus-tile-reminders');
@@ -80,6 +91,7 @@ class NexusHomeGrid extends StatelessWidget {
     required this.onOpenVoice,
     required this.onOpenActions,
     required this.onTalk,
+    this.onTryPhrase,
     this.onAddReminder,
     this.actionsSubtitle = 'Jobs this device can run.',
   });
@@ -118,6 +130,10 @@ class NexusHomeGrid extends StatelessWidget {
   /// microphone, the recognizer and the page all belong to the chat tab, and
   /// this screen owns none of them.
   final VoidCallback onTalk;
+
+  /// Puts a phrase in the Chat field and switches there. Null is a build with
+  /// nowhere to put the words, and the Learn sheet then only opens Chat.
+  final void Function(String phrase)? onTryPhrase;
 
   @override
   Widget build(BuildContext context) {
@@ -269,6 +285,8 @@ class NexusHomeGrid extends StatelessWidget {
                 );
               },
             ),
+            const SizedBox(height: NexusSpace.lg),
+            _LearnCard(onOpenChat: onOpenChat, onTryPhrase: onTryPhrase),
             const SizedBox(height: NexusSpace.lg),
             Text(
               _pairedLine(),
@@ -679,6 +697,241 @@ class _HomeListState extends State<_HomeList> {
     ),
     children: widget.children,
   );
+}
+
+/// What the app has learned, and what it could still learn, from its own log.
+///
+/// The dream pass is pure Dart over the query log (`lib/core/dream.dart`): no
+/// model, no network, nothing leaves the device. This card is the only place
+/// the shipped shell shows it, and the pass runs when Home is built or when the
+/// owner taps — never on a timer, and never in the background.
+///
+/// The empty state is a sentence and a button, not an empty box: a card that
+/// says nothing is a card the owner learns to ignore.
+class _LearnCard extends StatefulWidget {
+  const _LearnCard({required this.onOpenChat, this.onTryPhrase});
+
+  /// Where a phrase goes to be tried again: the Chat tab, with the words in
+  /// the field so the owner finishes the sentence instead of retyping it.
+  final VoidCallback onOpenChat;
+
+  /// The same, when the shell can also fill the field.
+  final void Function(String phrase)? onTryPhrase;
+
+  @override
+  State<_LearnCard> createState() => _LearnCardState();
+}
+
+class _LearnCardState extends State<_LearnCard> {
+  /// Null until the log has been read: the card says it is reading rather than
+  /// claiming there is nothing to learn.
+  List<DreamInsight>? _insights;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_read());
+  }
+
+  /// One pass over the log. Cheap, local, and safe to repeat: it parses lines
+  /// this device wrote itself and keeps the phrases the interpreter still does
+  /// not understand.
+  Future<void> _read() async {
+    List<DreamInsight> found = const <DreamInsight>[];
+    try {
+      final List<String> lines = await QueryLog.i.readAll();
+      found = const DreamPass().unknownPhrases(lines);
+    } on Object catch (error) {
+      debugPrint('LEARN: could not read the log ($error)');
+    }
+    if (!mounted) return;
+    setState(() => _insights = found);
+  }
+
+  /// The card's one line, in the three states it can honestly be in.
+  String get _line {
+    final List<DreamInsight>? insights = _insights;
+    if (insights == null) return 'Reading what I could not do…';
+    if (insights.isEmpty) return 'Nothing to teach yet. Tap to start a pass.';
+    final int n = insights.length;
+    return '$n ${n == 1 ? 'thing' : 'things'} I could teach you. Tap to see them.';
+  }
+
+  /// The review itself: the phrases, how often, and the way back to Chat.
+  Future<void> _open() async {
+    final List<DreamInsight> insights = _insights ?? const <DreamInsight>[];
+    final NexusPalette palette = NexusPalette.of(context);
+    await showNexusSheet<void>(
+      context: context,
+      builder: (BuildContext context, ScrollController controller) =>
+          SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(
+                NexusSpace.page,
+                NexusSpace.sm,
+                NexusSpace.page,
+                NexusSpace.xl,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    'What I could teach you',
+                    style: NexusType.title.copyWith(
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: NexusSpace.xs),
+                  Text(
+                    insights.isEmpty
+                        ? 'Nothing yet — I understood everything you asked.'
+                        : 'Things I had to give up on, from my own log. Say one '
+                              'again in Chat and I will try it.',
+                    style: NexusType.caption.copyWith(
+                      color: palette.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: NexusSpace.md),
+                  if (insights.isEmpty)
+                    FilledButton(
+                      key: kNexusLearnStartPass,
+                      onPressed: () async {
+                        Navigator.of(context).pop();
+                        await _read();
+                      },
+                      child: const Text('Start a pass'),
+                    )
+                  else
+                    Flexible(
+                      child: ListView.builder(
+                        controller: controller,
+                        shrinkWrap: true,
+                        itemCount: insights.length,
+                        itemBuilder: (BuildContext context, int index) {
+                          final DreamInsight insight = insights[index];
+                          return Padding(
+                            padding: const EdgeInsets.symmetric(
+                              vertical: NexusSpace.xs,
+                            ),
+                            child: Row(
+                              children: <Widget>[
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: <Widget>[
+                                      Text(
+                                        '"${insight.phrase}"',
+                                        style: NexusType.rowTitle.copyWith(
+                                          color: palette.textPrimary,
+                                        ),
+                                      ),
+                                      Text(
+                                        'asked ${insight.count} '
+                                        '${insight.count == 1 ? 'time' : 'times'}',
+                                        style: NexusType.caption.copyWith(
+                                          color: palette.textTertiary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                TextButton(
+                                  key: kNexusLearnTryInChat,
+                                  onPressed: () {
+                                    Navigator.of(context).pop();
+                                    final void Function(String)? tryPhrase =
+                                        widget.onTryPhrase;
+                                    if (tryPhrase != null) {
+                                      tryPhrase(insight.phrase);
+                                    } else {
+                                      widget.onOpenChat();
+                                    }
+                                  },
+                                  child: const Text('Try in Chat'),
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  const SizedBox(height: NexusSpace.md),
+                  Text(
+                    'This reads my own log on this device. No model, no '
+                    'network.',
+                    style: NexusType.caption.copyWith(
+                      color: palette.textTertiary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final NexusPalette palette = NexusPalette.of(context);
+    return NexusPressable(
+      key: kNexusLearnCard,
+      onTap: () => unawaited(_open()),
+      tint: palette.accentTint(0.08),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: palette.surface,
+          borderRadius: NexusRadius.card,
+          border: Border.all(color: palette.separator, width: 0.5),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(NexusSpace.lg),
+          // A row, not a fixed height: the line wraps at 200 % text and the
+          // card grows with it, the same rule the grid's cards follow.
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: palette.accentTint(0.14),
+                  borderRadius: NexusRadius.row,
+                ),
+                child: Icon(
+                  Icons.psychology_alt_outlined,
+                  size: 20,
+                  color: palette.accent,
+                ),
+              ),
+              const SizedBox(width: NexusSpace.md),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      'Learn',
+                      style: NexusType.rowTitle.copyWith(
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: NexusSpace.xxs),
+                    Text(
+                      _line,
+                      style: NexusType.caption.copyWith(
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// One job, as data: the tile widget is the same for all of them.
