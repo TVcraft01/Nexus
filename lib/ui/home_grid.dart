@@ -12,6 +12,7 @@
 // wiring behind it is not drawn — an honest short list beats a tile that
 // opens an apology.
 import 'dart:io' show Platform;
+import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart' show CupertinoActionSheetAction;
 import 'package:flutter/material.dart';
@@ -46,6 +47,16 @@ const Key kNexusAddReminder = Key('nexus-add-reminder');
 /// What the Chat field starts with when a reminder is added from the sheet, so
 /// the user types the two facts that matter (what, and when) and nothing else.
 const String kReminderDraftStart = 'Remind me to ';
+
+/// The least a card is tall, in points: what the grid was drawn at first, and
+/// what a title and a two-line subtitle need at the normal text size.
+///
+/// A least, not a fixed height. A card whose words need more grows, and every
+/// card in its row grows with it, so a row still lines up.
+const double kNexusCardMinHeight = 156;
+
+/// How wide a card may get before the grid adds a column.
+const double kNexusCardMaxWidth = 220;
 
 /// The home grid.
 ///
@@ -182,22 +193,55 @@ class NexusHomeGrid extends StatelessWidget {
             const SizedBox(height: NexusSpace.xxl),
             LayoutBuilder(
               builder: (BuildContext context, BoxConstraints constraints) {
-                // Two columns on a phone, more on a wide window. The extent is
-                // a maximum, so a 320dp phone still gets two, and a 980dp
-                // desktop column gets four or five without a second rule.
-                return GridView.builder(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  gridDelegate:
-                      const SliverGridDelegateWithMaxCrossAxisExtent(
-                        maxCrossAxisExtent: 220,
-                        mainAxisExtent: 156,
-                        crossAxisSpacing: NexusSpace.md,
-                        mainAxisSpacing: NexusSpace.md,
+                // Two columns on a phone, more on a wide window. The card's
+                // width is a maximum, so a 320dp phone still gets two, and a
+                // 980dp desktop column gets four or five without a second
+                // rule.
+                const double gap = NexusSpace.md;
+                final int columns = math.max(
+                  1,
+                  (constraints.maxWidth /
+                          (kNexusCardMaxWidth + gap))
+                      .ceil(),
+                );
+                final double cardWidth =
+                    (constraints.maxWidth - gap * (columns - 1)) / columns;
+                final List<List<_JobTile>> rows = <List<_JobTile>>[
+                  for (int start = 0; start < jobs.length; start += columns)
+                    jobs.sublist(
+                      start,
+                      math.min(start + columns, jobs.length),
+                    ),
+                ];
+
+                // Rows, not a fixed-extent grid. A card is as tall as its own
+                // parts, and the row's tallest card sets the height of every
+                // card beside it: a grid extent is one number for all of
+                // them, and that number was 156 while an iPhone's font made
+                // the two-line subtitles need more, so the last line was
+                // painted past the card's edge and cut. A row cannot overflow
+                // the card it is measured from.
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    for (int r = 0; r < rows.length; r++) ...<Widget>[
+                      if (r > 0) const SizedBox(height: gap),
+                      IntrinsicHeight(
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: <Widget>[
+                            for (int c = 0; c < rows[r].length; c++) ...<Widget>[
+                              if (c > 0) const SizedBox(width: gap),
+                              SizedBox(
+                                width: cardWidth,
+                                child: _Tile(job: rows[r][c]),
+                              ),
+                            ],
+                          ],
+                        ),
                       ),
-                  itemCount: jobs.length,
-                  itemBuilder: (BuildContext context, int index) =>
-                      _Tile(job: jobs[index]),
+                    ],
+                  ],
                 );
               },
             ),
@@ -552,38 +596,38 @@ class _Tile extends StatelessWidget {
       key: job.key,
       onTap: job.onTap,
       tint: palette.accentTint(0.08),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: palette.surface,
-          borderRadius: NexusRadius.card,
-          border: Border.all(color: palette.separator, width: 0.5),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.all(NexusSpace.lg),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Container(
-                width: 38,
-                height: 38,
-                decoration: BoxDecoration(
-                  color: palette.accentTint(0.14),
-                  borderRadius: NexusRadius.row,
+      // A least height, so a card of one short line is still the card the grid
+      // was drawn with. The row's tallest card overrides it where the words
+      // need more; nothing here cuts them to fit.
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: kNexusCardMinHeight),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: palette.surface,
+            borderRadius: NexusRadius.card,
+            border: Border.all(color: palette.separator, width: 0.5),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(NexusSpace.lg),
+            // No Expanded and no Flexible: every part is laid out at the
+            // height it needs, so the subtitle is never handed a share of the
+            // room and then squashed. The icon sits at the top and the words
+            // at the bottom when the card has space to spare.
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: <Widget>[
+                Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    color: palette.accentTint(0.14),
+                    borderRadius: NexusRadius.row,
+                  ),
+                  child: Icon(job.icon, size: 20, color: palette.accent),
                 ),
-                child: Icon(job.icon, size: 20, color: palette.accent),
-              ),
-              // Icon at the top, words at the bottom, and the words get the
-              // room they need — that is what this Align is for. The subtitle
-              // used to sit in a Flexible beside a Spacer, which made the two
-              // *share* the leftover height: the subtitle was given about a
-              // third of what it needed, was laid out a line taller than that,
-              // and its last line was painted past the card's edge. "What will
-              // ring, and when" was cut that way. Now nothing competes: the
-              // only flexible child is the subtitle itself, so it ellipsizes
-              // (at a very large text size) instead of being clipped.
-              Expanded(
-                child: Align(
-                  alignment: Alignment.bottomLeft,
+                Padding(
+                  padding: const EdgeInsets.only(top: NexusSpace.md),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -597,21 +641,24 @@ class _Tile extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(height: NexusSpace.xxs),
-                      Flexible(
-                        child: Text(
-                          job.subtitle,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: NexusType.caption.copyWith(
-                            color: palette.textSecondary,
-                          ),
+                      // Two lines, room for two lines: the line height is the
+                      // style's own (1.38 of the size), so the words are laid
+                      // out in the height the column already counted. At a
+                      // text size where two lines cannot hold them, the second
+                      // line ends in an ellipsis — shortened, never cut.
+                      Text(
+                        job.subtitle,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: NexusType.caption.copyWith(
+                          color: palette.textSecondary,
                         ),
                       ),
                     ],
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
