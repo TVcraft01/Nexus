@@ -13,12 +13,17 @@ sprint and earlier work is not listed. The format follows
   field takes the focus, the caret goes after the last word and the keyboard
   opens, so the next keystroke lands where the user means it to. Opening Chat by
   hand still focuses nothing.
-- **A Home card's subtitle is no longer cut at the card's bottom edge.** "What
-  will ring, and when" was painted past the edge of the Reminders card: the
-  subtitle shared the leftover height with the gap under the icon, was laid out
-  a line taller than its share and was clipped. Nothing competes for that room
-  now, so every card in the grid gives its subtitle the space it needs and
-  ellipsizes at a very large text size instead of being cut.
+- **A Home card's subtitle is never cut, at any text size.** The cards were a
+  fixed 156 points tall and the subtitle took whatever height was left over, so
+  on the iPhone — whose font is wider than the one the tests draw with — two
+  lines needed more than was left and the last line was painted past the card's
+  edge and clipped ("What will ring, and when" on Reminders). A card now counts
+  the room its icon, its title and a two-line subtitle need, keeps 156 points
+  as its least height, and grows when the words need more; every card in a row
+  takes the height of the tallest, so the rows still line up. At 200 % text the
+  subtitle ends in an ellipsis instead of being cut. `test/home_card_fit_test.dart`
+  measures the real cards on a 375 x 667 point surface and fails if a subtitle
+  leaves its card or loses a line.
 - **A first chat with no model says what it needs instead of showing a red
   error.** With no model on the phone and no PC, an answer became the red notice
   and a dead end. A turn now ends as one plain line, and the empty Chat says in
