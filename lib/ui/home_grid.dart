@@ -23,6 +23,7 @@ import '../core/device_capabilities.dart' show DeviceCapabilities;
 import '../core/dream.dart' show DreamInsight, DreamPass;
 import '../core/mic_access.dart' show MicrophoneAccess;
 import '../core/query_log.dart' show QueryLog;
+import '../core/speech.dart' show SpeechInput;
 import '../core/file_link.dart' show FileLink, FileSendResult;
 import '../core/paired_devices.dart' show PairedDevice, PairedDevices;
 import '../core/reminder_alarms.dart' show ReminderAlarms, ReminderPermission;
@@ -345,8 +346,12 @@ class NexusHomeGrid extends StatelessWidget {
   /// with no recognizer at all. The last one is the iPhone today — the speech
   /// channel is Android's (`lib/core/speech.dart`), so the tile says so
   /// instead of offering a page that would sit on a closed microphone.
+  /// The platform question is [SpeechInput.available], not
+  /// [DeviceCapabilities.microphoneAvailable]: the latter already folds in a
+  /// permanent refusal, and a refused microphone on Android would then be told
+  /// it is "not on this iPhone" — the wrong reason, on the wrong device.
   static String _talkLine() {
-    if (!DeviceCapabilities.current.microphoneAvailable) {
+    if (!SpeechInput.current.available) {
       return 'Not on this iPhone yet. Voice needs Android.';
     }
     if (MicrophoneAccess.permanentlyDenied) {
@@ -362,7 +367,7 @@ class NexusHomeGrid extends StatelessWidget {
   /// sentence that explains why — a card that does nothing is the dead screen
   /// this tile exists to avoid.
   VoidCallback _talkTap(BuildContext context) {
-    if (!DeviceCapabilities.current.microphoneAvailable) {
+    if (!SpeechInput.current.available) {
       return () => _explainNoVoice(context);
     }
     if (MicrophoneAccess.permanentlyDenied) {
