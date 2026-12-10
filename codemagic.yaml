@@ -51,3 +51,96 @@ workflows:
         script: flutter build ios --release --no-codesign
     artifacts:
       - build/ios/iphoneos/Runner.app
+
+  # The five UI tests, on an iPhone simulator, with a picture of every screen
+  # they prove. A workflow of its own beside the unsigned build, and independent
+  # of it: this one builds no IPA and signs nothing, because a simulator needs
+  # neither. It starts on a push to the branch that carries the fixes, and can
+  # also be started by hand from the dashboard or the API.
+  #
+  # The device is the closest thing to the owner's 375 x 667 phone: the iPhone 8
+  # and every iPhone SE are 375 x 667 points. The simulator also draws with the
+  # same SF font the phone uses — the font the widget tests do not have, and the
+  # reason the cards looked right in them and were cut on the phone.
+  ios-ui-tests:
+    name: iOS UI tests (simulator)
+    instance_type: mac_mini_m2
+    environment:
+      flutter: stable
+      xcode: latest
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: fix/chat-focus-and-cards
+          include: true
+          source: true
+      cancel_previous_builds: false
+    scripts:
+      - name: Flutter packages and analysis
+        script: |
+          set -e
+          flutter --version
+          flutter pub get
+          flutter analyze --no-fatal-infos
+
+      # Same reason as the unsigned build: a Podfile.lock left over from a
+      # different plugin set makes Xcode refuse the build ("the sandbox is not
+      # in sync with the Podfile.lock"), and `flutter drive` would then stop
+      # with that message instead of running a test.
+      - name: Install CocoaPods from scratch
+        script: |
+          set -e
+          cd ios
+          rm -f Podfile.lock
+          rm -rf Pods
+          pod install --repo-update
+
+      - name: Run the five UI tests on a 375 x 667 iPhone simulator
+        script: |
+          set -uo pipefail
+
+          # A 375 x 667 iPhone: the SE (3rd generation) when this Xcode has it,
+          # otherwise any other SE or an iPhone 8 — all of them are that size.
+          sim_type="com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation"
+          runtime="$(xcrun simctl list runtimes --json | python3 -c '
+          import json, sys
+          best = ""
+          for r in json.load(sys.stdin)["runtimes"]:
+              if r["platform"] != "iOS" or not r["isAvailable"]:
+                  continue
+              if r["identifier"] > best:
+                  best = r["identifier"]
+          print(best)
+          ')"
+          sim="$(xcrun simctl list devices available | grep -E "iPhone (SE|8)" | head -1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')"
+          if [ -z "$sim" ]; then
+            echo "No 375 x 667 device in this Xcode; creating one on $runtime"
+            sim="$(xcrun simctl create "Nexus 375x667" "$sim_type" "$runtime")"
+          fi
+          echo "Simulator: $sim"
+          xcrun simctl list devices | grep -i "$sim" || true
+
+          # The software keyboard, not the Mac's own: the "Add a reminder" test
+          # asks the window for its keyboard inset, and a connected hardware
+          # keyboard keeps the simulator from ever showing the software one.
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+
+          xcrun simctl boot "$sim" || true
+          open -a Simulator || true
+          xcrun simctl bootstatus "$sim" -b
+
+          # The same command the phone run uses: five tests, and a failure when
+          # a picture that should have been taken is not there.
+          tool/iphone_ui_tests.sh "$sim" 2>&1 | tee /tmp/iphone_ui_tests.log
+          status="${PIPESTATUS[0]}"
+
+          # Keep what was taken even when a test failed: the picture of the
+          # failure is the thing worth looking at.
+          mkdir -p "$CM_EXPORT_DIR/screenshots"
+          cp -R screenshots/. "$CM_EXPORT_DIR/screenshots/" 2>/dev/null || true
+          ls -l screenshots 2>/dev/null || true
+          exit "$status"
+    artifacts:
+      - screenshots/
+      - /tmp/iphone_ui_tests.log
