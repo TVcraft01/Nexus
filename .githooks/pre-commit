@@ -1,0 +1,12 @@
+#!/usr/bin/env sh
+# Git runs this before every commit. It refuses the commit when a staged tree
+# still tracks a signing key, a password or a token.
+#
+# Enable it once per clone:
+#   git config core.hooksPath .githooks
+#
+# The same script runs in CI (.github/workflows/build.yml, job `secrets`), so a
+# clone that never enabled the hook is still covered before a merge.
+set -eu
+root=$(git rev-parse --show-toplevel)
+exec "$root/.github/scripts/check-secrets.sh"
