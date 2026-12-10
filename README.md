@@ -127,12 +127,14 @@ committed here by mistake. It is deleted now, and you must treat it as dead.
 You need `keytool`. It comes with the Java JDK you already installed for Android
 builds. On Windows it is in `C:\Program Files\Java\jdk-…\bin`.
 
-**1. Make the key.** Run this from the top folder of the repository (the one with
-`pubspec.yaml` in it). Copy all four lines at once.
+**1. Make the key.** Run this in your own terminal, with the key **outside** the
+repository. Copy all four lines at once, then type the passwords at the prompts —
+never as arguments, because arguments land in your shell history.
 
 ```bash
+mkdir -p ~/nexus-signing && chmod 700 ~/nexus-signing
 keytool -genkeypair -v \
-  -keystore android/app/nexus-release.jks \
+  -keystore ~/nexus-signing/nexus-release.jks \
   -storetype JKS \
   -alias nexus -keyalg RSA -keysize 2048 -validity 10000
 ```
@@ -140,7 +142,8 @@ keytool -genkeypair -v \
 What each part does:
 
 - `-genkeypair` makes a new key and its public certificate.
-- `-keystore android/app/nexus-release.jks` writes them into that file.
+- `-keystore ~/nexus-signing/nexus-release.jks` writes them into that file,
+  outside the repository, so git can never see it.
 - `-storetype JKS` writes the file in the format Gradle expects.
 - `-alias nexus` names the key inside the file. Keep this name.
 - `-keysize 2048 -validity 10000` makes a strong key that lasts about 27 years.
@@ -153,13 +156,14 @@ city. The password is the answer that matters. The rest can be anything.
 lines, and put your own password where it says `CHANGE_ME` (both lines):
 
 ```properties
-storeFile=nexus-release.jks
+storeFile=/home/YOUR_NAME/nexus-signing/nexus-release.jks
 storePassword=CHANGE_ME
 keyAlias=nexus
 keyPassword=CHANGE_ME
 ```
 
-- `storeFile` is the key file, seen from `android/app/`.
+- `storeFile` is the full path to the key file. It is outside the repository, so
+  it must be absolute.
 - `storePassword` is the password you typed in step 1.
 - `keyAlias` is the name you gave the key.
 - `keyPassword` is the password of the key itself. If you pressed Enter at that
@@ -179,10 +183,20 @@ Android will not install an update over an app whose signature changed.
 **Keep a private copy of `nexus-release.jks` and its password.** If you lose
 them, you cannot publish an update that Android will install.
 
-A secret scan (gitleaks) is ready for this repository: it runs on every push and
-pull request and fails when it finds a key file, a password or a token. It is
-committed as its own change, because a GitHub token without the `workflow`
-scope cannot write into `.github/workflows/`.
+The old key was in this public repository with its password for about 108 days.
+It is dead: treat it as burned and never sign with it again. `docs/SECURITY.md`
+has the incident, the dates, the new-key steps and what to do if Nexus is on a
+store (the Play Console upload-key reset).
+
+`.github/scripts/check-secrets.sh` fails when a tracked file is a key file, a
+password or a token. The `secrets` job in `.github/workflows/build.yml` runs it
+on every push and pull request; that job is its own commit, because a GitHub
+token without the `workflow` scope cannot write that file. To have the scan run
+before your own commits too:
+
+```bash
+git config core.hooksPath .githooks
+```
 
 ### Linux Desktop
 

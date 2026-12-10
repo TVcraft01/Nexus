@@ -52,10 +52,18 @@ app.*.map.json
 # one file that decides whether Android installs an APK as Nexus; with it and
 # its password, anyone can sign an app the phone accepts as an update. The old
 # key was committed here by mistake and is dead. See "The Android signing key"
-# in README.md, and the gitleaks job in .github/workflows/secrets.yml, which
-# stops the next one.
+# in README.md and docs/SECURITY.md, and .github/scripts/check-secrets.sh (run
+# by the `secrets` job in .github/workflows/build.yml and by .githooks/pre-commit),
+# which stops the next one.
 key.properties
+keystore.properties
+*.keystore.properties
 android/key.properties
+local.properties
 *.jks
 *.keystore
+*.p12
+*.pfx
+*.mobileprovision
 .env
+*.env
