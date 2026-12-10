@@ -181,6 +181,11 @@ workflows:
           open -a "$(xcode-select -p)/Applications/Simulator.app" || true
           xcrun simctl bootstatus "$sim" -b
 
+          # Light, like the owner's phone: the app follows the system appearance,
+          # and a Mac in dark mode would hand back every picture in dark, which is
+          # a different screen from the one being checked.
+          xcrun simctl ui "$sim" appearance light || true
+
           # How big the screen really is, in pixels, before a test runs. It is
           # kept with the screenshots, so the run can be checked rather than
           # assumed: a 375-point screen at 2x is 750 pixels wide.

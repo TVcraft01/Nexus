@@ -18,7 +18,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 
 import 'package:nexus/main.dart' as app;
-import 'package:nexus/main_ui.dart' show NexusTabBar, kNexusWelcomeSkip;
+import 'package:nexus/main_ui.dart'
+    show NexusTabBar, kNexusSplashFade, kNexusWelcomeSkip;
 import 'package:nexus/ui/home_grid.dart' show NexusHomeGrid;
 
 /// How many screenshots this run has handed to the driver.
@@ -114,6 +115,18 @@ Future<void> launchNexus(
     why: 'the shell did not open',
   );
   await settle(tester, frames: 10);
+  // The splash mark is a full-screen overlay over the first frames. A picture
+  // taken under it is a picture of the splash, not of the screen, so it is
+  // given a moment — bounded, because a build without the overlay moves on at
+  // once and a wait that cannot end would fail the run for nothing.
+  final DateTime splashDeadline = DateTime.now().add(
+    const Duration(seconds: 8),
+  );
+  while (DateTime.now().isBefore(splashDeadline) &&
+      find.byKey(kNexusSplashFade).evaluate().isNotEmpty) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+  await settle(tester, frames: 4);
 }
 
 /// Which tab the bar says is selected. 0 Home, 1 Files, 2 Devices, 3 Settings,
