@@ -19,6 +19,7 @@ import 'package:flutter/material.dart';
 import '../core/attachment_pickers.dart' show AttachmentPickers;
 import '../core/file_link.dart' show FileLink, FileSendResult;
 import '../core/paired_devices.dart' show PairedDevice, PairedDevices;
+import '../core/reminder_alarms.dart' show ReminderAlarms, ReminderPermission;
 import '../core/reminders.dart' show Reminder;
 import '../core/screen_capture.dart' show ScreenCapture, ScreenCaptureResult;
 import '../mesh/mesh_service.dart' hide PairedDevice;
@@ -245,12 +246,19 @@ class NexusHomeGrid extends StatelessWidget {
   }
 
   /// What is set to ring, read from the store this device already keeps.
-  Future<void> _openReminders(BuildContext context) {
+  ///
+  /// The phone's notification permission is read before the sheet is drawn: a
+  /// list that says "8:00" while the phone will keep quiet is the silent
+  /// failure this screen exists to prevent, so the sheet says it instead.
+  Future<void> _openReminders(BuildContext context) async {
     final MeshService? mesh = this.mesh;
     if (mesh == null) {
       _say(context, 'This build has no mesh, so there is no reminder store.');
-      return Future<void>.value();
+      return;
     }
+    final ReminderAlarms alarms = ReminderAlarms();
+    final ReminderPermission permission = await alarms.permission();
+    if (!context.mounted) return;
     final List<Reminder> pending = <Reminder>[
       for (final String line in mesh.store.agentReminders)
         if (Reminder.fromJsonLine(line) case final Reminder reminder) reminder,
@@ -273,6 +281,23 @@ class NexusHomeGrid extends StatelessWidget {
                 style: NexusType.title.copyWith(color: palette.textPrimary),
               ),
               const SizedBox(height: NexusSpace.md),
+              if (!permission.canRing) ...<Widget>[
+                Text(
+                  permission == ReminderPermission.denied
+                      ? 'Notifications are off for Nexus, so a reminder cannot '
+                            'ring while Nexus is closed.'
+                      : 'Notifications are not on for Nexus yet, so a reminder '
+                            'cannot ring while Nexus is closed.',
+                  style: NexusType.body.copyWith(color: palette.textSecondary),
+                ),
+                TextButton(
+                  onPressed: () async {
+                    await alarms.openNotificationSettings();
+                  },
+                  child: const Text('Open notification settings'),
+                ),
+                const SizedBox(height: NexusSpace.md),
+              ],
               if (pending.isEmpty)
                 Text(
                   'Nothing is set. Ask in Chat: “remind me to call Sam at 6”.',

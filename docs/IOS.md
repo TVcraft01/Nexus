@@ -21,6 +21,7 @@ build happens on a GitHub macOS runner and the installing happens on the Linux P
 | Send this phone's clipboard to the PC | **works** | writing to the pasteboard needs no permission |
 | Receive the PC's clipboard here | **works, with a visible cost** | reading the pasteboard makes iOS show "Pasted from Nexus" on 15.x; there is no silent read |
 | Read text / name objects in a photo | **works** | Apple's Vision framework, on the device — see [Vision](#vision) |
+| Reminders, with the app closed | **works, once notifications are allowed** | iOS schedules it, not a Dart timer — see [Reminders](#reminders) |
 | Wake word ("Hey Nexus") | **not available** | this build bundles it for Android only (`supportsWakeWord`) |
 | On-device model (llama.cpp) | **not available** | `kOnDeviceAiPlatforms` is android and linux; a 2 GB phone could not hold the weights anyway |
 | Remote control of this iPhone | **impossible** | iOS forbids an app injecting input. The screen and input channels are Android-only |
@@ -36,6 +37,35 @@ there because iOS **terminates** an app that opens the microphone without it: th
 was a crash on the first mic access, not a missing dialog.
 
 ---
+
+## Reminders
+
+A reminder fires with Nexus closed on iOS. The Dart engine's timer only runs while the
+app is open, so each pending reminder is also handed to the phone itself, exactly as
+AlarmManager receives it on Android.
+
+- The channel is `dev.nexus.nexus/reminders`, answered by `ReminderBridge` in
+  `ios/Runner/AppDelegate.swift` and by `ReminderAlarms.kt` on Android.
+  `lib/core/reminder_alarms.dart` holds the Dart side for both.
+- `scheduleReminder` uses `UNCalendarNotificationTrigger` built from the due time's
+  calendar components, with **no time zone attached**. iOS reads those components in the
+  phone's current zone when the moment comes, so a reminder set for 08:00 still rings at
+  08:00 after a daylight-saving change. No arithmetic in the app decides that.
+- Notifications are a permission, so the first reminder made on the iPhone shows iOS's
+  own question — that is the moment the person understands why it is asked. Every system
+  but iOS answers "granted" from the bridge, so nothing about reminders on Android or the
+  PC changes.
+- A "no" is never silent: the app then says *"Nexus can ring a reminder while it is closed
+  only if notifications are on for it"* and offers **Open settings**, which goes straight to
+  the Nexus page in iPhone Settings. The Reminders tile in the home grid repeats the same
+  line above the list, with the same button, for as long as notifications are off.
+- A reminder survives a restart: it is stored on this device and re-handed to iOS at
+  startup, so it still rings and still shows its time in the Reminders list.
+- While Nexus is on screen the notification is suppressed by iOS 14 and later; the
+  reminder still arrives as a message in the thread and as the banner at the bottom.
+- **The bridge needs a re-signed build to test.** It is Swift in the Runner target, so no
+  Dart reload can add it: rebuild the unsigned IPA and re-sign it with SideStore, AltStore
+  or SideLoadly before a reminder can ring.
 
 ## Vision
 

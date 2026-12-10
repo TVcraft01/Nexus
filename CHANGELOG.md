@@ -9,6 +9,12 @@ sprint and earlier work is not listed. The format follows
 
 ### Added
 
+- **A reminder rings on the iPhone with Nexus closed.** iOS now hands every pending
+  reminder to the phone's own notification centre, so a reminder set at noon arrives at
+  6pm with the app closed and still arrives after a restart. The first reminder made on
+  the iPhone asks for notifications in one sentence; a "no" is said plainly, with a
+  button to the Nexus page in Settings, and the Reminders list repeats it. Android is
+  unchanged.
 - **Two devices can pair with no network at all.** Add device → More ways →
   Pair without a network. Each device keeps a long-term X25519 identity and
   mints a fresh ephemeral key for every pairing; one shows a code, the other

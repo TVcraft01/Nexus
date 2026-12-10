@@ -209,8 +209,59 @@ class AssistantViewState extends State<AssistantView> {
   /// so the same persist/broadcast/fire edges run. What comes back is the
   /// observation handed to the model — the engine's own sentence.
   Future<String> _remindForTool(String what, DateTime when) async {
-    _reminderEngine.register(what, when);
+    _addReminder(what, when);
     return 'Reminder set for ${reminderClockLabel(when)} — I\'ll tell you then.';
+  }
+
+  /// Whether the iPhone's notification question was already asked this run, so
+  /// a second reminder does not ask again.
+  bool _askedToRingReminders = false;
+
+  /// Registers a promise through the engine, then makes sure the phone can
+  /// really ring it. The promise is kept either way; the question only decides
+  /// whether it rings with Nexus closed.
+  void _addReminder(String text, DateTime dueAt) {
+    _reminderEngine.register(text, dueAt);
+    unawaited(_askToRingReminders());
+  }
+
+  /// Asks for notifications the first time a reminder is made, and says plainly
+  /// when the answer was no.
+  ///
+  /// Every system but the iPhone answers "granted" from the bridge, so this is
+  /// silence on Android and on the PC: nothing about how a reminder works there
+  /// changes. The iPhone cannot ask twice, so a "no" ends in the one sentence
+  /// that says why the reminder is quiet and the button that opens the switch.
+  Future<void> _askToRingReminders() async {
+    if (_askedToRingReminders) return;
+    _askedToRingReminders = true;
+    var permission = await _alarms.permission();
+    if (permission == ReminderPermission.notAsked) {
+      await _alarms.requestPermission();
+      permission = await _alarms.permission();
+    }
+    if (permission.canRing || !mounted) return;
+    final openSettings = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Reminders cannot ring'),
+        content: const Text(
+          'Nexus can ring a reminder while it is closed only if notifications '
+          'are on for it.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Not now'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Open settings'),
+          ),
+        ],
+      ),
+    );
+    if (openSettings == true) await _alarms.openNotificationSettings();
   }
 
   /// The model's `set_location_reminder`: gated by the capability switch,
@@ -922,7 +973,7 @@ class AssistantViewState extends State<AssistantView> {
       );
       final text = message.arguments?['text']?.toString() ?? '';
       if (dueAt != null && text.isNotEmpty) {
-        _reminderEngine.register(text, dueAt);
+        _addReminder(text, dueAt);
       }
     }
     if (!hasSideEffect) return;
