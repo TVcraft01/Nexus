@@ -92,9 +92,14 @@ sprint and earlier work is not listed. The format follows
   installs as an update to Nexus. The file is deleted, the password now comes
   from `android/key.properties` (gitignored; a release build without it stops
   with one sentence, debug builds still work), and the old key is dead — the
-  owner makes a new one with the command in the README. A gitleaks job, added
-  as its own change, runs on every push and pull request and fails on a
-  keystore, `key.properties`, a `.env` file, a token or a password.
+  owner makes a new one with the command in the README. `.github/scripts/check-secrets.sh`
+  fails on a tracked keystore, `key.properties`, `local.properties`, a `.env`
+  file, a password written as a literal, or a token; `.githooks/pre-commit` runs
+  it before a commit. The `secrets` job in `.github/workflows/build.yml` runs it
+  on every push and pull request before anything builds; it is a separate
+  commit, because a GitHub token without the `workflow` scope cannot write that
+  file. The incident, the dates and the key-rotation steps are in
+  `docs/SECURITY.md`.
 - **The offline-pairing identity lives in the platform secret store, not in the
   app's JSON file.** Android Keystore (through a `nexus`-namespaced secure
   store), the Keychain on iOS and macOS, libsecret on Linux, and a 0600 file in
