@@ -119,6 +119,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// every bubble needing to know where the drawer lives.
   final GlobalKey<ScaffoldState> _homeScaffold = GlobalKey<ScaffoldState>();
 
+  /// The one second look at the focus after a sentence is put in the field, so
+  /// a sheet that is still leaving cannot keep the keyboard down.
+  Timer? _draftFocusRetry;
+
   /// True while the chats drawer is on screen. Held here because the back
   /// button's job changes with it: an open drawer is the thing back should
   /// close, and the app should not leave while one is being read.
@@ -751,6 +755,8 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     _speechDone = null;
     _autoListen?.cancel();
     _autoListen = null;
+    _draftFocusRetry?.cancel();
+    _draftFocusRetry = null;
     _liveActionGuard?.cancel();
     _liveActionGuard = null;
     if (_speaking) unawaited(SpeechOutput.current.stop());
@@ -799,8 +805,13 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   ///
   /// It fills the draft and stops there: the words are the start of a request
   /// the user is still writing, and a tap that sent "Remind me to " would be a
-  /// message with no reminder in it. The keyboard is not raised either — the
-  /// tab may not be on screen yet — so the field is simply ready when it is.
+  /// message with no reminder in it.
+  ///
+  /// The field is then given the focus, because the tap that asked for these
+  /// words asked to type the rest of them. Without it the sentence sits in a
+  /// field with no caret and no keyboard, and the next keystroke goes nowhere.
+  /// Only this path does that: opening Chat by hand leaves the focus alone, so
+  /// a screen the user didn't ask to type on never takes the keyboard.
   void _takeChatDraft() {
     final String? text = kChatDraft.value;
     if (text == null) return;
@@ -810,6 +821,31 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       _message.text = text;
       _message.selection = TextSelection.collapsed(offset: text.length);
     });
+    // After the frame that shows this tab: the shell switches to it in the same
+    // callback that fills the field, and asking before it is laid out can focus
+    // a field that is still offstage.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _focusDraftField();
+      // The Reminders sheet is still sliding away when this frame ends, and a
+      // route that is still alive can take the focus back. One second look,
+      // once: it never fights a user who has already tapped somewhere else,
+      // and it gives up the moment the field has the focus.
+      _draftFocusRetry?.cancel();
+      _draftFocusRetry = Timer(const Duration(milliseconds: 260), () {
+        if (!mounted || _focus.hasFocus) return;
+        _focusDraftField();
+      });
+    });
+  }
+
+  /// Puts the caret after the last word and gives the field the focus.
+  ///
+  /// The order matters: becoming first responder can reset the selection, so the
+  /// caret is set again after the focus is asked for.
+  void _focusDraftField() {
+    _focus.requestFocus();
+    _message.selection = TextSelection.collapsed(offset: _message.text.length);
   }
 
   /// Puts one of the empty screen's suggestions into the field.
@@ -1770,6 +1806,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // words on screen are this turn's.
     bool shown = false;
     bool failed = false;
+    // The brain had no model at all. That is a setup step, not a fault: the
+    // thread says it in plain words instead of putting a red notice in front of
+    // a new user (see the catch below).
+    bool noModel = false;
     // The question the model is actually asked. Web search does not replace
     // the question — it appends what a search found to the same prompt, so the
     // model sees both what was asked and the current facts the user allowed it
@@ -1859,6 +1899,12 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         _appendFailure(buffer, error.message);
         failed = true;
         break;
+      } on ModelNotFoundException {
+        // Nothing is set up to answer. Red is for a brain that broke, not for
+        // one that was never chosen, so the turn ends as a plain line saying
+        // what Chat needs and where it is chosen.
+        noModel = true;
+        break;
       } on OnDeviceAiException catch (error) {
         // The model stopped mid-answer: the words it managed are kept, and the
         // sentence that says so is what the bubble ends with.
@@ -1873,6 +1919,16 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     }
     // The stream is over: the last words must not wait for the 50ms window.
     _flushStreamPaint();
+    if (noModel) {
+      if (!mounted || index >= _thread.length) return;
+      setState(() {
+        _thread[index] = NexusMockMessage(kNexusNoModelText, system: true);
+      });
+      _persistThread();
+      _scrollToLatest();
+      LogService.instance.log('AI: no model set up; the turn said so');
+      return;
+    }
     LogService.instance.log(
       'AI: answer in ${clock.elapsedMilliseconds}ms '
       '(${prompt.length} chars${failed ? ', failed' : ''})',
@@ -3645,6 +3701,8 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                               _Welcome(
                                 onSuggestion: _useSuggestion,
                                 suggestions: _suggestions,
+                                onOpenSettings: widget.onOpenSettings,
+                                noModel: _brain?.source == AiSource.none,
                               )
                             else
                               const SizedBox(height: 30),
@@ -4395,6 +4453,8 @@ class _Welcome extends StatelessWidget {
   const _Welcome({
     required this.onSuggestion,
     this.suggestions = const <(String, String)>[],
+    this.onOpenSettings,
+    this.noModel = false,
   });
 
   /// Called with the sentence a chip stands for: the screen puts it in the
@@ -4403,6 +4463,16 @@ class _Welcome extends StatelessWidget {
 
   /// The three (or, in a test that passes the pool, five) sentences to show.
   final List<(String, String)> suggestions;
+
+  /// Opens Settings, where a model is chosen. Null in a test that pumps this
+  /// tab on its own: the note then says what Chat needs without a button that
+  /// leads nowhere.
+  final VoidCallback? onOpenSettings;
+
+  /// True when nothing can answer at all — no model on this phone and no PC.
+  /// Said plainly, because a new user's first screen should not read as a
+  /// fault they caused.
+  final bool noModel;
 
   @override
   Widget build(BuildContext context) {
@@ -4419,16 +4489,29 @@ class _Welcome extends StatelessWidget {
           style: NexusType.greeting(c),
         ),
         const SizedBox(height: 8),
+        // What Chat needs is said in the same sentence the screen would greet
+        // with: no model means no answer, and that is the one thing this page
+        // cannot work without. A second paragraph was the obvious place for it
+        // and the wrong one — the empty chat fits an iPhone screen by a few
+        // points, and a setup note that pushed it into a scroll would be a new
+        // problem in place of the old one.
         Text(
-          french
-              ? 'Demandez-moi n’importe quoi. Vos appareils répondent '
-                    'directement — sans compte, sans cloud.'
-              : 'Ask me anything. Your devices answer directly — no account, '
-                    'no cloud.',
+          noModel
+              ? (french
+                    ? 'Le chat a besoin d’un modèle pour répondre. Il peut être '
+                          'sur ce téléphone, ou sur votre PC.'
+                    : kNexusChatNeedsModel)
+              : (french
+                    ? 'Demandez-moi n’importe quoi. Vos appareils répondent '
+                          'directement — sans compte, sans cloud.'
+                    : 'Ask me anything. Your devices answer directly — no '
+                          'account, no cloud.'),
           textAlign: TextAlign.center,
           style: NexusType.lede(c),
         ),
-        const SizedBox(height: 22),
+        // Tighter than the usual gap when the setup button follows, so the
+        // button costs less height than the paragraph it sits beside.
+        SizedBox(height: noModel ? 12 : 22),
         Wrap(
           alignment: WrapAlignment.center,
           spacing: 8,
@@ -4462,6 +4545,24 @@ class _Welcome extends StatelessWidget {
               ),
           ],
         ),
+        // The one way out of "no model": the screen where one is chosen. A
+        // plain button, not a red notice — nothing broke, one step is missing.
+        if (noModel && onOpenSettings != null) ...<Widget>[
+          const SizedBox(height: 8),
+          TextButton(
+            key: kNexusChooseModel,
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              minimumSize: const Size(0, 32),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            onPressed: onOpenSettings,
+            child: Text(
+              french ? 'Choisir un modèle dans Réglages' : kNexusChooseModelLabel,
+            ),
+          ),
+        ],
       ],
     );
   }
@@ -4518,6 +4619,18 @@ const String kNexusSpeakTooltip = 'Read aloud';
 
 /// The key on the red notice that stands where a failed answer would have been.
 const Key kNexusErrorBubble = Key('nexus-error-bubble');
+
+/// What an empty Chat says when nothing at all can answer, and the button that
+/// goes to the screen where that is fixed. Plain words, not a fault: no step
+/// failed, one step has not been taken yet.
+const String kNexusNoModelText =
+    'Chat needs a model to answer. None is set up yet — choose one in Settings.';
+
+/// The same fact in the empty screen's own voice, before anything is sent.
+const String kNexusChatNeedsModel =
+    'Chat needs a model to answer. It can be on this phone, or on your PC.';
+const Key kNexusChooseModel = Key('nexus-choose-model');
+const String kNexusChooseModelLabel = 'Choose a model in Settings';
 
 /// The failure notice's palette: a light red wash, a red rim, red ink.
 ///

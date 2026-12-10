@@ -9,6 +9,21 @@ sprint and earlier work is not listed. The format follows
 
 ### Fixed
 
+- **The sentence "Add a reminder" puts in Chat can be typed on at once.** The
+  field takes the focus, the caret goes after the last word and the keyboard
+  opens, so the next keystroke lands where the user means it to. Opening Chat by
+  hand still focuses nothing.
+- **A Home card's subtitle is no longer cut at the card's bottom edge.** "What
+  will ring, and when" was painted past the edge of the Reminders card: the
+  subtitle shared the leftover height with the gap under the icon, was laid out
+  a line taller than its share and was clipped. Nothing competes for that room
+  now, so every card in the grid gives its subtitle the space it needs and
+  ellipsizes at a very large text size instead of being cut.
+- **A first chat with no model says what it needs instead of showing a red
+  error.** With no model on the phone and no PC, an answer became the red notice
+  and a dead end. A turn now ends as one plain line, and the empty Chat says in
+  plain words what it needs, with one button that opens the Settings screen
+  where a model is chosen.
 - **The Home tab's Reminders sheet can be left, and it can start a reminder.**
   The sheet has a Close button in its top corner and still closes with a swipe
   down. Its text is drawn in the app's own text style (the yellow underlines
