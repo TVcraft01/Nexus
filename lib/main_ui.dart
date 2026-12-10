@@ -2651,6 +2651,12 @@ class _NexusShellState extends State<NexusShell> {
             _select(_homeIndex);
             requestTalk();
           },
+          // A phrase from the Learn sheet goes back to Chat in the field, so
+          // the owner finishes the sentence instead of retyping it.
+          onTryPhrase: (String phrase) {
+            _select(_homeIndex);
+            fillChatDraft(phrase);
+          },
           onOpenVoice: () => Navigator.of(context, rootNavigator: true)
               .push<void>(
                 MaterialPageRoute<void>(
