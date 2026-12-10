@@ -115,6 +115,26 @@ A Play Store bundle is built alongside it at
 The first launch offers to download a model (469 MB or 771 MB). Nothing else is
 required to start using the assistant.
 
+### The Android signing key
+
+The release key is **not** in this repository. It lives outside it, in a folder
+only the owner has, and `android/key.properties` (gitignored) tells Gradle where
+it is. A release build without that file stops with one sentence saying so;
+debug builds need nothing.
+
+The old key was committed here with its password and stayed public for about
+108 days. Treat it as burned and never sign with it again. `docs/SECURITY.md`
+has the incident, the dates, the keytool command that makes a new key and its
+four-line `android/key.properties`, what to do if Nexus is on a store (the Play
+Console upload-key reset), and what history cleanup would cost.
+
+`.github/scripts/check-secrets.sh` fails when a tracked file is a key file, a
+password or a token. To run it before your own commits:
+
+```bash
+git config core.hooksPath .githooks
+```
+
 ### Linux Desktop
 
 The release build is a self-contained folder — the binary plus its Flutter

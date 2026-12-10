@@ -1,13 +1,42 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
 
-// Release signing: one shared keystore committed to the repo so every build
-// (local and CI) produces APKs signed with the same key. This is what makes
-// the in-app auto-update work — Android refuses to install over an app
-// signed with a different key, and debug keys differ per machine.
+// Release signing: one key of the owner's own, kept OUT of this repository.
+//
+// This block used to hold the keystore and both passwords in plain text, in a
+// public repo. A signing key is the one thing that decides whether Android
+// accepts an APK as a Nexus update: with the file and its password, anyone
+// could sign an app the phone installs over this one. That key was deleted and
+// must be treated as dead.
+//
+// So the credentials now come from android/key.properties, which is in
+// .gitignore and therefore never in the checkout. The README section "The
+// Android signing key" has the one keytool command that makes the key and the
+// four lines this file reads. No password belongs in a file git can see.
+val keystorePropertiesFile = rootProject.file("key.properties")
+val keystoreProperties = Properties().apply {
+    if (keystorePropertiesFile.exists()) {
+        FileInputStream(keystorePropertiesFile).use { load(it) }
+    }
+}
+val hasReleaseKey =
+    keystorePropertiesFile.exists() &&
+        !keystoreProperties.getProperty("storeFile").isNullOrBlank() &&
+        !keystoreProperties.getProperty("storePassword").isNullOrBlank()
+
+// One sentence, no trace, no guesswork: this is all a release build says when
+// there is no key to sign with. Debug builds never read it.
+val noReleaseKey =
+    "The release signing key is not set up: android/key.properties is missing or " +
+        "empty. Follow 'The Android signing key' in README.md: one keytool command " +
+        "makes the key, then that file gives its path and passwords."
+
 android {
     namespace = "dev.nexus.nexus"
     compileSdk = flutter.compileSdkVersion
@@ -28,16 +57,24 @@ android {
 
     signingConfigs {
         create("release") {
-            storeFile = file("nexus-release.jks")
-            storePassword = "nexusrelease2026"
-            keyAlias = "nexus"
-            keyPassword = "nexusrelease2026"
+            // Only read from the file, never from this script.
+            if (hasReleaseKey) {
+                storeFile = file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
         }
     }
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            // Set only when there is a key. Without one the release stays
+            // unsigned, and the check below fails the build with one sentence
+            // instead of letting an unsigned APK out quietly.
+            if (hasReleaseKey) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             // The default Flutter release rules, plus the project's own: R8
             // fails the build on ML Kit's references to text-recognizer
             // scripts this app never asks for — see proguard-rules.pro. The
@@ -59,6 +96,20 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+// The failure itself: raised at execution time, only when a release build is
+// actually asked for. A debug build configures this same script and must keep
+// working with no key at all, so the check cannot sit in the android { } block.
+gradle.taskGraph.whenReady {
+    val askedForRelease = allTasks.any { task ->
+        task.name == "packageRelease" ||
+            task.name == "assembleRelease" ||
+            task.name == "bundleRelease"
+    }
+    if (askedForRelease && !hasReleaseKey) {
+        throw GradleException(noReleaseKey)
+    }
 }
 
 dependencies {

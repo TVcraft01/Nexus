@@ -7,6 +7,22 @@ sprint and earlier work is not listed. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- **The Android signing key is out of `main`.** The keystore and its two
+  passwords were committed to this public repository in 2026-08-23 and stayed
+  there for about 108 days; anyone could sign an app Android installs as an
+  update to Nexus. The file is deleted from the tip of `main` and the password
+  no longer appears in `android/app/build.gradle.kts`: the build reads
+  `android/key.properties`, which is gitignored. A release build without it
+  stops with one sentence naming that file; debug builds still work with
+  nothing configured. The old key is dead — make a new one with the command in
+  `docs/SECURITY.md`. The copies in the history of `main` and of the other
+  branches stay until a history rewrite is decided. `.gitignore` now covers the
+  key files, and `.github/scripts/check-secrets.sh` (run by
+  `.githooks/pre-commit`) fails when a tracked file holds a key, a password or a
+  token.
+
 ### Added
 
 - **Two devices can pair with no network at all.** Add device → More ways →
