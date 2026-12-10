@@ -32,7 +32,7 @@ Future<void> _pumpFreshApp(WidgetTester tester) async {
 void main() {
   tearDown(() => Onboarding.debugOverride = null);
 
-  testWidgets('a first run opens the grid, and offers no download', (
+  testWidgets('a first run opens three examples, and the grid is one scroll away', (
     tester,
   ) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
@@ -42,22 +42,28 @@ void main() {
 
     await _pumpFreshApp(tester);
 
-    expect(find.byKey(kNexusTileFiles), findsOneWidget);
-    expect(find.byKey(kNexusTileChat), findsOneWidget);
-    expect(
-      find.text('Everything here works with no model, no network and no '
-          'account.'),
-      findsOneWidget,
-    );
-
-    // The old first run, gone: no download button, no model names, no sizes.
+    // The first thing is three things that work now, then the optional
+    // download, then Skip. No model name, no size, no download button.
+    expect(find.byKey(kNexusFirstRunCard), findsOneWidget);
+    expect(find.byKey(kNexusFirstRunReminder), findsOneWidget);
+    expect(find.byKey(kNexusFirstRunActions), findsOneWidget);
+    expect(find.byKey(kNexusFirstRunPair), findsOneWidget);
+    expect(find.byKey(kNexusFirstRunModel), findsOneWidget);
+    expect(find.byKey(kNexusFirstRunSkip), findsOneWidget);
     expect(find.text('Download Recommended AI'), findsNothing);
     expect(find.textContaining('469 MB'), findsNothing);
     expect(find.textContaining('771 MB'), findsNothing);
     expect(find.textContaining('Qwen'), findsNothing);
 
-    // And it is not a wall: the chat is a tile, and the app is usable now.
+    // And it is not a wall: the grid is one scroll away, and the chat is a
+    // tile in it.
     expect(find.text('Message Nexus'), findsNothing);
+    await tester.drag(find.byType(ListView).first, const Offset(0, -600));
+    await tester.pumpAndSettle();
+    expect(find.byKey(kNexusTileFiles), findsOneWidget);
+    expect(find.byKey(kNexusTileChat), findsOneWidget);
+    await tester.ensureVisible(find.byKey(kNexusTileChat));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(kNexusTileChat));
     await tester.pumpAndSettle();
     expect(find.text('Message Nexus'), findsOneWidget);

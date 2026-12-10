@@ -812,7 +812,11 @@ void main() {
     expect(find.byType(TextField), findsNothing);
     expect(find.text('Download Recommended AI'), findsNothing);
 
-    // The chat is a tile, not the centre: one tap, then the composer.
+    // The chat is a tile, not the centre: one tap, then the composer. The
+    // tile is in the last row of the grid, so it is scrolled to first — a tap
+    // on a card below the fold hits nothing.
+    await tester.ensureVisible(find.byKey(kNexusTileChat));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(kNexusTileChat));
     await tester.pumpAndSettle();
     expect(find.text('Message Nexus'), findsOneWidget);
