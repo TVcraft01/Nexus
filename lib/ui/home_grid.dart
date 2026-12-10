@@ -39,6 +39,14 @@ const Key kNexusTileClipboard = Key('nexus-tile-clipboard');
 const Key kNexusTileVoice = Key('nexus-tile-voice');
 const Key kNexusTileChat = Key('nexus-tile-chat');
 
+/// The two controls in the Reminders sheet, by key rather than by wording.
+const Key kNexusCloseReminders = Key('nexus-close-reminders');
+const Key kNexusAddReminder = Key('nexus-add-reminder');
+
+/// What the Chat field starts with when a reminder is added from the sheet, so
+/// the user types the two facts that matter (what, and when) and nothing else.
+const String kReminderDraftStart = 'Remind me to ';
+
 /// The home grid.
 ///
 /// It owns no state and starts no work: the tiles read the store and the mesh
@@ -53,7 +61,8 @@ class NexusHomeGrid extends StatelessWidget {
     required this.onOpenChat,
     required this.onOpenVoice,
     required this.onOpenActions,
-    this.actionsSubtitle = 'Jobs this device can run, one tap each.',
+    this.onAddReminder,
+    this.actionsSubtitle = 'Jobs this device can run.',
   });
 
   /// The mesh, when this build has one. Null is a shell built without it: the
@@ -75,6 +84,11 @@ class NexusHomeGrid extends StatelessWidget {
   /// when it has no runner, so the tile never promises a page that cannot act.
   final String actionsSubtitle;
 
+  /// Starts a new reminder: the shell switches to Chat with the start of the
+  /// sentence in the field. Null is a build with nowhere to put the words, and
+  /// the sheet then shows the list without offering the button.
+  final VoidCallback? onAddReminder;
+
   /// The voice page. A callback rather than a route built here, because that
   /// page belongs to the shell's settings library and this screen is a
   /// library of its own.
@@ -90,21 +104,21 @@ class NexusHomeGrid extends StatelessWidget {
         key: kNexusTileFiles,
         icon: Icons.folder_outlined,
         title: 'Files',
-        subtitle: 'This device, or a paired one. Open what you find.',
+        subtitle: 'This device, or a paired one.',
         onTap: onOpenFiles,
       ),
       _JobTile(
         key: kNexusTileSend,
         icon: Icons.send_outlined,
         title: 'Send a file',
-        subtitle: 'Pick a file, then the device to put it on.',
+        subtitle: 'Pick a file, then the device.',
         onTap: () => _sendFile(context),
       ),
       _JobTile(
         key: kNexusTileReminders,
         icon: Icons.alarm_outlined,
         title: 'Reminders',
-        subtitle: 'What is set to ring, here and on your other devices.',
+        subtitle: 'What will ring, and when.',
         onTap: () => _openReminders(context),
       ),
       _JobTile(
@@ -119,7 +133,7 @@ class NexusHomeGrid extends StatelessWidget {
         icon: Icons.photo_camera_outlined,
         title: 'Screenshot',
         subtitle: android
-            ? 'One frame of this screen, then look at it.'
+            ? 'One frame of this screen.'
             : 'Takes a screenshot on the phone.',
         onTap: () => _captureScreen(context),
       ),
@@ -127,21 +141,21 @@ class NexusHomeGrid extends StatelessWidget {
         key: kNexusTileClipboard,
         icon: Icons.content_paste_outlined,
         title: 'Send clipboard',
-        subtitle: 'Copy here, tap once, paste on the other device.',
+        subtitle: 'Copy here, paste on the other device.',
         onTap: () => _sendClipboard(context),
       ),
       _JobTile(
         key: kNexusTileVoice,
         icon: Icons.mic_none_outlined,
         title: 'Voice',
-        subtitle: 'Wake word and spoken replies. Off until you turn it on.',
+        subtitle: 'Wake word and spoken replies.',
         onTap: onOpenVoice,
       ),
       _JobTile(
         key: kNexusTileChat,
         icon: Icons.forum_outlined,
         title: 'Chat',
-        subtitle: 'Type or talk. Works with or without a model.',
+        subtitle: 'Type or talk. No model needed.',
         onTap: onOpenChat,
       ),
     ];
@@ -150,13 +164,7 @@ class NexusHomeGrid extends StatelessWidget {
       color: palette.bg,
       child: SafeArea(
         bottom: false,
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(
-            NexusSpace.page,
-            NexusSpace.xl,
-            NexusSpace.page,
-            NexusSpace.huge,
-          ),
+        child: _HomeList(
           children: <Widget>[
             Text('Nexus', style: NexusType.display.copyWith(
               color: palette.textPrimary,
@@ -195,10 +203,7 @@ class NexusHomeGrid extends StatelessWidget {
             ),
             const SizedBox(height: NexusSpace.lg),
             Text(
-              PairedDevices.instance.devices.isEmpty
-                  ? 'No device is paired yet. Files, reminders and the '
-                        'clipboard still work on this one.'
-                  : 'Paired: ${PairedDevices.instance.devices.map((PairedDevice d) => d.name).join(', ')}.',
+              _pairedLine(),
               style: NexusType.caption.copyWith(color: palette.textTertiary),
             ),
           ],
@@ -264,6 +269,7 @@ class NexusHomeGrid extends StatelessWidget {
         if (Reminder.fromJsonLine(line) case final Reminder reminder) reminder,
     ]..sort((Reminder a, Reminder b) => a.dueAt.compareTo(b.dueAt));
     final NexusPalette palette = NexusPalette.of(context);
+    final VoidCallback? addReminder = onAddReminder;
     return showNexusSheet<void>(
       context: context,
       builder: (BuildContext context, ScrollController controller) =>
@@ -276,11 +282,27 @@ class NexusHomeGrid extends StatelessWidget {
               NexusSpace.xxl,
             ),
             children: <Widget>[
-              Text(
-                'Reminders',
-                style: NexusType.title.copyWith(color: palette.textPrimary),
+              // The sheet's own way out. A swipe down on the grabber also
+              // closes it, but a sheet that only answers a gesture is a trap
+              // on a phone whose gesture is not the one the user tried.
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      'Reminders',
+                      style: NexusType.title.copyWith(
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    key: kNexusCloseReminders,
+                    tooltip: 'Close',
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(Icons.close_rounded),
+                  ),
+                ],
               ),
-              const SizedBox(height: NexusSpace.md),
               if (!permission.canRing) ...<Widget>[
                 Text(
                   permission == ReminderPermission.denied
@@ -298,12 +320,34 @@ class NexusHomeGrid extends StatelessWidget {
                 ),
                 const SizedBox(height: NexusSpace.md),
               ],
-              if (pending.isEmpty)
+              // The one useful thing this sheet can do, next to what is here:
+              // the words are started in Chat, so the person writes a reminder
+              // instead of a prompt they have to guess.
+              if (addReminder != null) ...<Widget>[
+                FilledButton(
+                  key: kNexusAddReminder,
+                  onPressed: () {
+                    Navigator.of(context).pop();
+                    addReminder();
+                  },
+                  child: const Text('Add a reminder'),
+                ),
+                const SizedBox(height: NexusSpace.lg),
+              ],
+              if (pending.isEmpty) ...<Widget>[
                 Text(
-                  'Nothing is set. Ask in Chat: “remind me to call Sam at 6”.',
+                  'Nothing is set yet.',
                   style: NexusType.body.copyWith(color: palette.textSecondary),
-                )
-              else
+                ),
+                const SizedBox(height: NexusSpace.xxs),
+                Text(
+                  'A reminder rings at the time you say it, even when Nexus is '
+                  'closed.',
+                  style: NexusType.caption.copyWith(
+                    color: palette.textTertiary,
+                  ),
+                ),
+              ] else
                 for (final Reminder reminder in pending)
                   Padding(
                     padding: const EdgeInsets.symmetric(
@@ -333,6 +377,21 @@ class NexusHomeGrid extends StatelessWidget {
             ],
           ),
     );
+  }
+
+  /// Who this device is paired with, by the name the other device gave.
+  ///
+  /// The paired list keeps this device as its own first row, so reading the
+  /// list straight through said "Paired: My device" about the phone in the
+  /// user's hand. A peer is any row that is not this device; with none, the
+  /// line says so instead of naming a placeholder.
+  static String _pairedLine() {
+    final List<PairedDevice> peers = <PairedDevice>[
+      for (final PairedDevice device in PairedDevices.instance.devices)
+        if (!device.isThisDevice) device,
+    ];
+    if (peers.isEmpty) return 'Not paired yet. Add a device in Devices.';
+    return 'Paired: ${peers.map((PairedDevice d) => d.name).join(', ')}.';
   }
 
   /// One frame of this screen, then the viewer — which already knows how to
@@ -407,6 +466,61 @@ class NexusHomeGrid extends StatelessWidget {
       ),
     );
   }
+}
+
+/// The page's list: it opens at its title, and a drag always answers.
+///
+/// The controller is this screen's own, so a scroll position kept anywhere
+/// else — a sheet opened over the page, a position left by an earlier visit —
+/// cannot leave Home halfway down its own header, which is how the page came
+/// back on a phone: the top row of cards was under the status bar and a drag
+/// did not bring it down.
+class _HomeList extends StatefulWidget {
+  const _HomeList({required this.children});
+
+  final List<Widget> children;
+
+  @override
+  State<_HomeList> createState() => _HomeListState();
+}
+
+class _HomeListState extends State<_HomeList> {
+  final ScrollController _scroll = ScrollController();
+
+  @override
+  void initState() {
+    super.initState();
+    // A position that is not zero on the first frame is not somewhere the user
+    // chose to be: the page starts at the top, once, before it can be touched.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _scroll.hasClients && _scroll.offset != 0) {
+        _scroll.jumpTo(0);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ListView(
+    controller: _scroll,
+    // Always draggable, even on a short list: a page that ignores a drag reads
+    // as frozen, and this is the screen the app opens on.
+    physics: const BouncingScrollPhysics(
+      parent: AlwaysScrollableScrollPhysics(),
+    ),
+    padding: const EdgeInsets.fromLTRB(
+      NexusSpace.page,
+      NexusSpace.xl,
+      NexusSpace.page,
+      NexusSpace.huge,
+    ),
+    children: widget.children,
+  );
 }
 
 /// One job, as data: the tile widget is the same for all of them.

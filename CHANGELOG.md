@@ -7,6 +7,17 @@ sprint and earlier work is not listed. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **The Home tab's Reminders sheet can be left, and it can start a reminder.**
+  The sheet has a Close button in its top corner and still closes with a swipe
+  down. Its text is drawn in the app's own text style (the yellow underlines
+  were the framework's "this text has no Material" fallback). "Add a reminder"
+  opens Chat with "Remind me to " already in the field. The Home cards' wording
+  is short enough to fit two lines, the grid opens at its title, and the line
+  under the cards names the paired device or says none is paired instead of
+  reporting this phone's own placeholder name.
+
 ### Added
 
 - **A reminder rings on the iPhone with Nexus closed.** iOS now hands every pending
