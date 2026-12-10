@@ -11,6 +11,7 @@
 // platform really takes, or a list this device really holds. A job with no
 // wiring behind it is not drawn — an honest short list beats a tile that
 // opens an apology.
+import 'dart:async' show unawaited;
 import 'dart:io' show Platform;
 import 'dart:math' as math;
 
@@ -18,6 +19,8 @@ import 'package:flutter/cupertino.dart' show CupertinoActionSheetAction;
 import 'package:flutter/material.dart';
 
 import '../core/attachment_pickers.dart' show AttachmentPickers;
+import '../core/device_capabilities.dart' show DeviceCapabilities;
+import '../core/mic_access.dart' show MicrophoneAccess;
 import '../core/file_link.dart' show FileLink, FileSendResult;
 import '../core/paired_devices.dart' show PairedDevice, PairedDevices;
 import '../core/reminder_alarms.dart' show ReminderAlarms, ReminderPermission;
@@ -31,6 +34,10 @@ import 'theme.dart';
 
 /// The key on each tile. Keys rather than words, so a test points at the same
 /// target a thumb does whatever the wording becomes.
+const Key kNexusTileTalk = Key('nexus-tile-talk');
+
+/// The button in the Talk tile's explanation sheet that goes to Chat.
+const Key kNexusTalkTypeInstead = Key('nexus-talk-type-instead');
 const Key kNexusTileFiles = Key('nexus-tile-files');
 const Key kNexusTileSend = Key('nexus-tile-send');
 const Key kNexusTileReminders = Key('nexus-tile-reminders');
@@ -72,6 +79,7 @@ class NexusHomeGrid extends StatelessWidget {
     required this.onOpenChat,
     required this.onOpenVoice,
     required this.onOpenActions,
+    required this.onTalk,
     this.onAddReminder,
     this.actionsSubtitle = 'Jobs this device can run.',
   });
@@ -105,12 +113,28 @@ class NexusHomeGrid extends StatelessWidget {
   /// library of its own.
   final VoidCallback onOpenVoice;
 
+  /// Opens live conversation: the shell switches to Chat and asks that tab to
+  /// start a session. A callback for the same reason the others are — the
+  /// microphone, the recognizer and the page all belong to the chat tab, and
+  /// this screen owns none of them.
+  final VoidCallback onTalk;
+
   @override
   Widget build(BuildContext context) {
     final NexusPalette palette = NexusPalette.of(context);
     final bool android = Platform.isAndroid;
 
     final List<_JobTile> jobs = <_JobTile>[
+      // First, because talking is the shortest way to use the app — and the
+      // tile says what this device can really do about it rather than
+      // promising a wake word the iPhone does not have.
+      _JobTile(
+        key: kNexusTileTalk,
+        icon: Icons.graphic_eq_rounded,
+        title: 'Talk',
+        subtitle: _talkLine(),
+        onTap: _talkTap(context),
+      ),
       _JobTile(
         key: kNexusTileFiles,
         icon: Icons.folder_outlined,
@@ -253,6 +277,96 @@ class NexusHomeGrid extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+
+  /// What the Talk tile says about this device, in one short line.
+  ///
+  /// Three honest answers, and no fourth: a device that can listen and has not
+  /// been refused, a device whose microphone the user turned off, and a device
+  /// with no recognizer at all. The last one is the iPhone today — the speech
+  /// channel is Android's (`lib/core/speech.dart`), so the tile says so
+  /// instead of offering a page that would sit on a closed microphone.
+  static String _talkLine() {
+    if (!DeviceCapabilities.current.microphoneAvailable) {
+      return 'Not on this iPhone yet. Voice needs Android.';
+    }
+    if (MicrophoneAccess.permanentlyDenied) {
+      return 'Microphone is off for Nexus. Tap to open Settings.';
+    }
+    return 'Tap to talk, or use the wake word.';
+  }
+
+  /// What a tap on the Talk tile does, which is never nothing.
+  ///
+  /// Where the microphone can open, the shell starts a live session and that
+  /// page asks for the permission itself. Where it cannot, the tap opens the
+  /// sentence that explains why — a card that does nothing is the dead screen
+  /// this tile exists to avoid.
+  VoidCallback _talkTap(BuildContext context) {
+    if (!DeviceCapabilities.current.microphoneAvailable) {
+      return () => _explainNoVoice(context);
+    }
+    if (MicrophoneAccess.permanentlyDenied) {
+      return () => unawaited(_openMicSettings());
+    }
+    return onTalk;
+  }
+
+  /// The way back to a microphone the user turned off: the system page for
+  /// Nexus, which is the only place the switch lives.
+  Future<void> _openMicSettings() async {
+    await DeviceCapabilities.current.openAppSettings();
+  }
+
+  /// Why this device cannot talk, and the way to keep going anyway.
+  ///
+  /// Shown on a device with no recognizer. It names the reason, says what still
+  /// works, and offers the one action that is real here: typing.
+  Future<void> _explainNoVoice(BuildContext context) async {
+    final NexusPalette palette = NexusPalette.of(context);
+    await showNexusSheet<void>(
+      context: context,
+      builder: (BuildContext context, ScrollController controller) =>
+          SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(
+                NexusSpace.page,
+                NexusSpace.sm,
+                NexusSpace.page,
+                NexusSpace.xl,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    'Talk is not on this iPhone yet',
+                    style: NexusType.title.copyWith(
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: NexusSpace.sm),
+                  Text(
+                    'Voice input needs Android today. Everything else works '
+                    'here with no model and no network.',
+                    style: NexusType.body.copyWith(
+                      color: palette.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: NexusSpace.lg),
+                  FilledButton(
+                    key: kNexusTalkTypeInstead,
+                    onPressed: () {
+                      Navigator.of(context).pop();
+                      onOpenChat();
+                    },
+                    child: const Text('Type instead'),
+                  ),
+                ],
+              ),
+            ),
+          ),
     );
   }
 
