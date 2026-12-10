@@ -1268,13 +1268,22 @@ class NexusSheetSurface extends StatelessWidget {
       // framework has already removed it (the grabber sits in that band); the
       // bottom one is a real gesture bar, and the sheet owns it.
       //
-      // No `Material` here any more. A transparent one used to sit under the
-      // content so the Material controls inside a sheet could reach ink; the
-      // buttons in the app paint their own (`ButtonStyleButton` builds a
-      // `Material` of its own), the choices are Nexus's own [NexusChoicePill],
-      // and everything else that is pressable is a [NexusPressable] or a
-      // [NexusRow]. A sheet is a Cupertino route, and it is one throughout.
-      child: SafeArea(top: false, child: child),
+      // A sheet is a route of its own, so the page that opened it is a
+      // sibling, not an ancestor: without a style here every `Text` inside
+      // fell back to `MaterialApp`'s error style — 48-point, red, and
+      // double-underlined in yellow, which is what a person saw under the
+      // Reminders title and its empty state. The sheet supplies the app's own
+      // body text; a `Text` that sets its own style still wins field by field.
+      //
+      // Still no `Material` here: the buttons in the app paint their own
+      // (`ButtonStyleButton` builds one), the choices are Nexus's own
+      // [NexusChoicePill], and everything else that is pressable is a
+      // [NexusPressable] or a [NexusRow]. A sheet is a Cupertino route, and it
+      // is one throughout.
+      child: DefaultTextStyle(
+        style: NexusType.body.copyWith(color: palette.textPrimary),
+        child: SafeArea(top: false, child: child),
+      ),
     );
   }
 }

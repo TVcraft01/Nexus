@@ -17,11 +17,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus/core/attachment_pickers.dart'
     show AttachmentPickers, PickedAttachment;
 import 'package:nexus/core/identity.dart';
+import 'package:nexus/core/paired_devices.dart'
+    show PairedDevice, PairedDevices, thisDeviceRow;
 import 'package:nexus/core/screen_capture.dart'
     show ScreenCapture, ScreenCaptureResult;
 import 'package:nexus/core/store.dart';
 import 'package:nexus/main_ui.dart' show NexusUiApp;
-import 'package:nexus/mesh/mesh_service.dart';
+import 'package:nexus/mesh/mesh_service.dart' hide PairedDevice;
 import 'package:nexus/ui/home_grid.dart';
 import 'package:nexus/ui/theme.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -92,6 +94,7 @@ Future<void> _pumpGrid(
           onOpenChat: () => opened.add('chat'),
           onOpenVoice: () => opened.add('voice'),
           onOpenActions: () => opened.add('actions'),
+          onAddReminder: () => opened.add('add-reminder'),
         ),
       ),
     ),
@@ -188,6 +191,113 @@ void main() {
     await _tapTile(tester, kNexusTileReminders);
     expect(find.text('Reminders'), findsWidgets);
     expect(find.text('call Sam'), findsOneWidget);
+  });
+
+  testWidgets('the reminders sheet closes with its own button', (
+    tester,
+  ) async {
+    final MeshService mesh = _idleMesh();
+    addTearDown(mesh.stop);
+    await _pumpGrid(tester, opened: <String>[], mesh: mesh);
+
+    await _tapTile(tester, kNexusTileReminders);
+    expect(find.byKey(kNexusCloseReminders), findsOneWidget);
+    await tester.tap(find.byKey(kNexusCloseReminders));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(kNexusCloseReminders),
+      findsNothing,
+      reason: 'the sheet must never be a screen the user cannot leave',
+    );
+  });
+
+  testWidgets('the add button hands the reminder to Chat', (tester) async {
+    final MeshService mesh = _idleMesh();
+    addTearDown(mesh.stop);
+    final List<String> opened = <String>[];
+    await _pumpGrid(tester, opened: opened, mesh: mesh);
+
+    await _tapTile(tester, kNexusTileReminders);
+    await tester.tap(find.byKey(kNexusAddReminder));
+    await tester.pumpAndSettle();
+    expect(opened, contains('add-reminder'));
+    expect(find.byKey(kNexusAddReminder), findsNothing);
+  });
+
+  testWidgets('text in a sheet uses the app text style, not the error style', (
+    tester,
+  ) async {
+    final MeshService mesh = _idleMesh();
+    addTearDown(mesh.stop);
+    mesh.store.agentReminders = <String>[
+      '{"id":"r1","text":"call Sam","dueAt":"2030-01-01T18:00:00.000","fired":false}',
+    ];
+    await _pumpGrid(tester, opened: <String>[], mesh: mesh);
+
+    await _tapTile(tester, kNexusTileReminders);
+    // MaterialApp's fallback style is 48-point red text, double-underlined in
+    // yellow: a sheet without a Material ancestor showed exactly that, and it is
+    // the underlines the owner saw under the title and the empty state.
+    final TextStyle style = DefaultTextStyle.of(
+      tester.element(find.text('call Sam')),
+    ).style;
+    expect(style.decoration, isNot(TextDecoration.underline));
+  });
+
+  testWidgets('the line under the cards names the paired device', (
+    tester,
+  ) async {
+    final MeshService mesh = _idleMesh();
+    addTearDown(mesh.stop);
+    addTearDown(() => PairedDevices.override = null);
+
+    PairedDevices.override = () =>
+        PairedDevices(seed: <PairedDevice>[thisDeviceRow()]);
+    await _pumpGrid(tester, opened: <String>[], mesh: mesh);
+    // The line is the last thing on the page, so the list has to reach it.
+    await tester.scrollUntilVisible(
+      find.text('Not paired yet. Add a device in Devices.'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(
+      find.text('Not paired yet. Add a device in Devices.'),
+      findsOneWidget,
+    );
+
+    PairedDevices.override = () => PairedDevices(
+      seed: <PairedDevice>[
+        thisDeviceRow(),
+        const PairedDevice(id: 'p1', name: 'Office PC', publicKey: ''),
+      ],
+    );
+    await _pumpGrid(tester, opened: <String>[], mesh: mesh);
+    await tester.scrollUntilVisible(
+      find.text('Paired: Office PC.'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('Paired: Office PC.'), findsOneWidget);
+  });
+
+  testWidgets('the grid opens at its title and a drag scrolls it', (
+    tester,
+  ) async {
+    final MeshService mesh = _idleMesh();
+    addTearDown(mesh.stop);
+    await _pumpGrid(tester, opened: <String>[], mesh: mesh);
+
+    final ScrollableState list = tester.state(find.byType(Scrollable).first);
+    expect(list.position.pixels, 0);
+    expect(tester.getTopLeft(find.text('Nexus')).dy, greaterThan(0));
+
+    await tester.drag(find.byType(Scrollable).first, const Offset(0, -120));
+    await tester.pumpAndSettle();
+    expect(list.position.pixels, greaterThan(0));
+
+    await tester.drag(find.byType(Scrollable).first, const Offset(0, 250));
+    await tester.pumpAndSettle();
+    expect(list.position.pixels, 0);
   });
 
   testWidgets('the actions tile opens the page of jobs', (

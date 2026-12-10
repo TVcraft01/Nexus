@@ -66,6 +66,7 @@ import 'package:flutter/foundation.dart'
     show
         TargetPlatform,
         ValueListenable,
+        ValueNotifier,
         defaultTargetPlatform,
         kIsWeb,
         kReleaseMode,
@@ -2667,9 +2668,16 @@ class _NexusShellState extends State<NexusShell> {
                   },
                 ),
               ),
+          // Adding a reminder is a chat: the sheet hands the user to the Chat
+          // tab with the start of the sentence already in the field, so the
+          // next thing they do is finish it.
+          onAddReminder: () {
+            _select(_homeIndex);
+            fillChatDraft(kReminderDraftStart);
+          },
           actionsSubtitle: widget.executor == null
-              ? 'No action runner in this build, so nothing here would run.'
-              : 'Jobs this device can run, one tap each.',
+              ? 'No runner in this build.'
+              : 'Jobs this device can run.',
         ),
         // The index in this stack is the design: 0 is Home, 1 is Files, and
         // only the page whose index matches the selected tab does work on

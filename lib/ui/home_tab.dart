@@ -60,6 +60,17 @@ class HomeTab extends StatefulWidget {
   State<HomeTab> createState() => _HomeTabState();
 }
 
+/// A sentence another screen has put in the Chat field, or null.
+///
+/// The Home tab's Reminders sheet is the one writer today: "Add a reminder"
+/// puts "Remind me to " in the field and switches to Chat, so the user finishes
+/// the sentence instead of learning a syntax. Chat takes the value and clears
+/// it, so the same sentence is never put back twice.
+final ValueNotifier<String?> kChatDraft = ValueNotifier<String?>(null);
+
+/// Puts [text] in the Chat field the next time that tab is shown.
+void fillChatDraft(String text) => kChatDraft.value = text;
+
 /// The interpreter the composer reads half-commands with. Const and stateless,
 /// like the ones in fast_path.dart and system_actions.dart.
 const CommandInterpreter _commands = CommandInterpreter();
@@ -574,6 +585,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // text, and the pill's outline lights up while the field has focus.
     _message.addListener(_onChanged);
     _focus.addListener(_onChanged);
+    // A sentence another screen left for this field, taken the moment it is
+    // put there: the composer is built with the shell, so it is listening even
+    // while another tab is on screen.
+    kChatDraft.addListener(_takeChatDraft);
     // Where the answers come from: one file check and one HTTP probe, read once
     // when the screen opens rather than per message.
     unawaited(_readBrain());
@@ -761,6 +776,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     HiveRouter.compute.removeListener(_onHiveCompute);
     _hiveWatch?.cancel();
     _hiveWatch = null;
+    kChatDraft.removeListener(_takeChatDraft);
     _message
       ..removeListener(_onChanged)
       ..dispose();
@@ -778,6 +794,23 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// voice only while the user has left Speak replies on; the bubble's own
   /// speaker button is a deliberate press and is not gated by this.
   bool get _maySpeak => VoiceSettings.instance.speakReplies;
+
+  /// Takes the sentence a screen outside Chat left in the field.
+  ///
+  /// It fills the draft and stops there: the words are the start of a request
+  /// the user is still writing, and a tap that sent "Remind me to " would be a
+  /// message with no reminder in it. The keyboard is not raised either — the
+  /// tab may not be on screen yet — so the field is simply ready when it is.
+  void _takeChatDraft() {
+    final String? text = kChatDraft.value;
+    if (text == null) return;
+    kChatDraft.value = null;
+    if (!mounted) return;
+    setState(() {
+      _message.text = text;
+      _message.selection = TextSelection.collapsed(offset: text.length);
+    });
+  }
 
   /// Puts one of the empty screen's suggestions into the field.
   ///
