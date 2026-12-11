@@ -7,18 +7,34 @@
 // these are compile-time constants: no network, no file, and no way for a
 // device to claim a build it is not.
 //
-// A local `flutter run` passes neither, and says so — "Build not stamped" is
-// the honest answer for a build nobody stamped.
+// A person needs the day, not the hash: "Build 2026-12-11" answers "is this the
+// one I just put on my phone". The hash answers a developer's question, so it
+// lives in [kBuildCommitLabel] and is read in the developer logs instead.
 const String kBuildCommit = String.fromEnvironment('NEXUS_BUILD_SHA');
 const String kBuildDate = String.fromEnvironment('NEXUS_BUILD_DATE');
 
 /// The short commit this build came from, or `null` when the build did not say.
 String? get buildCommit => kBuildCommit.isEmpty ? null : kBuildCommit;
 
-/// The line both screens print: the commit, then the day.
+/// The line the user-facing screens print: the day, and only the day.
 ///
-/// One line, because it is read in passing: "Build feca4d9 · 2026-12-11".
+/// One line, read in passing: "Build 2026-12-11". A build nobody stamped — a
+/// local `flutter run` — says "Test build", because that is what it is, and
+/// "Build not stamped" was a sentence about the build system, not the app.
 String get buildLabel {
+  if (kBuildDate.isEmpty) {
+    // No day: the commit is the only stamp there is, and it is better than
+    // claiming nothing at all.
+    return kBuildCommit.isEmpty ? 'Test build' : 'Build $kBuildCommit';
+  }
+  return 'Build $kBuildDate';
+}
+
+/// The same fact with the commit, for the developer logs and a bug report.
+///
+/// Never drawn on a user-facing page: a hash on the Settings screen is a word
+/// in a language the person reading it did not ask to learn.
+String get kBuildCommitLabel {
   if (kBuildCommit.isEmpty && kBuildDate.isEmpty) {
     return 'Build not stamped';
   }

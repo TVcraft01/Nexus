@@ -566,10 +566,16 @@ void main() {
       // Off is stated in the user's words, not only in a switch position: a
       // hidden default is the thing this row exists to avoid.
       expect(
-        find.text(
-          'Off — no device can pair with this one until you turn this on.',
-        ),
+        find.text('Off. Nothing new can pair with this phone.'),
         findsOneWidget,
+      );
+      // The buttons follow the switch: with pairing off the screen offers no
+      // way to pair, so nothing here can start a pairing that would be refused.
+      expect(
+        tester
+            .widget<OutlinedButton>(find.byKey(kNexusDiscoverNearby))
+            .onPressed,
+        isNull,
       );
       final Finder toggle = find.descendant(
         of: find.byKey(kNexusMeshPairingToggle),

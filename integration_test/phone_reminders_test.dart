@@ -6,6 +6,7 @@
 // edge, and this is the card that had to be tapped.
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
+import 'package:nexus/ui/components/nexus_ui.dart' show kNexusSheetClose;
 import 'package:nexus/ui/home_grid.dart';
 
 import 'phone_kit.dart';
@@ -21,18 +22,18 @@ void main() {
     expect(selectedTab(tester), 0, reason: 'the app did not open on Home');
 
     await tapCard(tester, kNexusTileReminders);
-    await pumpUntil(tester, find.byKey(kNexusCloseReminders));
+    await pumpUntil(tester, find.byKey(kNexusSheetClose));
     await settle(tester, frames: 6);
 
     // What the sheet is for: the list, the way out, and the way to start one.
-    expect(find.byKey(kNexusCloseReminders), findsOneWidget);
+    expect(find.byKey(kNexusSheetClose), findsOneWidget);
     expect(find.byKey(kNexusAddReminder), findsOneWidget);
     await shot(binding, '03-reminders-sheet-open');
 
-    await tester.tap(find.byKey(kNexusCloseReminders));
+    await tester.tap(find.byKey(kNexusSheetClose));
     await pumpUntilGone(
       tester,
-      find.byKey(kNexusCloseReminders),
+      find.byKey(kNexusSheetClose),
       why: 'the Reminders sheet',
     );
     await settle(tester);
@@ -40,7 +41,7 @@ void main() {
     // Closed, not navigated away: the same tab, the same page.
     expect(selectedTab(tester), 0, reason: 'the X left Home');
     expect(find.byKey(kNexusTileReminders), findsOneWidget);
-    expect(find.byKey(kNexusCloseReminders), findsNothing);
+    expect(find.byKey(kNexusSheetClose), findsNothing);
     await shot(binding, '04-reminders-sheet-closed');
   });
 }

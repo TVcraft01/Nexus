@@ -20,7 +20,8 @@ class ToolSwitch {
   const ToolSwitch({
     required this.tool,
     required this.title,
-    required this.line,
+    required this.onLine,
+    required this.offLine,
     required this.read,
     required this.write,
   });
@@ -30,9 +31,16 @@ class ToolSwitch {
   /// The row's title: the tool's own name, not a category.
   final String title;
 
-  /// What off means, in one sentence. Shown under the switch, because a switch
-  /// whose consequence is not on screen is a switch nobody can judge.
-  final String line;
+  /// What the switch means in the state it is in, in one sentence. Shown under
+  /// the switch, because a switch whose consequence is not on screen is a
+  /// switch nobody can judge. Two sentences, not one: a row that said "Off: no
+  /// reminder rings" under a switch that was on told the owner the opposite of
+  /// what he could see.
+  final String onLine;
+  final String offLine;
+
+  /// The line for the switch's current value.
+  String line(bool on) => on ? onLine : offLine;
 
   final bool Function(NexusStore store) read;
   final void Function(NexusStore store, bool value) write;
@@ -62,42 +70,48 @@ class ToolSwitches {
     ToolSwitch(
       tool: ToolKind.clipboard,
       title: 'Clipboard sharing',
-      line: 'Off: nothing you copy leaves this phone.',
+      onLine: 'On. What you copy can reach your paired devices.',
+      offLine: 'Off. Nothing you copy leaves this phone.',
       read: (NexusStore s) => s.clipboardSync,
       write: (NexusStore s, bool v) => s.clipboardSync = v,
     ),
     ToolSwitch(
       tool: ToolKind.files,
       title: 'File sharing',
-      line: 'Off: paired devices cannot browse this phone’s files.',
+      onLine: 'On. Paired devices can browse this phone’s files.',
+      offLine: 'Off. Paired devices cannot browse this phone’s files.',
       read: (NexusStore s) => s.fileShare,
       write: (NexusStore s, bool v) => s.fileShare = v,
     ),
     ToolSwitch(
       tool: ToolKind.reminders,
       title: 'Reminders',
-      line: 'Off: no reminder rings, and the phone’s alarms are cleared.',
+      onLine: 'On. A reminder rings at the time you set.',
+      offLine: 'Off. No reminder rings, and the phone’s alarms are cleared.',
       read: (NexusStore s) => s.reminders,
       write: (NexusStore s, bool v) => s.reminders = v,
     ),
     ToolSwitch(
       tool: ToolKind.actions,
       title: 'Jobs and actions',
-      line: 'Off: no job runs here, from Home or from a paired device.',
+      onLine: 'On. A job can run here, from Home or from a paired device.',
+      offLine: 'Off. No job runs here, from Home or from a paired device.',
       read: (NexusStore s) => s.actions,
       write: (NexusStore s, bool v) => s.actions = v,
     ),
     ToolSwitch(
       tool: ToolKind.screenCapture,
       title: 'Screen capture',
-      line: 'Off: Nexus never asks to record this screen.',
+      onLine: 'On. Nexus may record this screen when you ask.',
+      offLine: 'Off. Nexus never asks to record this screen.',
       read: (NexusStore s) => s.screenCapture,
       write: (NexusStore s, bool v) => s.screenCapture = v,
     ),
     ToolSwitch(
       tool: ToolKind.pairing,
       title: 'Pairing and discovery',
-      line: 'Off: this phone is not visible, and nothing new can pair.',
+      onLine: 'On. This phone is visible, and a new device can pair.',
+      offLine: 'Off. This phone is not visible, and nothing new can pair.',
       read: (NexusStore s) => s.pairingEnabled,
       write: (NexusStore s, bool v) {
         s.pairingEnabled = v;

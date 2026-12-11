@@ -1314,10 +1314,49 @@ Future<T?> showNexusSheet<T>({
       showDragHandle: true,
       scrollableBuilder: (context, controller) => NexusSheetSurface(
         color: color,
-        child: builder(context, controller),
+        // Every sheet closes the same way. One of them (Reminders) grew its
+        // own X and the others did not, so a user had to know that Talk and
+        // Learn close only by dragging down — a sheet that answers one gesture
+        // is a trap on a phone whose gesture the user did not try.
+        child: _SheetWithClose(child: builder(context, controller)),
       ),
     ),
   );
+}
+
+/// The key on the close control every sheet carries.
+const Key kNexusSheetClose = Key('nexus-sheet-close');
+
+/// A sheet's content with its way out in the top-right corner.
+///
+/// A Stack rather than a row above the content: the control belongs to the
+/// chrome, not to whatever the sheet is about, and the sheets that open with a
+/// title keep their own spacing.
+class _SheetWithClose extends StatelessWidget {
+  const _SheetWithClose({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final NexusPalette palette = NexusPalette.of(context);
+    return Stack(
+      children: <Widget>[
+        Padding(padding: const EdgeInsets.only(top: 4), child: child),
+        Positioned(
+          top: 0,
+          right: 0,
+          child: IconButton(
+            key: kNexusSheetClose,
+            tooltip: 'Close',
+            onPressed: () => Navigator.of(context).maybePop(),
+            icon: const Icon(Icons.close_rounded, size: 22),
+            color: palette.textSecondary,
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 /// Shows an iOS action sheet — the idiom for a short list of verbs, where a
