@@ -1512,9 +1512,17 @@ class CommandService {
     final named = (command.arguments['deviceName'] as String? ?? '').trim();
     final source = _resolveFileSource(named);
     if (source == null) {
+      // A fresh install has nothing to fetch from, and the walkthrough waited
+      // fifteen seconds for that fact. It is answered at once, with the two
+      // things the user can do about it: pair a device, or ask for a file on
+      // this phone.
       return AgentDispatchResult(
         status: AgentResultStatus.unavailable,
-        message: 'I don\'t see a paired device named "$named".',
+        message: devices().isEmpty
+            ? 'No device is paired yet, so there is nothing to get "$filename" '
+                  'from. Pair a device in Devices, then ask again.'
+            : 'I don\'t see a paired device named "$named". Pair it in '
+                  'Devices, then ask again.',
       );
     }
     // Every successful fetch remembers its device — named outright, answered

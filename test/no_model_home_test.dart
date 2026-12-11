@@ -25,6 +25,8 @@ import 'package:nexus/core/store.dart';
 import 'package:nexus/main_ui.dart' show NexusUiApp, kNexusSheetClose;
 import 'package:nexus/mesh/mesh_service.dart' hide PairedDevice;
 import 'package:nexus/ui/home_grid.dart';
+import 'package:nexus/ui/reminder_form_sheet.dart'
+    show kNexusReminderSave, kNexusReminderTitle;
 import 'package:nexus/ui/theme.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -140,7 +142,7 @@ void main() {
     expect(find.textContaining('771 MB'), findsNothing);
     expect(find.textContaining('does nothing'), findsNothing);
     expect(
-      find.text('The model is optional. Nothing on this screen needs it.'),
+      find.text('The model is optional. A card that needs something says so.'),
       findsOneWidget,
     );
   });
@@ -212,7 +214,9 @@ void main() {
     );
   });
 
-  testWidgets('the add button hands the reminder to Chat', (tester) async {
+  testWidgets('the add button opens the reminder form, not Chat', (
+    tester,
+  ) async {
     final MeshService mesh = _idleMesh();
     addTearDown(mesh.stop);
     final List<String> opened = <String>[];
@@ -221,7 +225,11 @@ void main() {
     await _tapTile(tester, kNexusTileReminders);
     await tester.tap(find.byKey(kNexusAddReminder));
     await tester.pumpAndSettle();
-    expect(opened, contains('add-reminder'));
+    // A form, written into this device's store. Chat would answer "Chat needs
+    // a model to answer", and a reminder needs no model.
+    expect(find.byKey(kNexusReminderTitle), findsOneWidget);
+    expect(find.byKey(kNexusReminderSave), findsOneWidget);
+    expect(opened, isNot(contains('add-reminder')));
     expect(find.byKey(kNexusAddReminder), findsNothing);
   });
 
@@ -257,14 +265,11 @@ void main() {
     await _pumpGrid(tester, opened: <String>[], mesh: mesh);
     // The line is the last thing on the page, so the list has to reach it.
     await tester.scrollUntilVisible(
-      find.text('Not paired yet. Add a device in Devices.'),
+      find.text('Not paired yet.'),
       200,
       scrollable: find.byType(Scrollable).first,
     );
-    expect(
-      find.text('Not paired yet. Add a device in Devices.'),
-      findsOneWidget,
-    );
+    expect(find.text('Not paired yet.'), findsOneWidget);
 
     PairedDevices.override = () => PairedDevices(
       seed: <PairedDevice>[

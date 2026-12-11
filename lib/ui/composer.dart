@@ -259,7 +259,34 @@ class _Composer extends StatelessWidget {
                     Expanded(
                       child: Padding(
                         padding: const EdgeInsets.only(bottom: 9),
-                        child: TextField(
+                        // Enter sends. A multiline field inserts a newline for
+                        // it, which on a hardware keyboard read as nothing at
+                        // all; Shift+Enter still writes the second line, and a
+                        // phone's own keyboard keeps its newline key.
+                        child: Focus(
+                          canRequestFocus: false,
+                          skipTraversal: true,
+                          onKeyEvent: (FocusNode node, KeyEvent event) {
+                            if (event is! KeyDownEvent) {
+                              return KeyEventResult.ignored;
+                            }
+                            final LogicalKeyboardKey key = event.logicalKey;
+                            if (key != LogicalKeyboardKey.enter &&
+                                key != LogicalKeyboardKey.numpadEnter) {
+                              return KeyEventResult.ignored;
+                            }
+                            final HardwareKeyboard keys =
+                                HardwareKeyboard.instance;
+                            if (keys.isShiftPressed ||
+                                keys.isControlPressed ||
+                                keys.isMetaPressed) {
+                              return KeyEventResult.ignored;
+                            }
+                            if (listening) return KeyEventResult.ignored;
+                            onSend();
+                            return KeyEventResult.handled;
+                          },
+                          child: TextField(
                           key: kNexusComposerField,
                           controller: controller,
                           focusNode: focusNode,
@@ -294,6 +321,7 @@ class _Composer extends StatelessWidget {
                           onSubmitted: (_) {
                             if (!listening) onSend();
                           },
+                          ),
                         ),
                       ),
                     ),

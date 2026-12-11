@@ -20,6 +20,31 @@ import 'offline_pair_page.dart';
 import 'scan_qr_page.dart';
 import 'theme.dart';
 
+/// The card in the pairing sheet that turns this device's pairing on.
+const Key kNexusPairEnableCard = Key('nexus-pair-enable-card');
+
+/// The button in it. One field, so the user can flip it where they stand.
+const Key kNexusPairEnableSwitch = Key('nexus-pair-enable');
+
+/// The three fields, by key rather than by label.
+const Key kNexusPairCodeField = Key('nexus-pair-code');
+const Key kNexusPairAddressField = Key('nexus-pair-address');
+const Key kNexusPairPortField = Key('nexus-pair-port');
+
+/// The ink and ground of those fields.
+///
+/// Fixed rather than taken from the theme: the sheet paints itself with the
+/// shipped dark palette whatever the app's theme is, and a system-default field
+/// on that ground is pale grey text on pale grey — the look of a disabled
+/// control over a form the user is meant to fill in.
+const Color kNexusPairFieldInk = Color(0xFF0B0F14);
+const Color kNexusPairFieldHint = Color(0xFF6B7280);
+final BoxDecoration kNexusPairFieldBox = BoxDecoration(
+  color: Colors.white,
+  borderRadius: BorderRadius.circular(10),
+  border: Border.all(color: NexusColors.border),
+);
+
 /// One device the sheet found on the network, ready to pair with.
 class _NearbyPick extends StatelessWidget {
   const _NearbyPick({
@@ -300,6 +325,14 @@ class _PairSheetState extends State<_PairSheet> {
     if (mounted) setState(() {});
   }
 
+  /// Turns this device's half of pairing on, in place, and stays on the
+  /// checklist so the next tap is the pairing itself.
+  void _turnPairingOn() {
+    setState(() => widget.mesh.store.pairingEnabled = true);
+    unawaited(widget.mesh.store.save());
+    HapticFeedback.selectionClick();
+  }
+
   /// Issues a new QR so the next device has something that works.
   /// Single-use: the old pid can never pair afterwards.
   void _newCode() {
@@ -403,11 +436,13 @@ class _PairSheetState extends State<_PairSheet> {
                     ),
                     // Where the user is in the flow, so the second screen is not
                     // an unexplained jump from the chooser (§9 Goal-Gradient).
-                    if (_tab >= 0)
-                      Text(
-                        'Step 2 of 2',
-                        style: Theme.of(context).textTheme.bodySmall,
-                      ),
+                    // The chooser is step one and says so: "Step 2 of 2" over a
+                    // screen the user had not seen a step one of was a number
+                    // with nothing behind it.
+                    Text(
+                      _tab < 0 ? 'Step 1 of 2' : 'Step 2 of 2',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
                   ],
                 ),
               ),
@@ -443,10 +478,44 @@ class _PairSheetState extends State<_PairSheet> {
       controller: widget.scroll,
       padding: const EdgeInsets.only(top: NexusSpace.sm, bottom: NexusSpace.lg),
       children: [
+        // A device with pairing off cannot pair, which is the state a fresh
+        // install starts in. The switch is here, in place: the old sentence
+        // sent the user to a Settings page, they came back, and nothing had
+        // changed. One tap now, and the retry is the checklist below.
+        if (!widget.mesh.store.pairingEnabled) ...<Widget>[
+          Container(
+            key: kNexusPairEnableCard,
+            padding: const EdgeInsets.all(12),
+            margin: const EdgeInsets.only(bottom: NexusSpace.md),
+            decoration: BoxDecoration(
+              color: NexusColors.accent.withValues(alpha: 0.08),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: NexusColors.accent.withValues(alpha: 0.3),
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Text(
+                  'Mesh pairing is off, so nothing can pair with this device '
+                  'yet.',
+                  style: Theme.of(context).textTheme.bodyMedium,
+                ),
+                const SizedBox(height: 8),
+                FilledButton(
+                  key: kNexusPairEnableSwitch,
+                  onPressed: _turnPairingOn,
+                  child: const Text('Turn on Mesh pairing'),
+                ),
+              ],
+            ),
+          ),
+        ],
         Text(
           nearby.isEmpty
-              ? 'No devices nearby yet. Open Devices → Add device on the other '
-                  'one, or use a QR code below.'
+              ? 'No devices nearby yet. Start Nexus on the other device and '
+                  'choose Pair a device there, or use a QR code below.'
               : 'Pick a device you can see. Pairing asks for a code on the '
                   'other side.',
           style: Theme.of(context).textTheme.bodySmall,
@@ -937,14 +1006,24 @@ class _PairSheetState extends State<_PairSheet> {
           // which is where iOS puts a form's captions anyway.
           const _FieldLabel('Code'),
           CupertinoTextField(
+            key: kNexusPairCodeField,
             controller: _codeController,
             textCapitalization: TextCapitalization.characters,
             placeholder: 'XXXX-XXXX',
+            // White ground, near-black ink: on the sheet's dark palette these
+            // fields drew the system's own pale grey, so a typed code read as
+            // a disabled one and the walkthrough would not type into it.
             style: NexusType.title.copyWith(
               fontWeight: FontWeight.w700,
               letterSpacing: 4,
-              color: NexusColors.text,
+              color: kNexusPairFieldInk,
             ),
+            cursorColor: kNexusPairFieldInk,
+            placeholderStyle: NexusType.body.copyWith(
+              color: kNexusPairFieldHint,
+            ),
+            decoration: kNexusPairFieldBox,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
             onSubmitted: (_) => _pair(),
           ),
           const SizedBox(height: 12),
@@ -958,8 +1037,19 @@ class _PairSheetState extends State<_PairSheet> {
                   children: [
                     const _FieldLabel('Address'),
                     CupertinoTextField(
+                      key: kNexusPairAddressField,
                       controller: _addressController,
                       placeholder: '192.168.1.23',
+                      style: NexusType.body.copyWith(color: kNexusPairFieldInk),
+                      cursorColor: kNexusPairFieldInk,
+                      placeholderStyle: NexusType.body.copyWith(
+                        color: kNexusPairFieldHint,
+                      ),
+                      decoration: kNexusPairFieldBox,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 12,
+                      ),
                       onSubmitted: (_) => _pair(),
                     ),
                   ],
@@ -972,8 +1062,19 @@ class _PairSheetState extends State<_PairSheet> {
                   children: [
                     const _FieldLabel('Port'),
                     CupertinoTextField(
+                      key: kNexusPairPortField,
                       controller: _portController,
                       keyboardType: TextInputType.number,
+                      style: NexusType.body.copyWith(color: kNexusPairFieldInk),
+                      cursorColor: kNexusPairFieldInk,
+                      placeholderStyle: NexusType.body.copyWith(
+                        color: kNexusPairFieldHint,
+                      ),
+                      decoration: kNexusPairFieldBox,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 12,
+                      ),
                       onSubmitted: (_) => _pair(),
                     ),
                   ],

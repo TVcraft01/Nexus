@@ -183,6 +183,16 @@ void main() {
     expect(tester.takeException(), isNull);
 
     for (final Key tile in _tiles) {
+      // At 200 % text the header and the start-here rows are taller than the
+      // screen, so a card is measured where a thumb reaches it: scrolled into
+      // view. The question is still the card's own — is its subtitle inside it
+      // — and a card that is too far down to be built cannot answer it.
+      await tester.scrollUntilVisible(
+        find.byKey(tile),
+        240,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
       final Rect card = tester.getRect(find.byKey(tile));
       final Finder finder = _subtitleFinder(tile);
       final Rect words = tester.getRect(finder);

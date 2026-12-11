@@ -1863,6 +1863,22 @@ class _VoiceSettingsPageState extends State<VoiceSettingsPage> {
           // — a control that promises an always-on microphone and then does
           // nothing. "Speak replies" moved to the composer, where it is one tap
           // from the conversation it changes.
+          // What the Home card promised, on the page the card opens. The card
+          // says "Spoken replies. Voice input needs Android." and this page
+          // used to say nothing about either half: a language menu and a note
+          // about where speech is recognized. Both halves are named here.
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 0, 4, 10),
+            child: Text(
+              SpeechInput.current.available
+                  ? 'Voice input works here, and Nexus can read its replies '
+                        'out loud.'
+                  : 'Nexus can read its replies out loud here. Voice input is '
+                        'not on this phone yet — it needs Android. Typing in '
+                        'Chat works the same way.',
+              style: NexusType.rowMeta(c).copyWith(height: 1.5),
+            ),
+          ),
           const _LanguageRow(),
           Padding(
             padding: const EdgeInsets.fromLTRB(4, 24, 4, 0),
