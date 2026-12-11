@@ -29,7 +29,12 @@ abstract final class _Dark {
   static const separator = Color(0xFF232D3D);
   static const textPrimary = Color(0xFFE8ECF2);
   static const textSecondary = Color(0xFF8A94A6);
-  static const textTertiary = Color(0xFF6B7686);
+  // Raised from #6B7686: measured in the running app it was 4.17:1 on the page
+  // (#0B0F14) and 3.47:1 on an elevated surface, both under the 4.5:1 small
+  // print needs — it was the dimmest caption on Home ("Not paired yet.") that
+  // failed. This is 5.57:1 on the page and 4.63:1 on #1A2230, and still plainly
+  // quieter than [textSecondary].
+  static const textTertiary = Color(0xFF7F8B9E);
   static const accent = Color(0xFF0A84FF);
   static const accentStrong = Color(0xFF409CFF);
   static const onAccent = Color(0xFFFFFFFF);

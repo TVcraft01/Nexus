@@ -3069,13 +3069,13 @@ void main() {
     expect(mic.stops, 1);
   });
 
-  testWidgets('a device with no microphone is not offered one at all', (
+  testWidgets('a device with no microphone says so in one sentence', (
     tester,
   ) async {
     // The iPhone this build has no recognizer for, in the shape the shell sees
-    // it: the capability says the device cannot listen, so nothing about voice
-    // is drawn. (The refusal below is the other half of the rule: a *refused*
-    // microphone is still a real button, and it explains itself.)
+    // it: the capability says the device cannot listen. The voice controls are
+    // still drawn — a hidden button explained nothing, and a user who found no
+    // microphone could not tell a missing one from a broken one.
     SpeechInput.override = () => const _UnavailableSpeechInput();
     addTearDown(() => SpeechInput.override = null);
     DeviceCapabilities.override = () => const DeviceCapabilities(
@@ -3085,24 +3085,32 @@ void main() {
     addTearDown(() => DeviceCapabilities.override = null);
     await pumpShell(tester);
 
-    // Neither button is on screen: the composer is the field and the send
-    // arrow, and the pill is shorter for it.
+    // The button is there, neutral rather than purple, and its gesture is not
+    // the dictating one: this device has nothing to open.
+    expect(find.byIcon(Icons.mic_rounded), findsOneWidget);
     expect(find.byTooltip('Tap to dictate, hold to talk'), findsNothing);
-    expect(
-      find.byTooltip('Voice input isn’t set up on this device'),
-      findsNothing,
+    final Finder inertMic = find.byTooltip(
+      'Voice input isn’t set up on this device',
     );
-    expect(find.byTooltip('Live conversation'), findsNothing);
-    expect(
-      find.byTooltip('Live conversation isn’t available here'),
-      findsNothing,
-    );
-    expect(find.byIcon(Icons.mic_rounded), findsNothing);
+    expect(inertMic, findsOneWidget);
     expect(find.byKey(kNexusLevelBars), findsNothing);
 
-    // Nothing is explained either, because there is nothing to explain: the
-    // note line is the brain's, not a refusal about a button nobody drew.
-    expect(find.textContaining('Microphone'), findsNothing);
+    // Nothing is said until the tap, and then the tap says exactly one sentence
+    // and offers the keyboard.
+    expect(find.text(kNexusNoMicText), findsNothing);
+    await tester.tap(inertMic);
+    await tester.pumpAndSettle();
+    expect(find.byKey(kNexusNoMicDialog), findsOneWidget);
+    expect(find.text(kNexusNoMicText), findsOneWidget);
+
+    await tester.tap(find.byKey(kNexusNoMicTypeButton));
+    await tester.pumpAndSettle();
+    expect(find.byKey(kNexusNoMicDialog), findsNothing);
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).focusNode!.hasFocus,
+      isTrue,
+      reason: 'typing is the way on, so the caret goes back in the field',
+    );
 
     // And the screen still works: a typed message is sent and answered, which
     // is what a device with no voice has left.
@@ -4824,7 +4832,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 40));
   });
 
-  testWidgets('live conversation is not offered where the microphone is not', (
+  testWidgets('live conversation says why it is closed where the mic is not', (
     tester,
   ) async {
     SpeechInput.override = () => const _UnavailableSpeechInput();
@@ -4832,14 +4840,19 @@ void main() {
     await pumpShell(tester);
 
     // The live page is the same recognizer as dictation, so a device that cannot
-    // dictate has nothing for it to be: the button is not drawn, in either of
-    // its two states, and there is no page to open.
+    // dictate has nothing for it to be. The button is drawn inert rather than
+    // left out, and its tap is the sentence the microphone button gives.
     expect(find.byTooltip('Live conversation'), findsNothing);
-    expect(
-      find.byTooltip('Live conversation isn’t available here'),
-      findsNothing,
+    final Finder closedLive = find.byTooltip(
+      'Live conversation isn’t available here',
     );
+    expect(closedLive, findsOneWidget);
     expect(liveOverlay, findsNothing);
+
+    await tester.tap(closedLive);
+    await tester.pumpAndSettle();
+    expect(find.text(kNexusNoMicText), findsOneWidget);
+    expect(liveOverlay, findsNothing, reason: 'no page without a microphone');
   });
 
   testWidgets('one microphone, one session: live stands down while dictating', (

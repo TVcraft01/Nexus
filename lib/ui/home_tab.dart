@@ -2606,7 +2606,11 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // appearing in the field are the feedback for that.
     unawaited(HapticFeedback.lightImpact());
     _micHeld = true;
-    if (!_micUsable) return; // the button is inert in this case
+    if (!_micUsable) {
+      // Inert, but not silent: the hold gets the same sentence the tap does.
+      unawaited(_explainNoMic());
+      return;
+    }
     if (!await _ensureMicAllowed()) {
       _offerMicSettings();
       return;
@@ -2635,7 +2639,12 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       _offerMicSettings();
       return;
     }
-    if (!_micUsable) return; // no microphone on this device at all
+    if (!_micUsable) {
+      // No microphone on this device at all: the tap says so and offers the
+      // keyboard, rather than returning as if the finger had missed.
+      unawaited(_explainNoMic());
+      return;
+    }
     unawaited(_micTapStart());
   }
 
@@ -2697,7 +2706,11 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// button is drawn inert for that reason rather than this check earning its
   /// keep on its own — the check is the rule, the button is the hint.
   Future<void> _openLive() async {
-    if (_liveOpen || _listening || !_micUsable || !_inForeground) return;
+    if (_liveOpen || _listening || !_inForeground) return;
+    if (!_micUsable) {
+      unawaited(_explainNoMic());
+      return;
+    }
     // The overlay is the way out of the keyboard: live conversation is a page to
     // look at, and a keyboard sliding back over it would be the wrong answer to
     // the tap that hid it.
@@ -3524,6 +3537,43 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     unawaited(_showMicSettingsDialog());
   }
 
+  /// The plain sentence a device with no microphone gets, plus the one way on.
+  ///
+  /// The voice controls are drawn on every device now. Hiding them left the
+  /// user with a composer that silently had no microphone and no statement
+  /// that it never would have one — and a phone that shows a speaker, a mic and
+  /// a live button that do nothing is worse than one that says so once. The
+  /// dialog names the situation in one sentence and its only action puts the
+  /// caret back in the field, which is the thing the user can actually do.
+  Future<void> _explainNoMic() async {
+    if (!mounted) return;
+    if (_micRefusal != null) {
+      _offerMicSettings();
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: kNexusNoMicDialog,
+        title: const Text('No microphone here'),
+        content: Text(
+          kNexusNoMicText,
+          style: Theme.of(dialogContext).textTheme.bodyMedium,
+        ),
+        actions: <Widget>[
+          TextButton(
+            key: kNexusNoMicTypeButton,
+            onPressed: () {
+              Navigator.of(dialogContext).pop();
+              _focus.requestFocus();
+            },
+            child: const Text(kNexusNoMicType),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _showMicSettingsDialog() async {
     final bool open = await showNexusPermissionDialog(
       context,
@@ -3913,7 +3963,9 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                 listening: _listening,
                 micEnabled: _micUsable,
                 micTooltip: _micTooltip,
-                showVoice: _voiceAvailable,
+                // Drawn on every device. A phone with no microphone gets a
+                // button that explains itself instead of a missing one.
+                showVoice: true,
                 micNotice: _micMode == _MicMode.oneShot
                     ? 'Slide left to cancel — release to keep'
                     : _micNotice,
@@ -4860,6 +4912,14 @@ const String kNexusCopied = 'Message copied';
 /// the same promise said twice.
 const String kNexusCopyTooltip = 'Copy message';
 const String kNexusSpeakTooltip = 'Read aloud';
+
+/// The sentence a device with no microphone gets, and the button that puts the
+/// caret back in the field.
+const Key kNexusNoMicDialog = Key('nexus-no-mic-dialog');
+const Key kNexusNoMicTypeButton = Key('nexus-no-mic-type');
+const String kNexusNoMicText =
+    'This phone does not give Nexus a microphone. You can type in Chat instead.';
+const String kNexusNoMicType = 'Type in Chat';
 
 /// The key on the red notice that stands where a failed answer would have been.
 const Key kNexusErrorBubble = Key('nexus-error-bubble');
