@@ -180,6 +180,26 @@ Finder homeScrollable() => find
     .descendant(of: find.byType(NexusHomeGrid), matching: find.byType(Scrollable))
     .first;
 
+/// Brings one Home card on screen, scrolling the Home list until it exists.
+///
+/// [WidgetTester.ensureVisible] needs the card to be in the tree already, and a
+/// first run puts the start-here card above the grid: on a cold phone run the
+/// grid could still be past the list's cache, so the card did not exist yet and
+/// the test died with "No element" rather than reaching the card. Scrolling
+/// first builds it, then brings it into view.
+Future<void> revealCard(WidgetTester tester, Key card) async {
+  if (find.byKey(card).evaluate().isEmpty) {
+    await tester.scrollUntilVisible(
+      find.byKey(card),
+      120,
+      scrollable: homeScrollable(),
+    );
+    await settle(tester, frames: 3);
+  }
+  await tester.ensureVisible(find.byKey(card));
+  await settle(tester, frames: 3);
+}
+
 /// Brings one card on Home into view, then taps it.
 Future<void> tapCard(WidgetTester tester, Key card) async {
   await tester.scrollUntilVisible(

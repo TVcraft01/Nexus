@@ -72,7 +72,7 @@ void main() {
     await tapTab(tester, 'Home');
     await settle(tester, frames: 6);
     expect(find.text(kToolOffLine), findsWidgets);
-    await tester.ensureVisible(find.byKey(kNexusTileReminders));
+    await revealCard(tester, kNexusTileReminders);
     await settle(tester, frames: 4);
     await tester.tap(find.byKey(kNexusTileReminders));
     await settle(tester, frames: 10);
@@ -90,7 +90,7 @@ void main() {
     await tapTab(tester, 'Home');
     await settle(tester, frames: 6);
     await shot(binding, '32-tools-off-home');
-    await tester.ensureVisible(find.byKey(kNexusTileActions));
+    await revealCard(tester, kNexusTileActions);
     await settle(tester, frames: 4);
     await tester.tap(find.byKey(kNexusTileActions));
     await settle(tester, frames: 10);
