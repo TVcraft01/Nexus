@@ -13,6 +13,9 @@ part of '../main_ui.dart';
 
 /// The key on the Brain section's download bar — the filled part, so a test can
 /// read how far along a fetch is without measuring pixels.
+/// Settings' own list, so a test scrolls this screen and not another.
+const Key kNexusSettingsList = Key('nexus-settings-list');
+
 const Key kNexusBrainProgress = Key('nexus-brain-progress');
 
 /// The same bar, for the vision model. Two downloads share one bar widget, and
@@ -604,6 +607,9 @@ class _SettingsTabState extends State<SettingsTab> {
     return NexusTabBody(
       title: 'Settings',
       child: ListView(
+        // Named, because a test that scrolls "the first ListView" can scroll a
+        // page underneath this one — the shell keeps its tabs alive.
+        key: kNexusSettingsList,
         controller: _scroll,
         padding: const EdgeInsets.fromLTRB(
           NexusLayout.gutter,

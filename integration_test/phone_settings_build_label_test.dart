@@ -9,7 +9,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:nexus/core/build_label.dart';
 import 'package:nexus/main_ui.dart'
-    show kNexusBuildLabelSettings, kNexusDarkModeRow, kNexusThisDeviceRow;
+    show
+        kNexusBuildLabelSettings,
+        kNexusDarkModeRow,
+        kNexusSettingsList,
+        kNexusThisDeviceRow;
 
 import 'phone_kit.dart';
 
@@ -20,7 +24,7 @@ Future<void> _scrollTo(WidgetTester tester, Key key) async {
       await settle(tester, frames: 3);
       return;
     }
-    await tester.drag(find.byType(ListView).first, const Offset(0, -260));
+    await tester.drag(find.byKey(kNexusSettingsList), const Offset(0, -260));
     await settle(tester, frames: 3);
   }
   fail('after 14 drags, Settings still did not show $key');
@@ -69,7 +73,7 @@ void main() {
 
     // 3. And the way in to "This iPhone" is on this screen, under its own
     // heading.
-    await tester.drag(find.byType(ListView).first, const Offset(0, 2400));
+    await tester.drag(find.byKey(kNexusSettingsList), const Offset(0, 2400));
     await settle(tester, frames: 6);
     await _scrollTo(tester, kNexusThisDeviceRow);
     expect(find.byKey(kNexusThisDeviceRow), findsOneWidget);
