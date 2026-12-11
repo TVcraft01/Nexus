@@ -145,6 +145,18 @@ Future<void> launchNexus(
     await tester.pump(const Duration(milliseconds: 100));
   }
   await settle(tester, frames: 4);
+  // The bar is drawn before the pages have their data, and the first launch on
+  // a cold simulator takes longer than a warm one. Every test starts from Home,
+  // so the list is waited for by name: a test that began while Home was still
+  // coming up found no card at all, which is what "the Talk card is missing"
+  // looked like on a new simulator.
+  await pumpUntil(
+    tester,
+    find.byType(NexusHomeGrid),
+    timeout: const Duration(seconds: 60),
+    why: 'Home did not open',
+  );
+  await settle(tester, frames: 6);
 }
 
 /// Which tab the bar says is selected. 0 Home, 1 Files, 2 Devices, 3 Settings,
