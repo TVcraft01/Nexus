@@ -23,7 +23,12 @@ import 'package:nexus/core/paired_devices.dart'
     show PairedDevice, PairedDevices;
 import 'package:nexus/core/store.dart';
 import 'package:nexus/main_ui.dart'
-    show DevicesTab, FilesTab, NexusChevron, kNexusFileSharingToggle;
+    show
+        DevicesTab,
+        FilesTab,
+        NexusChevron,
+        kNexusFileSharingToggle,
+        kNexusThisDeviceSheet;
 import 'package:nexus/mesh/mesh_service.dart';
 import 'package:nexus/ui/components/nexus_ui.dart' show NexusPressable;
 import 'package:nexus/ui/files_view.dart' show FilesView;
@@ -260,6 +265,47 @@ void main() {
       expect(find.text('notes.txt'), findsOneWidget);
       expect(mesh.listedFrom, 'peer-a');
       expect(mesh.listed, <String>['']);
+    });
+
+    testWidgets('this phone\u2019s own row opens the sheet of its folders', (
+      tester,
+    ) async {
+      // The row that cannot dial anything still has to answer: a tap on the
+      // device in the user's hand says what that device holds.
+      seedShell(<shell.PairedDevice>[
+        shell.PairedDevice(
+          id: 'self',
+          name: 'Mine',
+          publicKey: '',
+          isThisDevice: true,
+          online: true,
+        ),
+      ]);
+      final MeshService mesh = _RemoteMesh(
+        const <PairedDevice>[],
+        store: store,
+      );
+      addTearDown(mesh.stop);
+      await pumpFilesTab(tester, mesh);
+
+      expect(find.byKey(kNexusThisDeviceSheet), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey<String>('files-device-self')),
+          matching: find.byType(NexusChevron),
+        ),
+        findsOneWidget,
+        reason: 'a row that opens something says so',
+      );
+
+      await tester.tap(find.byKey(const ValueKey<String>('files-device-self')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(kNexusThisDeviceSheet), findsOneWidget);
+      expect(
+        find.text('Files stay on this device. Nothing is uploaded.'),
+        findsOneWidget,
+      );
     });
 
     testWidgets('a peer that paired into us is listed, and is a door', (

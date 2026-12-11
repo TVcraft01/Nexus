@@ -5531,6 +5531,9 @@ class _ChatMenuLine extends StatelessWidget {
 /// Files' own way back to the grid, in its top bar.
 const Key kNexusFilesHome = Key('nexus-files-home');
 
+/// The sheet this phone's own row opens on the Files page.
+const Key kNexusThisDeviceSheet = Key('files-this-device-sheet');
+
 // ---------------------------------------------------------------------------
 // Files
 // ---------------------------------------------------------------------------
@@ -5790,6 +5793,26 @@ class _FilesTabState extends State<FilesTab> {
     );
   }
 
+  /// What this phone's own row opens: the folders on this device and what each
+  /// one holds, without scrolling the page to find out.
+  ///
+  /// The row used to be a statement with no tap at all, and a row drawn among
+  /// doors that does nothing is the one thing this page could not explain. It is
+  /// the row of the device the user is holding, so its answer is its own files.
+  Future<void> _showThisDeviceSheet(PairedDevice device) async {
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: context.ui.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (BuildContext sheetContext) => _ThisDeviceSheet(
+        folders: _folders,
+      ),
+    );
+  }
+
   void _notify(String message) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
@@ -6029,7 +6052,9 @@ class _FilesTabState extends State<FilesTab> {
               key: ValueKey<String>('files-device-${device.id}'),
               device: device,
               online: _reachable(device),
-              onBrowse: _remoteBrowser(device),
+              onBrowse: device.isThisDevice
+                  ? () => unawaited(_showThisDeviceSheet(device))
+                  : _remoteBrowser(device),
             ),
           if (connected.every((PairedDevice d) => d.isThisDevice))
             Padding(
@@ -6150,11 +6175,88 @@ class _FilesTabState extends State<FilesTab> {
   }
 }
 
+/// The sheet this phone's own row opens.
+///
+/// Folders, not bytes: the page below already lists the files, and a sheet that
+/// repeated them would be a second copy of the same list. This is the answer to
+/// "what is on this phone" in one look, and the sentence that says the files stay
+/// here.
+class _ThisDeviceSheet extends StatelessWidget {
+  const _ThisDeviceSheet({required this.folders});
+
+  /// Null while the first read is still running.
+  final List<LocalFolder>? folders;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.ui;
+    final List<LocalFolder>? folders = this.folders;
+    return SafeArea(
+      top: false,
+      child: Padding(
+        key: kNexusThisDeviceSheet,
+        padding: const EdgeInsets.fromLTRB(20, 18, 20, 20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              'This phone',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Files stay on this device. Nothing is uploaded.',
+              style: NexusType.rowMeta(c).copyWith(height: 1.4),
+            ),
+            const SizedBox(height: 14),
+            if (folders == null)
+              Text('Reading folders…', style: NexusType.rowMeta(c))
+            else if (folders.isEmpty)
+              Text('No folders to show yet.', style: NexusType.rowMeta(c))
+            else
+              for (final LocalFolder folder in folders)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Row(
+                    children: <Widget>[
+                      Icon(
+                        Icons.folder_outlined,
+                        size: NexusLayout.icon,
+                        color: c.textMuted,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          folder.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: NexusType.rowTitle(c),
+                        ),
+                      ),
+                      Text(
+                        folder.error != null
+                            ? 'Unavailable'
+                            : '${folder.count} '
+                                  '${folder.count == 1 ? 'file' : 'files'}',
+                        style: NexusType.rowMeta(c),
+                      ),
+                    ],
+                  ),
+                ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 /// A device at the top of Files: this phone, or a paired peer with the RAM it
 /// shared.
 ///
 /// A peer the mesh can reach is a door — tapping it opens that device's folders
-/// ([RemoteFilesPage]) and the chevron says so. A peer it cannot reach is a
+/// ([RemoteFilesPage]) and the chevron says so. This phone's own row opens the
+/// sheet of its folders; it cannot dial itself. A peer it cannot reach is a
 /// statement: the same row, no chevron, because a browser opened on an
 /// unreachable device is an error page the user did not ask for.
 class _ConnectedDeviceRow extends StatelessWidget {
@@ -6173,7 +6275,8 @@ class _ConnectedDeviceRow extends StatelessWidget {
   /// above is built from.
   final bool online;
 
-  /// Opens this device's files. Null for this device, for a row the mesh never
+  /// Opens this device's files. This phone's row opens the sheet of its own
+  /// folders; a peer's opens [RemoteFilesPage]. Null for a row the mesh never
   /// paired, and for a device that is not answering.
   final VoidCallback? onBrowse;
 
@@ -6239,10 +6342,17 @@ class _ConnectedDeviceRow extends StatelessWidget {
       ),
     );
     if (onBrowse == null) return row;
-    return InkWell(
-      onTap: onBrowse,
-      borderRadius: const BorderRadius.all(NexusLayout.tile),
-      child: row,
+    // The transparent Material is what lets this row be a door on a page that
+    // is not inside a Scaffold: the splash needs a sheet to be printed on, and
+    // a bare [FilesTab] in a test (or in a host that supplies its own page
+    // frame) has none.
+    return Material(
+      type: MaterialType.transparency,
+      child: InkWell(
+        onTap: onBrowse,
+        borderRadius: const BorderRadius.all(NexusLayout.tile),
+        child: row,
+      ),
     );
   }
 }
