@@ -21,6 +21,10 @@ class PairPayload {
   /// written by older builds have no `ram` parameter and still pair.
   final int? ramBytes;
 
+  /// The device's anywhere ticket, when its build has the peer-to-peer link
+  /// on. Optional in the same way: a code without one pairs over the LAN.
+  final String irohTicket;
+
   const PairPayload({
     required this.version,
     required this.id,
@@ -30,6 +34,7 @@ class PairPayload {
     this.ip,
     this.ips = const [],
     this.ramBytes,
+    this.irohTicket = '',
   });
 
   /// Parses a scanned/typed URI. Returns null if it is not a Nexus pairing QR.
@@ -67,6 +72,7 @@ class PairPayload {
       version: version, id: id, name: name, port: port, code: code,
       ip: ip, ips: ips,
       ramBytes: ramBytes != null && ramBytes > 0 ? ramBytes : null,
+      irohTicket: params['iroh'] ?? '',
     );
   }
 
@@ -79,6 +85,7 @@ class PairPayload {
     String? ip,
     List<String>? ips,
     int? ramBytes,
+    String? irohTicket,
   }) {
     final allIps = <String>[];
     if (ip != null && ip.isNotEmpty) allIps.add(ip);
@@ -101,6 +108,9 @@ class PairPayload {
       }
     }
     if (ramBytes != null && ramBytes > 0) params['ram'] = '$ramBytes';
+    if (irohTicket != null && irohTicket.isNotEmpty) {
+      params['iroh'] = irohTicket;
+    }
     return 'nexus://pair?${Uri(queryParameters: params).query}';
   }
 }

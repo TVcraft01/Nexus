@@ -41,6 +41,9 @@ const Key kNexusServerAgentRow = Key('nexus-server-agent-row');
 /// The switch that offers the File manager tab. Off on a fresh install.
 const Key kNexusAdvancedRow = Key('nexus-advanced-row');
 
+/// The switch that lets paired devices reach this one from anywhere (iroh).
+const Key kNexusIrohReachRow = Key('nexus-iroh-reach-row');
+
 /// The settings screen: appearance, voice, the brain, privacy, and what this
 /// build is.
 /// The row that opens Automations, on a build that can run them.
@@ -217,6 +220,24 @@ class _SettingsTabState extends State<SettingsTab> {
     if (!mounted) return;
     setState(() {});
     unawaited(_refreshBrain());
+  }
+
+  /// Turns the anywhere link on or off, and remembers it.
+  ///
+  /// Off closes the endpoint before the flag is written: a switch that says
+  /// off while a route is still open is the one thing this row must never do.
+  Future<void> _setIrohReach(bool value) async {
+    final MeshService? mesh = widget.mesh;
+    final IrohLink? link = mesh?.irohLink;
+    if (mesh == null || link == null) return;
+    if (!value) await link.setEnabled(false);
+    mesh.store.irohReach = value;
+    if (mounted) setState(() {});
+    await mesh.store.save();
+    if (value) {
+      // The seed is only read on the way back on, and never leaves memory.
+      await link.setEnabled(true, secret: await irohSecretForThisDevice());
+    }
   }
 
   /// Flips dark mode, with the switch showing that the frame is changing.
@@ -477,6 +498,32 @@ class _SettingsTabState extends State<SettingsTab> {
               ),
             ),
           ),
+          // The anywhere link: the one route that works when the two devices
+          // share no network. It sits beside the other tool switches because
+          // that is where a person looks for a transport, and its line is the
+          // switch's own state, not a promise.
+          if (widget.mesh?.irohLink != null) ...<Widget>[
+            const NexusSectionLabel('Network'),
+            ListenableBuilder(
+              listenable: widget.mesh!.irohLink!,
+              builder: (BuildContext context, Widget? _) {
+                final IrohLink link = widget.mesh!.irohLink!;
+                final bool on = link.enabled;
+                return NexusRow(
+                  key: kNexusIrohReachRow,
+                  title: 'Reach this device from anywhere (iroh)',
+                  subtitle: link.sentence,
+                  leading: const NexusIconTile(Icons.public_rounded),
+                  trailing: Switch(
+                    value: on,
+                    onChanged: (bool value) =>
+                        unawaited(_setIrohReach(value)),
+                  ),
+                  onTap: () => unawaited(_setIrohReach(!on)),
+                );
+              },
+            ),
+          ],
           // This phone, on a phone that has to leave work to the PC.
           //
           // iOS keeps no socket alive in the background, this build bundles no

@@ -54,6 +54,10 @@ dependencies:
     sdk: flutter
   share_plus: ^13.3.1
   dartssh2: ^4.1.0
+  # Peer-to-peer reach between paired devices that are not on the same network.
+  # iroh's own relays are used only when a direct link cannot be punched, and
+  # they forward encrypted bytes they cannot read — see lib/mesh/iroh_link.dart.
+  iroh_flutter: 1.4.0
 
 dev_dependencies:
   flutter_test:
