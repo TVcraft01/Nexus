@@ -42,6 +42,20 @@ void main() {
     //    Scrolled to first: a first run draws the examples above the grid, and
     //    "on screen" has to mean the card a thumb can reach, not a card laid
     //    out below the fold.
+    if (find.byKey(kNexusTileTalk).evaluate().isEmpty) {
+      final Iterable<String?> texts = tester
+          .widgetList<Text>(find.byType(Text))
+          .map((Text t) => t.data)
+          .take(30);
+      debugPrint(
+        'NO TALK TILE tab=${selectedTab(tester)} '
+        'grid=${find.byType(NexusHomeGrid).evaluate().length} '
+        'scrollables=${find.byType(Scrollable).evaluate().length} '
+        'size=${tester.view.physicalSize} '
+        'texts=${texts.join(" / ")}',
+      );
+      fail('the Talk tile is not in the tree at all');
+    }
     await tester.ensureVisible(find.byKey(kNexusTileTalk));
     await settle(tester, frames: 4);
     final Rect talk = tester.getRect(find.byKey(kNexusTileTalk));
