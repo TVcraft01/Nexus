@@ -30,6 +30,24 @@ void main() {
     NexusHomeGrid.debugForceFirstRun = true;
     addTearDown(() => NexusHomeGrid.debugForceFirstRun = null);
 
+    // Every error the framework is told about, kept as text: a run that fails
+    // on "multiple exceptions" says how many and never which, and the answer
+    // is what the next person needs. The framework still fails the test.
+    final List<String> reports = <String>[];
+    final FlutterExceptionHandler? previousOnError = FlutterError.onError;
+    FlutterError.onError = (FlutterErrorDetails details) {
+      reports.add(details.exceptionAsString());
+      previousOnError?.call(details);
+    };
+    addTearDown(() {
+      FlutterError.onError = previousOnError;
+      if (reports.isEmpty) return;
+      debugPrint('FIRST-RUN reported errors (${reports.length}):');
+      for (final String report in reports) {
+        debugPrint('  - $report');
+      }
+    });
+
     await launchNexus(tester);
     expect(tester.takeException(), isNull);
 
@@ -87,10 +105,9 @@ void main() {
     );
     await settle(tester, frames: 10);
     await shot(binding, '24-first-run-actions');
-    // Popped by the page's own navigator once it has finished arriving, rather
-    // than by a back-button finder: the page's header is its own, and a test
-    // that needs a particular back affordance would be testing the header.
-    Navigator.of(tester.element(find.byType(ActionsPage))).pop();
+    // Left by the page's own back button, which the AppBar draws for a pushed
+    // route: the control a thumb has, not a pop fired from the test.
+    await tester.pageBack();
     await pumpUntilGone(
       tester,
       find.byType(ActionsPage),
@@ -110,10 +127,10 @@ void main() {
     );
     await settle(tester, frames: 12);
     await shot(binding, '25-first-run-pair');
-    // Left through the navigator the sheet lives on, once it has finished
-    // arriving: a pop fired into a running animation is what failed here
-    // before, and `settle` above is what makes this one safe.
-    Navigator.of(tester.element(find.text('Add device'))).pop();
+    // Left by tapping the sheet's own barrier, which is how a thumb closes it:
+    // the modal is dismissible, and the tap goes through the app rather than
+    // through a pop the test fires.
+    await tester.tapAt(const Offset(187, 40));
     await pumpUntilGone(
       tester,
       find.text('Add device'),
@@ -133,7 +150,11 @@ void main() {
     await shot(binding, '26-first-run-skipped');
 
     // Nothing went wrong on the way: a leftover exception is a failure, not a
-    // line in a log.
-    expect(tester.takeException(), isNull);
+    // line in a log — and the reason carries the text of every one of them.
+    expect(
+      tester.takeException(),
+      isNull,
+      reason: 'errors reported during the run: $reports',
+    );
   });
 }
