@@ -32,6 +32,7 @@ class NexusClipboardBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
+      key: const ValueKey<String>('listenable-clipboard-mesh'),
       listenable: mesh,
       builder: (BuildContext context, Widget? _) {
         final ClipEntry? clip = mesh.lastIncomingClip;

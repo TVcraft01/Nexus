@@ -2943,6 +2943,7 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
             ),
             Expanded(
               child: ListenableBuilder(
+                key: const ValueKey<String>('listenable-chatlog-sidebar'),
                 listenable: ChatLog.instance,
                 builder: (BuildContext context, _) {
                   final ChatLog chat = ChatLog.instance;
@@ -3268,6 +3269,7 @@ class DeveloperLogsTab extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.ui;
     return ListenableBuilder(
+      key: const ValueKey<String>('listenable-logservice'),
       listenable: LogService.instance,
       builder: (BuildContext context, _) {
         final List<LogLine> lines = LogService.instance.lines;
@@ -5002,6 +5004,7 @@ class _ChatDrawerState extends State<_ChatDrawer> {
               ),
             Expanded(
               child: ListenableBuilder(
+                key: const ValueKey<String>('listenable-chat-drawer'),
                 listenable: chat,
                 builder: (BuildContext context, _) {
                   final DateTime now = DateTime.now();

@@ -2176,6 +2176,7 @@ class AssistantViewState extends State<AssistantView> {
   /// those instead).
   Widget _clipboardPill() {
     return ListenableBuilder(
+      key: const ValueKey<String>('listenable-assistant-mesh'),
       listenable: widget.mesh,
       builder: (context, _) {
         final pending = widget.mesh.lastIncomingClip;
@@ -2268,6 +2269,7 @@ class AssistantViewState extends State<AssistantView> {
         // the composer, where a thumb already is.
         Expanded(
           child: ListenableBuilder(
+            key: const ValueKey<String>('listenable-assistant-mesh-2'),
             listenable: widget.mesh,
             builder: (context, _) => _buildResult(),
           ),

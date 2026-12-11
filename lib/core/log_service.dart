@@ -21,6 +21,7 @@ import 'package:flutter/foundation.dart'
         immutable,
         visibleForTesting;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'frame_safe_notify.dart';
 
 /// How many lines survive. Old lines fall off the front.
 const int kLogLineLimit = 500;
@@ -81,7 +82,7 @@ class LogService extends ChangeNotifier {
     try {
       final SharedPreferences prefs = await SharedPreferences.getInstance();
       _developerUnlocked = prefs.getBool(kDeveloperModeKey) ?? false;
-      if (_developerUnlocked) notifyListeners();
+      if (_developerUnlocked) notifySafely(notifyListeners);
     } catch (_) {
       // The log works without the preference store; only the tab stays hidden.
     }
@@ -100,7 +101,7 @@ class LogService extends ChangeNotifier {
     if (_lines.length > kLogLineLimit) {
       _lines.removeRange(0, _lines.length - kLogLineLimit);
     }
-    notifyListeners();
+    notifySafely(notifyListeners);
   }
 
   /// Unlocks Developer Logs and remembers it for the next launch.
@@ -123,7 +124,7 @@ class LogService extends ChangeNotifier {
   Future<void> setDeveloperMode(bool unlocked) async {
     if (_developerUnlocked != unlocked) {
       _developerUnlocked = unlocked;
-      notifyListeners();
+      notifySafely(notifyListeners);
     }
     try {
       final SharedPreferences prefs = await SharedPreferences.getInstance();
@@ -138,7 +139,7 @@ class LogService extends ChangeNotifier {
   void clear() {
     if (_lines.isEmpty) return;
     _lines.clear();
-    notifyListeners();
+    notifySafely(notifyListeners);
   }
 
   /// The whole buffer as one clipboard-ready block.
