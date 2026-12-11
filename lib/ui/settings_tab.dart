@@ -72,7 +72,12 @@ class SettingsTab extends StatefulWidget {
     this.refreshEpoch = 0,
     this.mesh,
     this.services,
+    this.onToolsChanged,
   });
+
+  /// Called after a tool switch is written. Home draws the same switches, and
+  /// the shell keeps its tabs alive, so Home has to be told to rebuild.
+  final VoidCallback? onToolsChanged;
 
   /// Everything the launch started, when there was a launch.
   ///
@@ -315,6 +320,7 @@ class _SettingsTabState extends State<SettingsTab> {
     final MeshService? mesh = widget.mesh;
     if (mesh == null) return;
     await ToolSwitches.of(mesh.store).set(tool, value);
+    widget.onToolsChanged?.call();
     if (mounted) setState(() {});
   }
 

@@ -2781,6 +2781,10 @@ class _NexusShellState extends State<NexusShell> {
           refreshEpoch: _settingsEpoch,
           mesh: widget.mesh,
           services: widget.services,
+          // A tool switch is read by Home as well as by this screen, and the
+          // shell keeps its tabs alive: without a rebuild, Home would go on
+          // offering the tool the user just switched off.
+          onToolsChanged: () => setState(() {}),
         ),
         // The thread's own drawer is disabled while the sidebar owns history:
         // two ways to open the same list, one of them a panel over the other
