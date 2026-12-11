@@ -616,8 +616,11 @@ class NexusHomeGrid extends StatelessWidget {
                 ),
                 const SizedBox(height: NexusSpace.xxs),
                 Text(
-                  'A reminder rings at the time you say it, even when Nexus is '
-                  'closed.',
+                  permission.canRing
+                      ? 'A reminder rings at the time you say it, even when '
+                            'Nexus is closed.'
+                      : 'A reminder rings while Nexus is open, at the time you '
+                            'say it.',
                   style: NexusType.caption.copyWith(
                     color: palette.textTertiary,
                   ),
@@ -835,6 +838,32 @@ class _FirstRunCardState extends State<_FirstRunCard> {
   /// never again, so there is nothing to remember past the screen.
   bool _hidden = false;
 
+  /// What the phone said about notifications, or null before it answered.
+  ReminderPermission? _permission;
+
+  @override
+  void initState() {
+    super.initState();
+    // The reminder row promises when a reminder rings, so it asks the phone the
+    // same question the Reminders sheet asks, and says what that answer means.
+    // "It rings even when Nexus is closed" on an iPhone where notifications
+    // were never allowed was the same untruth the sheet used to tell, in the
+    // other place.
+    ReminderAlarms().permission().then((ReminderPermission answer) {
+      if (mounted) setState(() => _permission = answer);
+    });
+  }
+
+  /// The true line for this phone's notification state.
+  String get _reminderLine {
+    final ReminderPermission? permission = _permission;
+    if (permission == null) return 'It rings at the time you say it.';
+    if (permission.canRing) {
+      return 'It rings at the time you say it, even when Nexus is closed.';
+    }
+    return 'It rings while Nexus is open, until notifications are on.';
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_hidden) return const SizedBox.shrink();
@@ -867,7 +896,7 @@ class _FirstRunCardState extends State<_FirstRunCard> {
               key: kNexusFirstRunReminder,
               icon: Icons.alarm_outlined,
               title: 'Add a reminder',
-              subtitle: 'It rings even when Nexus is closed.',
+              subtitle: _reminderLine,
               onTap: reminder ?? widget.onOpenChat,
             ),
             _FirstRunRow(
