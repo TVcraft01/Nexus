@@ -21,9 +21,9 @@ import 'phone_kit.dart';
 
 /// The three lines the card is allowed to say, and nothing else.
 const List<String> _honestLines = <String>[
-  'Tap to talk, or use the wake word.',
-  'Microphone is off for Nexus. Tap to open Settings.',
-  'Not on this iPhone yet. Voice needs Android.',
+  'Tap to talk. Wake word too.',
+  'Microphone off. Tap Settings.',
+  'Not on iPhone yet. Needs Android.',
 ];
 
 void main() {

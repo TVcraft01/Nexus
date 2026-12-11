@@ -350,14 +350,18 @@ class NexusHomeGrid extends StatelessWidget {
   /// [DeviceCapabilities.microphoneAvailable]: the latter already folds in a
   /// permanent refusal, and a refused microphone on Android would then be told
   /// it is "not on this iPhone" — the wrong reason, on the wrong device.
+  ///
+  /// Every line is short enough for two lines at 375 pt and at 200 % text: the
+  /// card shortens what does not fit with an ellipsis, and a line that ends in
+  /// "…" is the same as a card that says nothing.
   static String _talkLine() {
     if (!SpeechInput.current.available) {
-      return 'Not on this iPhone yet. Voice needs Android.';
+      return 'Not on iPhone yet. Needs Android.';
     }
     if (MicrophoneAccess.permanentlyDenied) {
-      return 'Microphone is off for Nexus. Tap to open Settings.';
+      return 'Microphone off. Tap Settings.';
     }
-    return 'Tap to talk, or use the wake word.';
+    return 'Tap to talk. Wake word too.';
   }
 
   /// What a tap on the Talk tile does, which is never nothing.
