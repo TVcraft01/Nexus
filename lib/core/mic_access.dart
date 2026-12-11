@@ -87,9 +87,13 @@ class MicrophoneAccess {
                   'you allow it.',
       );
     } catch (_) {
+      // A wall with a door: the old sentence named the missing part and
+      // stopped. Typing is the way on, and it is the same screen the user was
+      // already looking at.
       return const MicrophonePermissionResult(
         granted: false,
-        message: 'This device has no microphone for Nexus to ask.',
+        message: 'This phone does not give Nexus a microphone. You can type '
+            'in Chat instead.',
       );
     }
   }

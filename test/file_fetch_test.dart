@@ -283,7 +283,13 @@ void main() {
       final result = service.execute('get report.pdf from my pc');
 
       expect(result.status, AgentResultStatus.unavailable);
-      expect(result.message, 'I don\'t see a paired device named "pc".');
+      // Nothing is paired at all, so the answer is the fact and the way out:
+      // pair a device, then ask again.
+      expect(
+        result.message,
+        'No device is paired yet, so there is nothing to get "report.pdf" '
+        'from. Pair a device in Devices, then ask again.',
+      );
     });
 
     test('an exact device name works too', () {

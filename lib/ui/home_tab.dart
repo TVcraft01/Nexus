@@ -17,7 +17,17 @@ class HomeTab extends StatefulWidget {
     this.wide = false,
     this.cramped = false,
     this.onOpenSettings,
+    this.onGoHome,
+    this.store,
   });
+
+  /// Back to the grid, from Chat's own top bar. Null in a test that pumps this
+  /// tab alone, where there is no grid to go back to.
+  final VoidCallback? onGoHome;
+
+  /// The store a reminder is written into, so a timer asked for in Chat is a
+  /// real reminder rather than a sentence with nothing behind it.
+  final NexusStore? store;
 
   /// True when the window has no room for chrome beside an open keyboard.
   ///
@@ -1042,6 +1052,17 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // generated, executed through the same native channel as any other action.
     final SystemActionCall? known = fastPathAction(read);
     if (known != null) {
+      // A timer is a promise, and this build has the promise's own store: it
+      // is written as a reminder, so "set a timer for 5 minutes" rings and
+      // appears in the Reminders list instead of acknowledging itself and
+      // doing nothing.
+      if (known.action == 'set_timer') {
+        final Object? seconds = known.args['seconds'];
+        if (seconds is int && seconds > 0 && widget.store != null) {
+          unawaited(_setTimer(seconds, _thread.length - 1, spoken: spoken));
+          return;
+        }
+      }
       unawaited(_runAction(known, _thread.length - 1, spoken: spoken));
       return;
     }
@@ -1330,6 +1351,46 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       platform: appPlatformToken(),
     ),
   );
+
+  /// A timer, kept as a reminder: same store, same list, same ring.
+  ///
+  /// The phone's clock app is not the only clock in this app, and on a device
+  /// with no clock app the old path returned a sentence with nothing behind
+  /// it. A reminder rings through the notification bridge with Nexus closed,
+  /// and shows in Reminders, so the sentence is true.
+  Future<void> _setTimer(int seconds, int index, {required bool spoken}) async {
+    final NexusStore? store = widget.store;
+    if (store == null) return;
+    final DateTime due = DateTime.now().add(Duration(seconds: seconds));
+    final int minutes = seconds ~/ 60;
+    final int rest = seconds % 60;
+    final String label = minutes > 0
+        ? '$minutes ${minutes == 1 ? 'minute' : 'minutes'}'
+              '${rest > 0 ? ' $rest seconds' : ''}'
+        : '$seconds seconds';
+    final ReminderPermission permission = await ReminderAlarms().permission();
+    try {
+      await saveReminder(store, 'Timer — $label', due);
+    } catch (error) {
+      if (!mounted) return;
+      _sayLocally(
+        'The timer could not be saved ($error).',
+        index,
+        spoken: spoken,
+      );
+      return;
+    }
+    if (!mounted) return;
+    _sayLocally(
+      permission.canRing
+          ? 'Timer set for $label. It rings at ${reminderTimeLabel(due)}, even '
+                'when Nexus is closed.'
+          : 'Timer set for $label. It rings at ${reminderTimeLabel(due)}, while '
+                'Nexus is open.',
+      index,
+      spoken: spoken,
+    );
+  }
 
   void _sayLocally(String answer, int index, {required bool spoken}) {
     if (!mounted || index >= _thread.length) return;
@@ -3659,6 +3720,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
               if (!cramped)
                 _HomeHeader(
                   brain: _brain,
+                  onHome: widget.onGoHome,
                   onMenu: widget.wide
                       ? null
                       : () => _homeScaffold.currentState?.openDrawer(),
@@ -4162,6 +4224,9 @@ class _PcConnectedBanner extends StatelessWidget {
   }
 }
 
+/// Chat's own way back to the grid, in its top bar.
+const Key kNexusChatHome = Key('nexus-chat-home');
+
 /// The one piece of advice the mesh earns: the PC in the room is big enough to
 /// run a better model than the phone.
 ///
@@ -4372,7 +4437,10 @@ class _IncognitoBanner extends StatelessWidget {
 /// like another way to attach a file. The top-right corner is where a phone puts
 /// a mode, and the speaker glyph says which mode without a label.
 class _HomeHeader extends StatelessWidget {
-  const _HomeHeader({required this.onMenu, this.brain});
+  const _HomeHeader({required this.onMenu, this.onHome, this.brain});
+
+  /// Back to the grid. Drawn only where the shell has one to go to.
+  final VoidCallback? onHome;
 
   /// Opens the conversation drawer. Null in the wide layout, where the history
   /// is a permanent column and there is no drawer to open.
@@ -4390,7 +4458,14 @@ class _HomeHeader extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(12, 14, 12, 0),
       child: Row(
         children: <Widget>[
-          if (onMenu != null)
+          if (onHome != null)
+            IconButton(
+              key: kNexusChatHome,
+              onPressed: onHome,
+              tooltip: 'Home',
+              icon: Icon(Icons.home_outlined, color: c.textMuted),
+            )
+          else if (onMenu != null)
             IconButton(
               key: kNexusChatMenu,
               onPressed: onMenu,
@@ -4399,6 +4474,13 @@ class _HomeHeader extends StatelessWidget {
             )
           else
             const SizedBox(width: 8),
+          if (onHome != null && onMenu != null)
+            IconButton(
+              key: kNexusChatMenu,
+              onPressed: onMenu,
+              tooltip: 'Chats',
+              icon: Icon(Icons.menu_rounded, color: c.textMuted),
+            ),
           Text('Nexus', style: NexusType.wordmark(c)),
           const SizedBox(width: 8),
           // The chip sits against the wordmark because it is what Nexus *is*
@@ -4624,19 +4706,30 @@ class _Welcome extends StatelessWidget {
         // and the wrong one — the empty chat fits an iPhone screen by a few
         // points, and a setup note that pushed it into a scroll would be a new
         // problem in place of the old one.
-        Text(
-          noModel
-              ? (french
-                    ? 'Le chat a besoin d’un modèle pour répondre. Il peut être '
-                          'sur ce téléphone, ou sur votre PC.'
-                    : kNexusChatNeedsModel)
-              : (french
-                    ? 'Demandez-moi n’importe quoi. Vos appareils répondent '
-                          'directement — sans compte, sans cloud.'
-                    : 'Ask me anything. Your devices answer directly — no '
-                          'account, no cloud.'),
-          textAlign: TextAlign.center,
-          style: NexusType.lede(c),
+        // The sentence is the instruction, so it is also the control: on a
+        // fresh install it said "choose one in Settings" and nothing happened
+        // when it was tapped. Tapping it now opens the screen it names.
+        GestureDetector(
+          key: kNexusChooseModelText,
+          onTap: noModel ? onOpenSettings : null,
+          child: Text(
+            noModel
+                ? (french
+                      ? 'Le chat a besoin d’un modèle pour répondre. Il peut être '
+                            'sur ce téléphone, ou sur votre PC.'
+                      : kNexusChatNeedsModel)
+                : (french
+                      ? 'Demandez-moi n’importe quoi. Vos appareils répondent '
+                            'directement — sans compte, sans cloud.'
+                      : 'Ask me anything. Your devices answer directly — no '
+                            'account, no cloud.'),
+            textAlign: TextAlign.center,
+            style: NexusType.lede(c).copyWith(
+              decoration: noModel && onOpenSettings != null
+                  ? TextDecoration.underline
+                  : TextDecoration.none,
+            ),
+          ),
         ),
         // Tighter than the usual gap when the setup button follows, so the
         // button costs less height than the paragraph it sits beside.
@@ -4759,6 +4852,9 @@ const String kNexusNoModelText =
 const String kNexusChatNeedsModel =
     'Chat needs a model to answer. It can be on this phone, or on your PC.';
 const Key kNexusChooseModel = Key('nexus-choose-model');
+
+/// The empty-chat sentence itself, tappable on a phone with no model.
+const Key kNexusChooseModelText = Key('nexus-choose-model-text');
 const String kNexusChooseModelLabel = 'Choose a model in Settings';
 
 /// The failure notice's palette: a light red wash, a red rim, red ink.

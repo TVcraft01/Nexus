@@ -77,7 +77,13 @@ import 'package:flutter/scheduler.dart'
 import 'package:flutter/gestures.dart' show LongPressGestureRecognizer;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
-    show Clipboard, ClipboardData, HapticFeedback;
+    show
+        Clipboard,
+        ClipboardData,
+        HapticFeedback,
+        HardwareKeyboard,
+        KeyDownEvent,
+        LogicalKeyboardKey;
 import 'package:flutter_localizations/flutter_localizations.dart';
 // The colour wheel in Settings → Theme. A package rather than a hand-rolled
 // wheel for the obvious reason: a wheel that is nearly a colour space is worse
@@ -156,7 +162,9 @@ import 'core/failure_log.dart';
 import 'core/incognito.dart';
 import 'core/tool_switches.dart';
 import 'core/paired_devices.dart';
-import 'core/reminder_alarms.dart' show ReminderAlarms;
+import 'core/reminder_alarms.dart'
+    show ReminderAlarms, ReminderPermission;
+import 'core/reminders.dart' show Reminder;
 import 'core/qr_pairing.dart' show QrPairingToken;
 import 'core/screen_capture.dart';
 import 'core/thought.dart';
@@ -216,6 +224,8 @@ import 'ui/local_files.dart' show openLocalFile;
 import 'ui/error_log_page.dart';
 import 'ui/archive_rows.dart';
 import 'ui/pair_sheet.dart' show showPairSheet;
+import 'ui/reminder_form_sheet.dart'
+    show reminderTimeLabel, saveReminder, showReminderFormSheet;
 // The token palette, registered beside this file's own colours so the two
 // systems cannot disagree about which theme is on screen.
 import 'ui/theme.dart' show NexusPalette;
@@ -2597,6 +2607,33 @@ class _NexusShellState extends State<NexusShell> {
     );
   }
 
+  /// Opens the reminder form, or Chat when this build has no store to keep a
+  /// reminder in. One writer for the Home card and the Reminders sheet.
+  Future<void> _addReminder() async {
+    final NexusStore? store = widget.mesh?.store;
+    if (store == null) {
+      _select(_homeIndex);
+      fillChatDraft(kReminderDraftStart);
+      return;
+    }
+    final ReminderAlarms alarms = ReminderAlarms();
+    final ReminderPermission permission = await alarms.permission();
+    if (!mounted) return;
+    final Reminder? made = await showReminderFormSheet(
+      context,
+      store: store,
+      alarms: alarms,
+      permission: permission,
+    );
+    if (made == null || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Reminder set for ${reminderTimeLabel(made.dueAt)}.'),
+        duration: const Duration(seconds: 3),
+      ),
+    );
+  }
+
   void _select(int index) {
     // A notice belongs to the screen that raised it. The Screenshot card's
     // sentence is about Home; it used to stay on screen after the user moved to
@@ -2783,13 +2820,10 @@ class _NexusShellState extends State<NexusShell> {
                   },
                 ),
               ),
-          // Adding a reminder is a chat: the sheet hands the user to the Chat
-          // tab with the start of the sentence already in the field, so the
-          // next thing they do is finish it.
-          onAddReminder: () {
-            _select(_homeIndex);
-            fillChatDraft(kReminderDraftStart);
-          },
+          // Adding a reminder is a form, not a chat: the chat needs a model,
+          // and the app promises that a reminder does not. The sheet writes
+          // straight into the store the Reminders list reads.
+          onAddReminder: () => unawaited(_addReminder()),
           actionsSubtitle: widget.executor == null
               ? 'No runner in this build.'
               : 'Jobs this device can run.',
@@ -2798,7 +2832,11 @@ class _NexusShellState extends State<NexusShell> {
         // only the page whose index matches the selected tab does work on
         // launch. The Files page keeps its slot even when its tab is hidden,
         // so turning Advanced on and off never renumbers the pages around it.
-        FilesTab(active: _tab == 1, mesh: widget.mesh),
+        FilesTab(
+          active: _tab == 1,
+          mesh: widget.mesh,
+          onGoHome: () => _select(0),
+        ),
         DevicesTab(
           mesh: widget.mesh,
           executor: widget.executor,
@@ -2829,6 +2867,8 @@ class _NexusShellState extends State<NexusShell> {
           wide: hasSidebar,
           cramped: crampedByKeyboard,
           onOpenSettings: () => _select(_settingsIndex),
+          onGoHome: () => _select(0),
+          store: widget.mesh?.store,
         ),
         if (_developerMode) const DeveloperLogsTab(),
       ],
@@ -5487,6 +5527,9 @@ class _ChatMenuLine extends StatelessWidget {
   }
 }
 
+/// Files' own way back to the grid, in its top bar.
+const Key kNexusFilesHome = Key('nexus-files-home');
+
 // ---------------------------------------------------------------------------
 // Files
 // ---------------------------------------------------------------------------
@@ -5568,7 +5611,16 @@ const List<NexusMockFile> kNexusMockFiles = <NexusMockFile>[
 
 /// The Drive-shaped files screen: pick a device, then read its list.
 class FilesTab extends StatefulWidget {
-  const FilesTab({super.key, this.active = true, this.mesh});
+  const FilesTab({
+    super.key,
+    this.active = true,
+    this.mesh,
+    this.onGoHome,
+  });
+
+  /// Back to the grid. Null in a widget test that pumps this tab on its own:
+  /// the control is then not drawn, rather than drawn and doing nothing.
+  final VoidCallback? onGoHome;
 
   /// The running mesh, when the app started one. Null in a widget test.
   ///
@@ -5937,11 +5989,30 @@ class _FilesTabState extends State<FilesTab> {
     return NexusTabBody(
       title: 'Files',
       subtitle: 'On this device and the ones paired with it.',
-      trailing: IconButton(
-        key: const ValueKey<String>('files-refresh'),
-        tooltip: 'Refresh',
-        onPressed: () => unawaited(_load()),
-        icon: Icon(Icons.refresh_rounded, size: 20, color: c.accent),
+      // Two controls, and the first is the way back: the walkthrough could
+      // only leave Files by restarting the app because the only other route
+      // was the tab bar at the bottom of a list it had scrolled.
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          if (widget.onGoHome != null)
+            IconButton(
+              key: kNexusFilesHome,
+              tooltip: 'Home',
+              onPressed: widget.onGoHome,
+              icon: Icon(
+                Icons.home_outlined,
+                size: 20,
+                color: c.textMuted,
+              ),
+            ),
+          IconButton(
+            key: const ValueKey<String>('files-refresh'),
+            tooltip: 'Refresh',
+            onPressed: () => unawaited(_load()),
+            icon: Icon(Icons.refresh_rounded, size: 20, color: c.accent),
+          ),
+        ],
       ),
       child: ListView(
         padding: const EdgeInsets.fromLTRB(

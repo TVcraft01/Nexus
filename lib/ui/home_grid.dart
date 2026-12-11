@@ -34,6 +34,8 @@ import '../mesh/mesh_service.dart' hide PairedDevice;
 import 'components/nexus_ui.dart'
     show NexusPressable, showNexusActions, showNexusSheet;
 import 'image_viewer_page.dart' show ImageViewerPage;
+import 'reminder_form_sheet.dart'
+    show showReminderFormSheet, reminderTimeLabel;
 import 'theme.dart';
 
 /// The key on each tile. Keys rather than words, so a test points at the same
@@ -48,6 +50,13 @@ const Key kNexusTalkThisPhone = Key('nexus-talk-this-phone');
 
 /// What a card says when its tool is switched off in Settings.
 const String kToolOffLine = 'Off in Settings. Tap to turn it on.';
+
+/// The gear beside Home's title: the way to Settings from the screen the app
+/// opens on, without a trip through a card that happens to mention it.
+const Key kNexusSettingsGear = Key('nexus-settings-gear');
+
+/// The button under Home that opens the pairing sheet when nothing is paired.
+const Key kNexusHomePairDevice = Key('nexus-home-pair-device');
 
 /// The card that shows what the app has learned, and what it could learn.
 const Key kNexusLearnCard = Key('nexus-learn-card');
@@ -270,7 +279,10 @@ class NexusHomeGrid extends StatelessWidget {
         // wrong on this phone: talking needs Android, and a real answer needs
         // a model — the quick ones (time, sums, actions) do not, which is what
         // the card says now.
-        subtitle: 'Type a question. Quick answers need no model.',
+        // Four words, not seven: "Type a question. Quick answers need no
+        // model" ran past the card's second line at 375 pt and was cut
+        // mid-sentence, so the promise stayed and the preamble went.
+        subtitle: 'Quick answers need no model.',
         onTap: onOpenChat,
       ),
     ];
@@ -289,17 +301,43 @@ class NexusHomeGrid extends StatelessWidget {
         bottom: false,
         child: _HomeList(
           children: <Widget>[
-            Text('Nexus', style: NexusType.display.copyWith(
-              color: palette.textPrimary,
-            )),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    'Nexus',
+                    style: NexusType.display.copyWith(
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                ),
+                // The way in that the walkthrough could not find: three
+                // sentences on this screen say "in Settings", and the tab bar
+                // is not an answer when the first-run card fills the screen.
+                if (onOpenSettings != null)
+                  IconButton(
+                    key: kNexusSettingsGear,
+                    tooltip: 'Settings',
+                    onPressed: onOpenSettings,
+                    icon: Icon(
+                      Icons.settings_outlined,
+                      color: palette.textSecondary,
+                    ),
+                  ),
+              ],
+            ),
             const SizedBox(height: NexusSpace.xs),
+            // The old line here was a promise, not a fact: "no model, no
+            // network and no account" sat next to a Screenshot card that needs
+            // Android. This says what the screen really offers, and every card
+            // that needs something says so on its own face.
             Text(
-              'Everything here works with no model, no network and no account.',
+              'Things this phone can do with no model and no account.',
               style: NexusType.body.copyWith(color: palette.textSecondary),
             ),
             const SizedBox(height: NexusSpace.sm),
             Text(
-              'The model is optional. Nothing on this screen needs it.',
+              'The model is optional. A card that needs something says so.',
               style: NexusType.caption.copyWith(color: palette.textTertiary),
             ),
             // A first run is three things that work now, not a download
@@ -315,7 +353,20 @@ class NexusHomeGrid extends StatelessWidget {
                 onOpenChat: onOpenChat,
               ),
             ],
-            const SizedBox(height: NexusSpace.xxl),
+            const SizedBox(height: NexusSpace.xl),
+            // A heading, so the screen has chrome: the first-run card ends and
+            // the grid starts, and a line that names the grid is what says
+            // there is more below the fold rather than an unexplained jump
+            // from a box of rows to a wall of tiles.
+            Text(
+              'WHAT YOU CAN DO',
+              style: NexusType.caption.copyWith(
+                color: palette.textTertiary,
+                letterSpacing: 0.8,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: NexusSpace.sm),
             LayoutBuilder(
               builder: (BuildContext context, BoxConstraints constraints) {
                 // Two columns on a phone, more on a wide window. The card's
@@ -372,6 +423,22 @@ class NexusHomeGrid extends StatelessWidget {
               _pairedLine(),
               style: NexusType.caption.copyWith(color: palette.textTertiary),
             ),
+            // Nothing paired is the state where the line above needs a way
+            // out, not only a sentence: "add a device in Devices" names a
+            // place, and this opens it.
+            if (!_hasPeer && onPair != null)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  key: kNexusHomePairDevice,
+                  onPressed: onPair,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                  ),
+                  child: const Text('Pair a device'),
+                ),
+              ),
           ],
         ),
       ),
@@ -559,7 +626,10 @@ class NexusHomeGrid extends StatelessWidget {
         if (Reminder.fromJsonLine(line) case final Reminder reminder) reminder,
     ]..sort((Reminder a, Reminder b) => a.dueAt.compareTo(b.dueAt));
     final NexusPalette palette = NexusPalette.of(context);
-    final VoidCallback? addReminder = onAddReminder;
+    // The sheet's own context, captured before it opens: after the pop the
+    // builder's context is gone, and the form and its confirmation belong to
+    // the page underneath, not to a sheet that has closed.
+    final BuildContext hostContext = context;
     return showNexusSheet<void>(
       context: context,
       builder: (BuildContext context, ScrollController controller) =>
@@ -595,15 +665,26 @@ class NexusHomeGrid extends StatelessWidget {
                 ),
                 const SizedBox(height: NexusSpace.md),
               ],
-              // The one useful thing this sheet can do, next to what is here:
-              // the words are started in Chat, so the person writes a reminder
-              // instead of a prompt they have to guess.
-              if (addReminder != null) ...<Widget>[
+              // The one useful thing this sheet can do: a real form, written
+              // into this device's store. The old button handed the user to
+              // Chat, which on a fresh install answered "Chat needs a model to
+              // answer" — the one job the card promised, refused.
+              ...<Widget>[
                 FilledButton(
                   key: kNexusAddReminder,
-                  onPressed: () {
+                  onPressed: () async {
                     Navigator.of(context).pop();
-                    addReminder();
+                    final Reminder? made = await showReminderFormSheet(
+                      hostContext,
+                      store: mesh.store,
+                      alarms: alarms,
+                      permission: permission,
+                    );
+                    if (made == null || !hostContext.mounted) return;
+                    _say(
+                      hostContext,
+                      'Reminder set for ${reminderTimeLabel(made.dueAt)}.',
+                    );
                   },
                   child: const Text('Add a reminder'),
                 ),
@@ -663,12 +744,16 @@ class NexusHomeGrid extends StatelessWidget {
   /// list straight through said "Paired: My device" about the phone in the
   /// user's hand. A peer is any row that is not this device; with none, the
   /// line says so instead of naming a placeholder.
+  static List<PairedDevice> get _peers => <PairedDevice>[
+    for (final PairedDevice device in PairedDevices.instance.devices)
+      if (!device.isThisDevice) device,
+  ];
+
+  static bool get _hasPeer => _peers.isNotEmpty;
+
   static String _pairedLine() {
-    final List<PairedDevice> peers = <PairedDevice>[
-      for (final PairedDevice device in PairedDevices.instance.devices)
-        if (!device.isThisDevice) device,
-    ];
-    if (peers.isEmpty) return 'Not paired yet. Add a device in Devices.';
+    final List<PairedDevice> peers = _peers;
+    if (peers.isEmpty) return 'Not paired yet.';
     return 'Paired: ${peers.map((PairedDevice d) => d.name).join(', ')}.';
   }
 
@@ -797,7 +882,12 @@ class _HomeListState extends State<_HomeList> {
     // built at all — a card the owner cannot reach without a scroll, and a
     // phone test that looked for the first card and found nothing. Building
     // two screens ahead is cheap for ten cards and makes the grid ready.
-    cacheExtent: 800,
+    // The header, the start-here card and the grid are three children of
+    // this list, and the grid is the tall one: at 200 % text the header alone
+    // grew past an 800 pt cache and the first card was never built. 2000
+    // covers the tallest case on the smallest phone; the grid is ten cards,
+    // so building it early is cheap.
+    cacheExtent: 2000,
     padding: const EdgeInsets.fromLTRB(
       NexusSpace.page,
       NexusSpace.xl,
@@ -920,7 +1010,7 @@ class _FirstRunCardState extends State<_FirstRunCard> {
               key: kNexusFirstRunModel,
               icon: Icons.auto_awesome_outlined,
               title: 'Download the AI (optional)',
-              subtitle: 'Settings → Brain. Everything above works without it.',
+              subtitle: 'Optional. Opens Settings → Brain.',
               onTap: widget.onOpenSettings,
             ),
             Align(
@@ -1089,7 +1179,7 @@ class _LearnCardState extends State<_LearnCard> {
                   const SizedBox(height: NexusSpace.xs),
                   Text(
                     insights.isEmpty
-                        ? 'Nothing yet. I understood everything you asked.'
+                        ? 'Nothing to review yet.'
                         : 'Phrases I could not do. Say one again in Chat and I '
                               'will try it.',
                     style: NexusType.caption.copyWith(
