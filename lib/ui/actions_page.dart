@@ -18,6 +18,7 @@ import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
 
 import '../core/action_jobs.dart';
+import '../core/failure_log.dart';
 import '../core/agent_contract.dart' show AgentRequest;
 import '../core/device_actions.dart' show ActionResult;
 import '../core/pc_control.dart'
@@ -45,6 +46,10 @@ Key nexusActionRowKey(String id) => Key('nexus-action-$id');
 Key nexusSavedButtonKey(String id) => Key('nexus-button-$id');
 
 /// The line that says there is nothing to run with, when there is nothing.
+/// What the page says when the user has switched jobs off.
+const String kNexusActionsOffText =
+    'Jobs are off in Settings → Tools. Turn them on to run one.';
+
 const String kNexusNoRunnerText =
     'This build of Nexus has no action runner, so nothing on this page '
     'could run. The phone and PC builds have one.';
@@ -160,7 +165,9 @@ class _ActionsPageState extends State<ActionsPage> {
             style: NexusType.body.copyWith(color: palette.textSecondary),
           ),
           const SizedBox(height: NexusSpace.lg),
-          if (widget.run == null)
+          if (!(widget.store?.actions ?? true))
+            _note(palette, kNexusActionsOffText)
+          else if (widget.run == null)
             _note(palette, kNexusNoRunnerText)
           // A device whose catalogue is empty is not a device still loading:
           // the page says so in one line instead of showing an introduction
@@ -604,6 +611,12 @@ class _ActionsPageState extends State<ActionsPage> {
   /// One path for every tap: the runner, then the runner's own words. A tap
   /// never invents a message, so a success cannot be reported for a failure.
   Future<void> _dispatch(String id, AgentRequest request) async {
+    // The switch is the gate, not the page: a job that is off must not run
+    // even if a tap reached this far.
+    if (!(widget.store?.actions ?? true)) {
+      _say('Jobs are off in Settings → Tools. Turn them on to run this.');
+      return;
+    }
     final Future<ActionResult> Function(AgentRequest)? run = widget.run;
     if (run == null) return;
     setState(() => _running = id);
@@ -616,6 +629,14 @@ class _ActionsPageState extends State<ActionsPage> {
     if (!mounted) return;
     setState(() => _running = null);
     _say(result.message);
+    if (!result.ok) {
+      FailureLog.instance.record(
+        tool: 'Jobs and actions',
+        sentence: result.message,
+        detail: 'action: $id\nrequest: ${request.action}',
+        action: FailureAction.retry,
+      );
+    }
   }
 
   void _say(String message) {

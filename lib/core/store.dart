@@ -143,6 +143,31 @@ class NexusStore {
 
   set fileShare(bool value) => _settings()['fileShare'] = value;
 
+  /// Whether reminders may ring here. ON on a fresh install: a reminder that
+  /// was set is a promise, and the switch exists for the person who wants the
+  /// promise to stop, not for a default.
+  bool get reminders =>
+      ((_data['settings'] as Map<String, dynamic>?)?['reminders'] as bool?) ??
+      true;
+
+  set reminders(bool value) => _settings()['reminders'] = value;
+
+  /// Whether jobs and actions may run here. ON on a fresh install.
+  bool get actions =>
+      ((_data['settings'] as Map<String, dynamic>?)?['actions'] as bool?) ??
+      true;
+
+  set actions(bool value) => _settings()['actions'] = value;
+
+  /// Whether Nexus may take a screenshot of this phone. ON on a fresh install;
+  /// the platform still asks its own permission the first time.
+  bool get screenCapture =>
+      ((_data['settings'] as Map<String, dynamic>?)?['screenCapture']
+          as bool?) ??
+      true;
+
+  set screenCapture(bool value) => _settings()['screenCapture'] = value;
+
   /// Whether paired devices may trigger notifications on this device.
   /// OFF on a fresh install.
   bool get notificationShare =>

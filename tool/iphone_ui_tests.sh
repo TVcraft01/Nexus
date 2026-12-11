@@ -45,6 +45,8 @@ TESTS=(
   phone_tabs_and_cards_test
   phone_settings_build_label_test
   phone_this_device_test
+  phone_tool_switches_test
+  phone_error_log_test
 )
 
 # Every picture a full run must leave behind. A test that passes without its
@@ -82,6 +84,11 @@ SHOTS=(
   28-this-iphone-dark
   29-settings-build
   30-settings-build-dark
+  31-tools-switches
+  32-tools-off-home
+  33-tools-switches-dark
+  34-error-log
+  35-error-log-dark
 )
 
 echo "== iPhone $UDID =="

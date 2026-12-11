@@ -29,6 +29,7 @@ import '../core/paired_devices.dart' show PairedDevice, PairedDevices;
 import '../core/reminder_alarms.dart' show ReminderAlarms, ReminderPermission;
 import '../core/reminders.dart' show Reminder;
 import '../core/screen_capture.dart' show ScreenCapture, ScreenCaptureResult;
+import '../core/tool_switches.dart' show ToolKind, ToolSwitches;
 import '../mesh/mesh_service.dart' hide PairedDevice;
 import 'components/nexus_ui.dart'
     show NexusPressable, showNexusActions, showNexusSheet;
@@ -44,6 +45,9 @@ const Key kNexusTalkTypeInstead = Key('nexus-talk-type-instead');
 
 /// The button in the same sheet that opens "This iPhone".
 const Key kNexusTalkThisPhone = Key('nexus-talk-this-phone');
+
+/// What a card says when its tool is switched off in Settings.
+const String kToolOffLine = 'Off in Settings. Tap to turn it on.';
 
 /// The card that shows what the app has learned, and what it could learn.
 const Key kNexusLearnCard = Key('nexus-learn-card');
@@ -188,6 +192,9 @@ class NexusHomeGrid extends StatelessWidget {
         subtitle: _talkLine(),
         onTap: _talkTap(context),
       ),
+      // Files and Send are not gated by the file-sharing switch: that switch
+      // stops *paired devices* browsing this phone, and these two are the user
+      // sending something out, one tap at a time.
       _JobTile(
         key: kNexusTileFiles,
         icon: Icons.folder_outlined,
@@ -206,25 +213,33 @@ class NexusHomeGrid extends StatelessWidget {
         key: kNexusTileReminders,
         icon: Icons.alarm_outlined,
         title: 'Reminders',
-        subtitle: 'What will ring, and when.',
-        onTap: () => _openReminders(context),
+        subtitle: _off(ToolKind.reminders)
+            ? kToolOffLine
+            : 'What will ring, and when.',
+        onTap: _off(ToolKind.reminders) ? _backToTools : () => _openReminders(context),
       ),
       _JobTile(
         key: kNexusTileActions,
         icon: Icons.bolt_outlined,
         title: 'Actions',
-        subtitle: actionsSubtitle,
-        onTap: onOpenActions,
+        subtitle: _off(ToolKind.actions) ? kToolOffLine : actionsSubtitle,
+        onTap: _off(ToolKind.actions) ? _backToTools : onOpenActions,
       ),
       _JobTile(
         key: kNexusTileScreen,
         icon: Icons.photo_camera_outlined,
         title: 'Screenshot',
-        subtitle: android
+        subtitle: _off(ToolKind.screenCapture)
+            ? kToolOffLine
+            : android
             ? 'One frame of this screen.'
             : 'Takes a screenshot on the phone.',
-        onTap: () => _captureScreen(context),
+        onTap: _off(ToolKind.screenCapture)
+            ? _backToTools
+            : () => _captureScreen(context),
       ),
+      // The clipboard switch stops the automatic push of what you copy. This
+      // card is the deliberate one: one copy, sent now, because the user asked.
       _JobTile(
         key: kNexusTileClipboard,
         icon: Icons.content_paste_outlined,
@@ -347,6 +362,18 @@ class NexusHomeGrid extends StatelessWidget {
       ),
     );
   }
+
+  /// Whether one tool is switched off in Settings.
+  ///
+  /// A build with no mesh has no store, and no switches to read: nothing is
+  /// off there, because nothing can be turned off.
+  bool _off(ToolKind tool) {
+    final MeshService? m = mesh;
+    return m != null && !ToolSwitches.of(m.store).isOn(tool);
+  }
+
+  /// The way back on: Settings, where the switch lives.
+  void _backToTools() => onOpenSettings?.call();
 
   /// What the Talk tile says about this device, in one short line.
   ///

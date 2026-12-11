@@ -12,6 +12,8 @@
 // `location_access.dart`: one ask, one honest result, and a refusal that is
 // never retried in a loop.
 import 'package:flutter/foundation.dart' show visibleForTesting;
+
+import 'failure_log.dart';
 import 'package:flutter/services.dart' show MethodChannel;
 
 /// What came back from the one microphone ask.
@@ -66,6 +68,16 @@ class MicrophoneAccess {
       }
       final permanently = raw?['permanentlyDenied'] == true;
       if (permanently) permanentlyDenied = true;
+      // A refusal is a failure the user can act on, so it is in the log with
+      // the one action that fixes it: the system page where the switch lives.
+      FailureLog.instance.record(
+        tool: 'Voice input',
+        sentence: permanently
+            ? 'The microphone is turned off for Nexus in system settings.'
+            : 'Nexus was not allowed to use the microphone.',
+        detail: 'requestMicrophone: granted=false, permanentlyDenied=$permanently',
+        action: FailureAction.openSettings,
+      );
       return MicrophonePermissionResult(
         granted: false,
         message: permanently

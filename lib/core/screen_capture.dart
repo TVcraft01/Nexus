@@ -53,11 +53,25 @@ class ScreenCapture {
   /// to say so before offering the gesture.
   static bool get available => Platform.isAndroid;
 
+  /// The user's own switch, set by the shell from the store. Null is a build
+  /// with no store (a test, a harness), where the platform answer is the whole
+  /// answer.
+  static bool Function()? gate;
+
+  /// Whether the user has left screen capture on.
+  static bool get enabled => gate?.call() ?? true;
+
   /// Asks the platform for one frame. The user's answer to the system dialog is
   /// the whole gate — a refusal comes back here as a sentence.
   static Future<ScreenCaptureResult> capture() async {
     final Future<ScreenCaptureResult> Function()? fake = override;
     if (fake != null) return fake();
+    if (!enabled) {
+      return const ScreenCaptureResult(
+        null,
+        'Screen capture is off in Settings → Tools.',
+      );
+    }
     if (!available) {
       return const ScreenCaptureResult(
         null,
