@@ -277,6 +277,7 @@ class _HomeShellState extends State<HomeShell> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
+      key: const ValueKey<String>('listenable-shell-mesh'),
       listenable: widget.mesh,
       builder: (context, _) {
         _checkPeerUpdate();
