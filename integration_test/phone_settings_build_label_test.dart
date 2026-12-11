@@ -18,16 +18,20 @@ import 'package:nexus/main_ui.dart'
 import 'phone_kit.dart';
 
 /// Scrolls the Settings list until [key] is on screen.
+///
+/// From the top every time: a row may be above the current position (the dark
+/// switch is near the top, the version row is at the bottom), and a search that
+/// only scrolls down finds the one and never the other.
 Future<void> _scrollTo(WidgetTester tester, Key key) async {
-  for (int i = 0; i < 14; i++) {
-    if (find.byKey(key).evaluate().isNotEmpty) {
-      await settle(tester, frames: 3);
-      return;
-    }
-    await tester.drag(find.byKey(kNexusSettingsList), const Offset(0, -260));
-    await settle(tester, frames: 3);
-  }
-  fail('after 14 drags, Settings still did not show $key');
+  await tester.drag(find.byKey(kNexusSettingsList), const Offset(0, 4000));
+  await settle(tester, frames: 4);
+  await tester.dragUntilVisible(
+    find.byKey(key),
+    find.byKey(kNexusSettingsList),
+    const Offset(0, -220),
+    maxIteration: 40,
+  );
+  await settle(tester, frames: 3);
 }
 
 void main() {
@@ -73,8 +77,6 @@ void main() {
 
     // 3. And the way in to "This iPhone" is on this screen, under its own
     // heading.
-    await tester.drag(find.byKey(kNexusSettingsList), const Offset(0, 2400));
-    await settle(tester, frames: 6);
     await _scrollTo(tester, kNexusThisDeviceRow);
     expect(find.byKey(kNexusThisDeviceRow), findsOneWidget);
 
