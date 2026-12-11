@@ -25,6 +25,10 @@ Key nexusToolSwitchKey(ToolKind tool) => Key('nexus-tool-${tool.name}');
 /// The row that opens the error log.
 const Key kNexusErrorLogSettingsRow = Key('nexus-error-log-settings-row');
 
+/// The incognito switch, in Settings. The same switch sits on the Chat screen,
+/// because that is where the conversation is and where the question comes up.
+const Key kNexusIncognitoSettingsRow = Key('nexus-incognito-settings-row');
+
 const Key kNexusBrainProgress = Key('nexus-brain-progress');
 
 /// The same bar, for the vision model. Two downloads share one bar widget, and
@@ -809,6 +813,29 @@ class _SettingsTabState extends State<SettingsTab> {
               ),
             ),
           ),
+          // Incognito, under the page that describes the vault: the switch acts
+          // on the conversation, and its line is the whole of what it does —
+          // including what it cannot stop.
+          ListenableBuilder(
+            listenable: Incognito.instance,
+            builder: (BuildContext context, Widget? _) {
+              final bool on = Incognito.instance.isOn;
+              return NexusRow(
+                key: kNexusIncognitoSettingsRow,
+                title: 'Incognito',
+                subtitle: Incognito.instance.sentence,
+                leading: NexusIconTile(
+                  on ? Icons.visibility_off_rounded : Icons.visibility_rounded,
+                ),
+                trailing: Switch(
+                  value: on,
+                  onChanged: (bool value) =>
+                      unawaited(Incognito.instance.set(value)),
+                ),
+                onTap: () => unawaited(Incognito.instance.toggle()),
+              );
+            },
+          ),
           // Copy and paste across devices is the one capability here that acts
           // on its own the moment it is switched on, so what it does is said in
           // the row that switches it, not on a page behind it. The second row
@@ -1213,6 +1240,11 @@ class _SettingsTabState extends State<SettingsTab> {
               ),
             ),
           ),
+          // Everything this phone recorded, in one file the owner can keep.
+          // It sits beside the error log because it is the same question —
+          // what is on this device — answered in a file rather than a screen.
+          if (widget.mesh != null)
+            ArchiveSection(store: widget.mesh!.store),
           NexusRow(
             title: kNexusCheckUpdatesRow,
             subtitle: _checkingUpdate

@@ -153,6 +153,7 @@ import 'core/pair_token.dart';
 import 'core/action_jobs.dart' show verifiedActions;
 import 'core/build_label.dart';
 import 'core/failure_log.dart';
+import 'core/incognito.dart';
 import 'core/tool_switches.dart';
 import 'core/paired_devices.dart';
 import 'core/reminder_alarms.dart' show ReminderAlarms;
@@ -209,6 +210,7 @@ import 'ui/home_grid.dart';
 import 'ui/image_viewer_page.dart';
 import 'ui/local_files.dart' show openLocalFile;
 import 'ui/error_log_page.dart';
+import 'ui/archive_rows.dart';
 import 'ui/pair_sheet.dart' show showPairSheet;
 // The token palette, registered beside this file's own colours so the two
 // systems cannot disagree about which theme is on screen.
@@ -2501,6 +2503,10 @@ class _NexusShellState extends State<NexusShell> {
     // screenshot that is off must not ask the platform for a projection.
     ScreenCapture.gate = () => widget.mesh?.store.screenCapture ?? true;
     ReminderAlarms.gate = () => widget.mesh?.store.reminders ?? true;
+    // The incognito switch is read by three writers far from any screen — the
+    // chat log, the phrase store and the failure log — so it loads here, once,
+    // before the first of them can write.
+    unawaited(Incognito.instance.load());
     LogService.instance.addListener(_onLogServiceChanged);
     unawaited(
       LogService.instance.attach().then((_) {

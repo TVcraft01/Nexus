@@ -19,6 +19,7 @@ import '../core/conversation_engine.dart';
 import '../core/device_actions.dart';
 import '../core/distributed_brain.dart';
 import '../core/dream.dart';
+import '../core/incognito.dart';
 import '../core/location_reminders.dart';
 import '../core/predictions.dart';
 import '../core/profile.dart';
@@ -473,7 +474,12 @@ class AssistantViewState extends State<AssistantView> {
         ledger: widget.mesh.store.agentLedger,
       ),
       onMemoryChanged: () {
-        widget.mesh.store.agentLearned = _service.learnedSnapshot;
+        // Incognito: a phrase taught during the conversation is not written
+        // down. It still works for the rest of the session — the service holds
+        // it in memory — and it is gone when the app closes.
+        if (!Incognito.instance.isOn) {
+          widget.mesh.store.agentLearned = _service.learnedSnapshot;
+        }
         widget.mesh.store.agentDefaults = _service.defaultsSnapshot;
         widget.mesh.store.agentFacts = _service.memoryFacts;
         widget.mesh.store.agentLedger = _service.ledgerSnapshot;
@@ -483,6 +489,9 @@ class AssistantViewState extends State<AssistantView> {
       // Teach once here, know it on every paired device: any locally taught
       // phrase is broadcast over the mesh so the other phones learn it too.
       onPhraseLearned: (phrase, meaning) {
+        // Nor is it sent to a paired device: what the phone keeps incognito is
+        // what it passes on, or the switch would only move the record.
+        if (Incognito.instance.isOn) return;
         unawaited(widget.mesh.broadcastLearnedPhrase(phrase, meaning));
       },
       // Remember once here, known on every paired device: a fact told to

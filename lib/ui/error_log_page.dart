@@ -12,6 +12,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 
 import '../core/failure_log.dart';
+import '../core/incognito.dart';
 import 'theme.dart';
 
 /// The page itself.
@@ -38,6 +39,17 @@ Key nexusErrorLogDetailToggleKey(int index) =>
 
 /// The words on the empty screen.
 const String kNexusErrorLogEmptyText = 'Nothing has failed on this device yet.';
+
+/// The panel that stands in for the list while incognito is on.
+const Key kNexusErrorLogIncognito = Key('nexus-error-log-incognito');
+
+/// What the closed log says. It names the switch, says the entries are still
+/// there, and does not pretend they were deleted.
+const String kNexusErrorLogIncognitoText =
+    'Incognito is on, so this log is closed while it stays on. Nothing new is '
+    'written with the words of that chat, and the failures already in the log '
+    'are not shown. Turn Incognito off in Settings to read them again — they '
+    'were not deleted.';
 
 /// The page.
 class ErrorLogPage extends StatefulWidget {
@@ -89,7 +101,9 @@ class _ErrorLogPageState extends State<ErrorLogPage> {
   /// is imported by the shell, and importing the shell back would make the two
   /// libraries depend on each other for one dialog.
   Future<void> _clear() async {
-    if (widget.log.isEmpty) return;
+    // The button is disabled while the log is closed, and this is the same rule
+    // in the one place a stale build cannot reach.
+    if (widget.log.isEmpty || Incognito.instance.isOn) return;
     final NexusPalette palette = NexusPalette.of(context);
     final bool? yes = await showDialog<bool>(
       context: context,
@@ -136,6 +150,16 @@ class _ErrorLogPageState extends State<ErrorLogPage> {
   @override
   Widget build(BuildContext context) {
     final NexusPalette palette = NexusPalette.of(context);
+    // The page listens to the switch around the whole Scaffold, not only the
+    // body: the Clear button is in the app bar, and a Clear that stayed live on
+    // a log nobody can read is the one control here that must not lag.
+    return ListenableBuilder(
+      listenable: Incognito.instance,
+      builder: (BuildContext context, Widget? _) => _scaffold(palette),
+    );
+  }
+
+  Widget _scaffold(NexusPalette palette) {
     return Scaffold(
       backgroundColor: palette.bg,
       appBar: AppBar(
@@ -148,7 +172,11 @@ class _ErrorLogPageState extends State<ErrorLogPage> {
         actions: <Widget>[
           TextButton(
             key: kNexusErrorLogClear,
-            onPressed: widget.log.isEmpty ? null : _clear,
+            // Closed means closed: emptying a log you cannot read is not a
+            // choice this screen offers.
+            onPressed: widget.log.isEmpty || Incognito.instance.isOn
+                ? null
+                : _clear,
             child: Text(
               'Clear',
               style: TextStyle(
@@ -159,13 +187,47 @@ class _ErrorLogPageState extends State<ErrorLogPage> {
         ],
       ),
       body: AnimatedBuilder(
-        animation: widget.log,
+        // The switch can move while this page is open (Settings is one back
+        // tap away), so the page watches it as well as the log.
+        animation: Listenable.merge(<Listenable>[widget.log, Incognito.instance]),
         builder: (BuildContext context, Widget? _) => _body(palette),
       ),
     );
   }
 
   Widget _body(NexusPalette palette) {
+    // Nothing in the log is readable while the conversation is incognito: the
+    // entries written before it are the ones with words in them. They are not
+    // deleted, and the panel says so.
+    if (Incognito.instance.isOn) {
+      return ListView(
+        key: kNexusErrorLogPage,
+        padding: const EdgeInsets.fromLTRB(
+          NexusSpace.page,
+          NexusSpace.lg,
+          NexusSpace.page,
+          NexusSpace.huge,
+        ),
+        children: <Widget>[
+          Container(
+            key: kNexusErrorLogIncognito,
+            padding: const EdgeInsets.all(NexusSpace.md),
+            decoration: BoxDecoration(
+              color: palette.surface,
+              borderRadius: BorderRadius.circular(NexusRadius.sm),
+              border: Border.all(color: palette.separator, width: 1),
+            ),
+            child: Text(
+              kNexusErrorLogIncognitoText,
+              style: NexusType.body.copyWith(
+                color: palette.textSecondary,
+                height: 1.45,
+              ),
+            ),
+          ),
+        ],
+      );
+    }
     final List<FailureEntry> entries = widget.log.entries;
     if (entries.isEmpty) {
       return ListView(

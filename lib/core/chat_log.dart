@@ -33,6 +33,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'thought.dart' show NexusThoughtSplit, splitNexusThought;
 import 'frame_safe_notify.dart';
+import 'incognito.dart';
 
 /// What a stored answer is replaced with when it is one of the old
 /// key-value hallucinations.
@@ -940,6 +941,11 @@ class ChatLog extends ChangeNotifier {
   /// holds it. Deliberately not awaited by callers: the bubble is already on
   /// screen, and a slow write is not a reason to hold the frame.
   void save(List<ChatEntry> entries) {
+    // Incognito: the conversation stays on the screen and nowhere else. The
+    // screen holds its own bubbles, so nothing to the user disappears — this
+    // phone simply writes no line of it down, and a session is not created for
+    // it. Turning the switch off lets the next line save the thread again.
+    if (Incognito.instance.isOn) return;
     final DateTime now = DateTime.now();
     ChatSession? session = activeSession;
     if (session == null) {
@@ -1063,6 +1069,56 @@ class ChatLog extends ChangeNotifier {
     }
     notifyListeners();
     _persistSessions();
+  }
+
+  /// Adds conversations this log does not have yet, and answers how many lines
+  /// were new.
+  ///
+  /// The way in for an imported archive, and the reason importing the same file
+  /// twice changes nothing: a session is matched by its id, and a line by what
+  /// was said and who said it. A session the log already has keeps its created
+  /// time and its place, and only gains the lines it was missing, so an import
+  /// can never reorder or duplicate a conversation the person has been reading.
+  int mergeSessions(List<ChatSession> incoming) {
+    if (incoming.isEmpty) return 0;
+    int added = 0;
+    final List<ChatSession> next = List<ChatSession>.of(_sessions);
+    for (final ChatSession row in incoming) {
+      final int index = next.indexWhere(
+        (ChatSession session) => session.id == row.id,
+      );
+      if (index < 0) {
+        next.add(row);
+        added += row.entries.length;
+        continue;
+      }
+      final ChatSession have = next[index];
+      final List<ChatEntry> entries = List<ChatEntry>.of(have.entries);
+      for (final ChatEntry entry in row.entries) {
+        final bool known = entries.any(
+          (ChatEntry item) =>
+              item.mine == entry.mine &&
+              item.system == entry.system &&
+              item.failed == entry.failed &&
+              item.text == entry.text,
+        );
+        if (known) continue;
+        entries.add(entry);
+        added++;
+      }
+      next[index] = have.copyWith(
+        entries: entries,
+        updatedAt: row.updatedAt.isAfter(have.updatedAt)
+            ? row.updatedAt
+            : have.updatedAt,
+      );
+    }
+    if (added == 0) return 0;
+    _sessions = next;
+    _activeId ??= next.isEmpty ? null : next.first.id;
+    notifyListeners();
+    _persistSessions();
+    return added;
   }
 
   /// Forgets every conversation. Used by Settings → Privacy's one destructive
