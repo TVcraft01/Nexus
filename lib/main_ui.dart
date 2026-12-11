@@ -72,7 +72,8 @@ import 'package:flutter/foundation.dart'
         kReleaseMode,
         listEquals,
         visibleForTesting;
-import 'package:flutter/scheduler.dart' show Ticker;
+import 'package:flutter/scheduler.dart'
+    show SchedulerBinding, SchedulerPhase, Ticker;
 import 'package:flutter/gestures.dart' show LongPressGestureRecognizer;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
@@ -7072,8 +7073,25 @@ class _DevicesTabState extends State<DevicesTab> {
     super.dispose();
   }
 
+  /// A paired list, a discovery tick or the mesh changed: draw it again.
+  ///
+  /// One of those can arrive while a frame is being built — discovery's own
+  /// tick, or a pairing the sheet just wrote — and marking this screen dirty
+  /// then is exactly what the framework forbids: "setState() called during
+  /// build", with the Devices tab named. So a notification that lands mid-frame
+  /// is applied at the end of that frame instead, and every other one is
+  /// applied now.
   void _onChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    final SchedulerPhase phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.persistentCallbacks ||
+        phase == SchedulerPhase.midFrameMicrotasks) {
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() {});
+      });
+      return;
+    }
+    setState(() {});
   }
 
   /// Paired rows, with presence answered by what discovery is hearing right
