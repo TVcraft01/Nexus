@@ -38,6 +38,9 @@ void main() {
         FlutterError.onError;
     FlutterError.onError = (FlutterErrorDetails details) {
       reports.add(details.exceptionAsString());
+      // Printed as it happens, not in a tear-down: a tear-down runs after the
+      // failure is reported, and its output is the first thing a harness cuts.
+      debugPrint('FIRST-RUN ERROR: ${details.exceptionAsString()}');
       previousOnError?.call(details);
     };
     addTearDown(() {
@@ -128,10 +131,10 @@ void main() {
     );
     await settle(tester, frames: 12);
     await shot(binding, '25-first-run-pair');
-    // Left by tapping the sheet's own barrier, which is how a thumb closes it:
-    // the modal is dismissible, and the tap goes through the app rather than
-    // through a pop the test fires.
-    await tester.tapAt(const Offset(187, 40));
+    // Left by the sheet's own Close button, which is the control a thumb has.
+    // The overlay is drawn last, so the last Close on screen is the sheet's.
+    await tester.tap(find.byTooltip('Close').last);
+    await settle(tester, frames: 10);
     await pumpUntilGone(
       tester,
       find.text('Add device'),
