@@ -62,7 +62,7 @@ dependencies:
   # Peer-to-peer reach between paired devices that are not on the same network.
   # iroh's own relays are used only when a direct link cannot be punched, and
   # they forward encrypted bytes they cannot read — see lib/mesh/iroh_link.dart.
-  iroh_flutter: 1.4.0
+  iroh_flutter: 1.6.0
 
 # The wake word is a plugin with a native half, and its pub.dev iOS half cannot
 # be installed: `onnxruntime-c` 1.17.1 is fetched from a URL that now answers

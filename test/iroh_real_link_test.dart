@@ -40,8 +40,8 @@ class _Collector {
         _buffer.addAll(bytes);
         _wake();
       },
-      onError: (Object _) => _wake(),
-      onDone: () => _wake(),
+      onError: _wake,
+      onDone: _wake,
     );
   }
 
@@ -49,7 +49,9 @@ class _Collector {
   final List<int> _buffer = <int>[];
   final List<Completer<void>> _waiters = <Completer<void>>[];
 
-  void _wake() {
+  /// Called with no argument by this test, and with the error by the socket's
+  /// own callbacks; both wake whoever is waiting.
+  void _wake([Object? _]) {
     for (final Completer<void> waiter in _waiters) {
       if (!waiter.isCompleted) waiter.complete();
     }
@@ -144,20 +146,25 @@ void main() {
         client = socketToA;
         // ignore: avoid_print
         print('REAL iroh: B dialled A through the native library');
+
+        final Uint8List toListener = _payload(4096, 1);
+        final Uint8List toDialer = _payload(3072, 99);
+
+        // QUIC announces a bidirectional stream on its first bytes: the peer's
+        // acceptBi() cannot return before the opener writes. So B speaks first,
+        // exactly as the mesh does — the first frame is what opens the stream.
+        socketToA.add(toListener);
+        await socketToA.flush();
+
         final Socket socketAtA = await accepted.future.timeout(
-          const Duration(seconds: 60),
+          const Duration(seconds: 90),
         );
         server = socketAtA;
         // ignore: avoid_print
         print('REAL iroh: A accepted the connection');
 
-        final Uint8List toListener = _payload(4096, 1);
-        final Uint8List toDialer = _payload(3072, 99);
         final _Collector atListener = _Collector(socketAtA);
         final _Collector atDialer = _Collector(socketToA);
-
-        socketToA.add(toListener);
-        await socketToA.flush();
         final Uint8List gotByListener = await atListener.take(toListener.length);
         expect(gotByListener, toListener, reason: 'B to A was not byte for byte');
 
