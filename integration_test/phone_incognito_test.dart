@@ -22,6 +22,19 @@ import 'package:nexus/ui/error_log_page.dart'
 
 import 'phone_kit.dart';
 
+/// How many stored lines say exactly [text]. A count rather than a session
+/// count: the screen may already hold an empty session, and a session being
+/// reused would hide a line that was never written.
+int _linesWith(String text) {
+  int found = 0;
+  for (final ChatSession session in ChatLog.instance.sessions) {
+    for (final ChatEntry entry in session.entries) {
+      if (entry.text == text) found++;
+    }
+  }
+  return found;
+}
+
 void main() {
   final IntegrationTestWidgetsFlutterBinding binding =
       IntegrationTestWidgetsFlutterBinding.ensureInitialized();
@@ -58,15 +71,14 @@ void main() {
     await shot(binding, '36-incognito');
 
     // 2. The writers keep nothing: no chat line, and no detail on a failure.
-    final int sessionsBefore = ChatLog.instance.sessions.length;
     ChatLog.instance.save(<ChatEntry>[
       const ChatEntry('A private line', mine: true),
     ]);
     await settle(tester, frames: 4);
     expect(
-      ChatLog.instance.sessions.length,
-      sessionsBefore,
-      reason: 'a chat session was created while incognito was on',
+      _linesWith('A private line'),
+      0,
+      reason: 'a line of an incognito chat reached the chat log',
     );
 
     failures.record(
@@ -117,8 +129,8 @@ void main() {
     ]);
     await settle(tester, frames: 4);
     expect(
-      ChatLog.instance.sessions.length,
-      sessionsBefore + 1,
+      _linesWith('Back on the record'),
+      1,
       reason: 'the phone did not start recording again',
     );
 
