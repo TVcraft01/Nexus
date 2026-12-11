@@ -332,6 +332,16 @@ class IncomingAgentAction {
 /// *visible*, and the UI says so.
 abstract class _MeshBase extends ChangeNotifier
     implements FileFetchMesh, MeshTransport, MeshNearbySource {
+
+  /// Listeners are marked at the end of the frame when one is in progress.
+  /// A discovery tick can land inside a build, and a ListenableBuilder cannot
+  /// be marked then — the framework refuses and blames the widget, not the
+  /// notifier. Every path to a listener goes through this method, so the guard
+  /// lives here rather than at the call sites. See `notifySafely`.
+  @override
+  void notifyListeners() => notifySafely(_notifyNow);
+
+  void _notifyNow() => super.notifyListeners();
   final DeviceInfo identity;
   final NexusStore store;
   final ClipboardBackend clipboard;
@@ -547,7 +557,7 @@ abstract class _MeshBase extends ChangeNotifier
       // startScan failed — the bridge is registered but has no open ports.
       // The cable pair page will re-try startScan when the user opens it.
     }
-    notifySafely(notifyListeners);
+    notifyListeners();
     return bridge;
   }
 
@@ -558,7 +568,7 @@ abstract class _MeshBase extends ChangeNotifier
     bridge.onUp ??= _relaySerialUp;
     bridge.saveKnown ??= _saveKnownSerialDevices;
     await bridge.startScan();
-    notifySafely(notifyListeners);
+    notifyListeners();
   }
 
   /// Serial nodes remembered from earlier runs, so a board that is unplugged
@@ -631,7 +641,7 @@ abstract class _MeshBase extends ChangeNotifier
     final previous = _peerHasBrain[peerId];
     if (previous == hasBrain) return;
     _peerHasBrain[peerId] = hasBrain;
-    notifySafely(notifyListeners);
+    notifyListeners();
   }
 
   /// Stores a capability list with its authentication provenance. A missing
@@ -666,7 +676,7 @@ abstract class _MeshBase extends ChangeNotifier
     peer.announcedCapsVerified = proven;
     store.upsertPaired(peer.toJson());
     _queueSave();
-    notifySafely(notifyListeners);
+    notifyListeners();
   }
 
 
@@ -899,7 +909,7 @@ abstract class _MeshBase extends ChangeNotifier
     // appears when the user actually pairs (opens a device).
     // Best-effort: the cable is a nice-to-have, not a boot requirement.
     ensureSerialBridge().catchError((_) => null);
-    notifySafely(notifyListeners);
+    notifyListeners();
   }
 
   /// Battery: poll the clipboard fast only while someone is using the app;
@@ -1129,7 +1139,7 @@ abstract class _MeshBase extends ChangeNotifier
           _reachability[peer.id] = PeerReach.unreachable;
         }
       }
-      notifySafely(notifyListeners);
+      notifyListeners();
       // The same sentence Settings shows, in the log, so a device report can
       // be checked against what the app actually said instead of guessed at.
       debugPrint('NEXUS discovery: $discoveryStatusLine');
@@ -1241,7 +1251,7 @@ abstract class _MeshBase extends ChangeNotifier
         device.port != existing.port ||
         device.name != existing.name) {
       _nearby[device.id] = device;
-      notifySafely(notifyListeners);
+      notifyListeners();
     } else {
       _nearby[device.id] = device.withSeen(device.lastSeen);
     }
@@ -1550,7 +1560,7 @@ abstract class _MeshBase extends ChangeNotifier
     final previous = _latestPeerUpdateVersion;
     if (version == previous) return;
     _latestPeerUpdateVersion = version;
-    notifySafely(notifyListeners);
+    notifyListeners();
   }
 
   /// Adds this device's proof to a presence frame bound for a paired peer.
@@ -1682,7 +1692,7 @@ abstract class _MeshBase extends ChangeNotifier
         );
       }
     }
-    notifySafely(notifyListeners);
+    notifyListeners();
   }
 
   bool _isLoopback(String address) =>
@@ -1817,7 +1827,7 @@ abstract class _MeshBase extends ChangeNotifier
           _noteSeen(peer.id, verified: false);
         }
       }
-      notifySafely(notifyListeners);
+      notifyListeners();
     } finally {
       _heartbeatLatch.release();
     }
@@ -1948,7 +1958,7 @@ abstract class _MeshBase extends ChangeNotifier
         _pendingClipboard = null;
         _clipboardDeliveredTo.clear();
       }
-      notifySafely(notifyListeners);
+      notifyListeners();
       return sent;
     } finally {
       _clipboardLatch.release();
@@ -2001,7 +2011,7 @@ abstract class _MeshBase extends ChangeNotifier
         fromId: msg.from,
       );
     }
-    notifySafely(notifyListeners);
+    notifyListeners();
   }
 
   /// True while a peer's push is waiting for the explicit gate — the paste
@@ -2017,14 +2027,14 @@ abstract class _MeshBase extends ChangeNotifier
     final pending = lastIncomingClip;
     lastIncomingClip = null;
     if (pending == null || pending.autoAccepted) {
-      notifySafely(notifyListeners);
+      notifyListeners();
       return;
     }
     _lastClipboard = pending.text;
     _pendingClipboard = null;
     _clipboardDeliveredTo.clear();
     await clipboard.writeText(pending.text);
-    notifySafely(notifyListeners);
+    notifyListeners();
   }
 
   /// The user swiped the paste pill away: forget the push without touching
@@ -2032,7 +2042,7 @@ abstract class _MeshBase extends ChangeNotifier
   void dismissPendingClipboard() {
     if (lastIncomingClip == null) return;
     lastIncomingClip = null;
-    notifySafely(notifyListeners);
+    notifyListeners();
   }
 
   // ---------------------------------------------------------------------

@@ -49,6 +49,17 @@ class LogLine {
 
 /// The app's in-memory log, and the hidden developer tab's state.
 class LogService extends ChangeNotifier {
+
+  /// Listeners are marked at the end of the frame when one is in progress.
+  /// A discovery tick can land inside a build, and a ListenableBuilder cannot
+  /// be marked then — the framework refuses and blames the widget, not the
+  /// notifier. Every path to a listener goes through this method, so the guard
+  /// lives here rather than at the call sites. See `notifySafely`.
+  @override
+  void notifyListeners() => notifySafely(_notifyNow);
+
+  void _notifyNow() => super.notifyListeners();
+
   LogService();
 
   static LogService? _instance;
@@ -82,7 +93,7 @@ class LogService extends ChangeNotifier {
     try {
       final SharedPreferences prefs = await SharedPreferences.getInstance();
       _developerUnlocked = prefs.getBool(kDeveloperModeKey) ?? false;
-      if (_developerUnlocked) notifySafely(notifyListeners);
+      if (_developerUnlocked) notifyListeners();
     } catch (_) {
       // The log works without the preference store; only the tab stays hidden.
     }
@@ -101,7 +112,7 @@ class LogService extends ChangeNotifier {
     if (_lines.length > kLogLineLimit) {
       _lines.removeRange(0, _lines.length - kLogLineLimit);
     }
-    notifySafely(notifyListeners);
+    notifyListeners();
   }
 
   /// Unlocks Developer Logs and remembers it for the next launch.
@@ -124,7 +135,7 @@ class LogService extends ChangeNotifier {
   Future<void> setDeveloperMode(bool unlocked) async {
     if (_developerUnlocked != unlocked) {
       _developerUnlocked = unlocked;
-      notifySafely(notifyListeners);
+      notifyListeners();
     }
     try {
       final SharedPreferences prefs = await SharedPreferences.getInstance();
@@ -139,7 +150,7 @@ class LogService extends ChangeNotifier {
   void clear() {
     if (_lines.isEmpty) return;
     _lines.clear();
-    notifySafely(notifyListeners);
+    notifyListeners();
   }
 
   /// The whole buffer as one clipboard-ready block.
