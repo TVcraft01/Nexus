@@ -57,7 +57,7 @@ dependencies:
   # Peer-to-peer reach between paired devices that are not on the same network.
   # iroh's own relays are used only when a direct link cannot be punched, and
   # they forward encrypted bytes they cannot read — see lib/mesh/iroh_link.dart.
-  iroh_flutter: 1.4.0
+  iroh_flutter: 1.6.0
 
 dev_dependencies:
   flutter_test:
