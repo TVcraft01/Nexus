@@ -56,6 +56,13 @@ class ReminderAlarms {
 
   final MethodChannel _channel;
 
+  /// The user's own switch, set by the shell from the store. Null is a build
+  /// with no store, where the answer is "on".
+  static bool Function()? gate;
+
+  /// Whether reminders may ring here at all.
+  static bool get enabled => gate?.call() ?? true;
+
   /// Whether this system asks before it shows a notification. Only the iPhone
   /// does: Android asks for the permission through the OS when the alarm rings,
   /// so nothing on Android changes here.
@@ -76,6 +83,19 @@ class ReminderAlarms {
   /// whose reminders are gone or spent. Called on every engine change and at
   /// startup; each schedule replaces the previous one for that id.
   Future<void> sync(Iterable<Reminder> reminders) async {
+    // Switched off: the phone's own alarms are cleared, and nothing new is
+    // scheduled. A reminder that still rang after the switch was turned off
+    // would be the switch lying about what it does.
+    if (!enabled) {
+      for (final String id in _synced.toList()) {
+        _synced.remove(id);
+        await _call('cancelReminder', {
+          'id': id,
+          'notificationId': notificationId(id),
+        });
+      }
+      return;
+    }
     final pending = <String, Reminder>{};
     for (final reminder in reminders) {
       if (!reminder.fired) pending[reminder.id] = reminder;

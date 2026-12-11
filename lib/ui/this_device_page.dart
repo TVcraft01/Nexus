@@ -139,6 +139,14 @@ class ThisDevicePage extends StatelessWidget {
     final List<PairedDevice> paired = PairedDevices.instance.devices;
     final bool clipboardOn = mesh?.store.clipboardSync ?? false;
     final bool fileShareOn = mesh?.store.fileShare ?? false;
+    // The same switches Settings writes. A tool switched off reads "Off" here,
+    // not "Works here": this page is the one place that claims what the app
+    // can do, and a claim that ignores the switch is the lie it exists to
+    // prevent.
+    final bool remindersOn = mesh?.store.reminders ?? true;
+    final bool actionsOn = mesh?.store.actions ?? true;
+    final bool screenOn = mesh?.store.screenCapture ?? true;
+    final bool pairingOn = mesh?.store.pairingEnabled ?? false;
     // The catalogue's own platform names are the ones `DeviceCapabilities`
     // reports to the Actions page, so this is the same filter that page uses.
     final String platformName = device.isAndroid
@@ -239,13 +247,20 @@ class ThisDevicePage extends StatelessWidget {
       ThisDeviceFact(
         key: kNexusThisDeviceReminders,
         title: 'Reminders',
-        state: device.isMobile
+        state: !remindersOn
+            ? ThisDeviceState.off
+            : device.isMobile
             ? ThisDeviceState.works
             : ThisDeviceState.needsPhone,
-        line: device.isMobile
+        line: !remindersOn
+            ? 'Reminders are off, so nothing rings — not even a reminder set '
+                  'before the switch moved.'
+            : device.isMobile
             ? 'A reminder rings with Nexus closed, on the phone’s own clock.'
             : 'Reminders ring on a phone.',
-        next: device.isMobile
+        next: !remindersOn
+            ? 'Turn them on in Settings → Tools.'
+            : device.isMobile
             ? (ReminderAlarms.asksForPermission
                   ? 'This system asks once to show notifications. Allow it and '
                         'every reminder rings.'
@@ -258,14 +273,20 @@ class ThisDevicePage extends StatelessWidget {
       ThisDeviceFact(
         key: kNexusThisDeviceJobs,
         title: 'Jobs and actions',
-        state: jobs == 0
+        state: !actionsOn
+            ? ThisDeviceState.off
+            : jobs == 0
             ? ThisDeviceState.needsPhone
             : ThisDeviceState.works,
-        line: jobs == 0
+        line: !actionsOn
+            ? 'Jobs and actions are off, so nothing runs here.'
+            : jobs == 0
             ? 'No job in this build runs on this iPhone yet. Everything else on '
                   'Home still works.'
             : '$jobs jobs run here, with no model and no network.',
-        next: jobs == 0
+        next: !actionsOn
+            ? 'Turn them on in Settings → Tools.'
+            : jobs == 0
             ? 'Run jobs from an Android phone, or ask a paired PC.'
             : null,
       ),
@@ -275,15 +296,22 @@ class ThisDevicePage extends StatelessWidget {
       ThisDeviceFact(
         key: kNexusThisDeviceScreen,
         title: 'Screen capture',
-        state: ScreenCapture.available
+        state: !screenOn
+            ? ThisDeviceState.off
+            : ScreenCapture.available
             ? ThisDeviceState.works
             : ThisDeviceState.needsPhone,
-        line: ScreenCapture.available
+        line: !screenOn
+            ? 'Screen capture is off, so Nexus never asks to record this '
+                  'screen.'
+            : ScreenCapture.available
             ? 'Takes one picture of this phone when you ask. Nothing records '
                   'in the background.'
             : 'Screen capture is Android only. Nothing here will ask to record '
                   'your screen.',
-        next: ScreenCapture.available
+        next: !screenOn
+            ? 'Turn it on in Settings → Tools.'
+            : ScreenCapture.available
             ? null
             : 'Use an Android phone when you need a screenshot.',
       ),
@@ -292,11 +320,20 @@ class ThisDevicePage extends StatelessWidget {
       ThisDeviceFact(
         key: kNexusThisDevicePairing,
         title: 'Pairing',
-        state: mesh == null ? ThisDeviceState.off : ThisDeviceState.works,
+        state: mesh == null || !pairingOn
+            ? ThisDeviceState.off
+            : ThisDeviceState.works,
         line: mesh == null
             ? 'This build has no mesh, so it cannot pair.'
+            : !pairingOn
+            ? 'Pairing is off, so this phone is not visible and nothing new '
+                  'can pair.'
             : 'Pair with your PC or an Android phone on the same Wi-Fi.',
-        next: mesh == null ? null : 'Devices → Add device, then scan the code.',
+        next: mesh == null
+            ? null
+            : !pairingOn
+            ? 'Turn it on in Settings → Tools.'
+            : 'Devices → Add device, then scan the code.',
       ),
 
       // 8. The computer on the other end: what a paired PC adds.

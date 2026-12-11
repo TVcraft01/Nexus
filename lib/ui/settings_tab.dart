@@ -19,6 +19,12 @@ const Key kNexusSettingsList = Key('nexus-settings-list');
 /// The row that hands the appearance to the phone's own light/dark setting.
 const Key kNexusFollowSystemRow = Key('nexus-follow-system-row');
 
+/// One tool's switch, by the tool's own name.
+Key nexusToolSwitchKey(ToolKind tool) => Key('nexus-tool-${tool.name}');
+
+/// The row that opens the error log.
+const Key kNexusErrorLogSettingsRow = Key('nexus-error-log-settings-row');
+
 const Key kNexusBrainProgress = Key('nexus-brain-progress');
 
 /// The same bar, for the vision model. Two downloads share one bar widget, and
@@ -302,6 +308,26 @@ class _SettingsTabState extends State<SettingsTab> {
     if (!mounted) return;
     await _refreshBrain();
   }
+
+  /// Writes one tool switch and repaints, so the row and the rest of the app
+  /// agree in the same frame.
+  Future<void> _setTool(ToolKind tool, bool value) async {
+    final MeshService? mesh = widget.mesh;
+    if (mesh == null) return;
+    await ToolSwitches.of(mesh.store).set(tool, value);
+    if (mounted) setState(() {});
+  }
+
+  /// The glyph for one tool. One place, so the switch row and the error log
+  /// name the same tool the same way.
+  static IconData _toolIcon(ToolKind tool) => switch (tool) {
+    ToolKind.clipboard => Icons.content_paste_outlined,
+    ToolKind.files => Icons.folder_outlined,
+    ToolKind.reminders => Icons.alarm_outlined,
+    ToolKind.actions => Icons.bolt_outlined,
+    ToolKind.screenCapture => Icons.photo_camera_outlined,
+    ToolKind.pairing => Icons.hub_outlined,
+  };
 
   /// Flips dark mode, with the switch showing that the frame is changing.
   Future<void> _toggleDark(bool value) async {
@@ -697,6 +723,31 @@ class _SettingsTabState extends State<SettingsTab> {
               ),
             ),
           ),
+          // The six tools, each one a real switch: the worker reads the same
+          // flag, so off means the app does not do it — not that the button is
+          // hidden. The line under each switch says what off costs, because a
+          // switch whose consequence is not on screen is a switch nobody can
+          // judge.
+          if (widget.mesh != null) ...<Widget>[
+            const NexusSectionLabel('Tools'),
+            for (final ToolSwitch tool in ToolSwitches.all())
+              NexusRow(
+                key: nexusToolSwitchKey(tool.tool),
+                title: tool.title,
+                subtitle: tool.line,
+                leading: NexusIconTile(_toolIcon(tool.tool)),
+                trailing: Switch(
+                  value: tool.read(widget.mesh!.store),
+                  onChanged: (bool value) =>
+                      unawaited(_setTool(tool.tool, value)),
+                ),
+                // The whole row is the control, as it is for every other
+                // switch on this screen.
+                onTap: () => unawaited(
+                  _setTool(tool.tool, !tool.read(widget.mesh!.store)),
+                ),
+              ),
+          ],
           // This phone, on a phone that has to leave work to the PC.
           //
           // iOS keeps no socket alive in the background, this build bundles no
@@ -1136,7 +1187,26 @@ class _SettingsTabState extends State<SettingsTab> {
           // message and it is not memory: a name or a language asked for here
           // applies to every answer, including the first one after a restart.
           const _SystemPromptField(),
+          // What failed on this phone, and the one thing that helps with each
+          // failure. A log nobody can find is a log that does not exist, so it
+          // sits beside the version rather than in the developer tab.
           const NexusSectionLabel('About'),
+          NexusRow(
+            key: kNexusErrorLogSettingsRow,
+            title: 'Error log',
+            subtitle: 'What failed here lately, and what to do about it',
+            leading: const NexusIconTile(Icons.report_problem_outlined),
+            trailing: const NexusChevron(),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (BuildContext _) => ErrorLogPage(
+                  log: FailureLog.instance,
+                  onOpenSettings: () =>
+                      DeviceCapabilities.current.openAppSettings(),
+                ),
+              ),
+            ),
+          ),
           NexusRow(
             title: kNexusCheckUpdatesRow,
             subtitle: _checkingUpdate
