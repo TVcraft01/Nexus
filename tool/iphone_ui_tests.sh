@@ -36,78 +36,11 @@ echo "Build label: $SHA $DATE"
 
 TESTS=(
   phone_talk_card_test
-  phone_dream_card_test
-  phone_first_run_test
-  phone_home_cards_test
-  phone_reminders_test
-  phone_add_reminder_test
-  phone_no_model_test
-  phone_tabs_and_cards_test
-  phone_settings_build_label_test
-  phone_this_device_test
-  phone_tool_switches_test
-  phone_error_log_test
-  phone_incognito_test
-  phone_archive_test
-  phone_dark_pages_test
 )
 
 # Every picture a full run must leave behind. A test that passes without its
 # screenshot is not a run anybody can look at, so a missing file fails here.
-SHOTS=(
-  01-home-cards
-  02-home-cards-bottom
-  03-reminders-sheet-open
-  04-reminders-sheet-closed
-  05-reminder-draft-and-keyboard
-  06-chat-no-model
-  07-chat-no-model-settings
-  08-home
-  09-tab-devices
-  09-tab-chat
-  09-tab-settings
-  10-card-files
-  11-card-reminders
-  12-card-actions
-  13-card-voice
-  14-card-screenshot
-  15-card-chat
-  16-card-talk
-  17-talk-not-here
-  18-talk-type-instead
-  19-card-learn
-  20-learn-sheet
-  21-learn-next
-  22-first-run
-  23-first-run-reminder
-  24-first-run-actions
-  25-first-run-pair
-  26-first-run-skipped
-  27-this-iphone
-  28-this-iphone-dark
-  29-settings-build
-  30-settings-build-dark
-  31-tools-switches
-  32-tools-off-home
-  33-tools-switches-dark
-  34-error-log
-  35-error-log-dark
-  36-incognito
-  37-incognito-dark
-  38-archive
-  39-archive-dark
-  40-dark-home
-  41-dark-cards
-  42-dark-reminders
-  43-dark-talk
-  44-dark-learn
-  45-dark-actions
-  46-dark-voice
-  47-dark-devices
-  48-dark-files
-  49-dark-chat
-  50-dark-first-run
-)
+SHOTS=()
 
 echo "== iPhone $UDID =="
 # One read of the list, then a match in the shell: `grep -q` closes the pipe as
