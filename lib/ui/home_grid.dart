@@ -788,6 +788,13 @@ class _HomeListState extends State<_HomeList> {
     physics: const BouncingScrollPhysics(
       parent: AlwaysScrollableScrollPhysics(),
     ),
+    // The grid is one child of this list, and a lazy list builds a child only
+    // when it reaches the viewport's cache. On a first run the start-here card
+    // fills the screen, so the grid sat past the default cache and was not
+    // built at all — a card the owner cannot reach without a scroll, and a
+    // phone test that looked for the first card and found nothing. Building
+    // two screens ahead is cheap for ten cards and makes the grid ready.
+    cacheExtent: 800,
     padding: const EdgeInsets.fromLTRB(
       NexusSpace.page,
       NexusSpace.xl,
