@@ -173,6 +173,7 @@ import 'mesh/file_transfer_service.dart'
         ReceivedFile,
         kFileTransferPort;
 import 'mesh/chat_sync_bridge.dart';
+import 'mesh/iroh_link.dart' show IrohLink;
 import 'mesh/mesh_lifecycle.dart' show MeshLifecycleObserver;
 import 'mesh/mesh_service.dart'
     show
