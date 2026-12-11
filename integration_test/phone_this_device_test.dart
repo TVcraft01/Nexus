@@ -25,6 +25,7 @@ import 'package:nexus/main_ui.dart'
         kNexusThisDeviceReminders,
         kNexusThisDeviceRow,
         kNexusThisDeviceScreen,
+        kNexusSettingsList,
         kNexusThisDeviceVoice;
 
 import 'phone_kit.dart';
@@ -39,7 +40,7 @@ Future<void> _scrollTo(
   Key key, {
   Finder? list,
 }) async {
-  final Finder target = list ?? find.byType(ListView).first;
+  final Finder target = list ?? find.byKey(kNexusSettingsList);
   for (int i = 0; i < 14; i++) {
     if (find.byKey(key).evaluate().isNotEmpty) {
       await settle(tester, frames: 3);
@@ -133,7 +134,7 @@ void main() {
     await _scrollTo(tester, kNexusDarkModeRow);
     await tester.tap(find.byKey(kNexusDarkModeRow));
     await settle(tester, frames: 10);
-    await tester.drag(find.byType(ListView).first, const Offset(0, 2600));
+    await tester.drag(find.byKey(kNexusSettingsList), const Offset(0, 2600));
     await settle(tester, frames: 4);
     await _scrollTo(tester, kNexusThisDeviceRow);
     await tester.tap(find.byKey(kNexusThisDeviceRow));
