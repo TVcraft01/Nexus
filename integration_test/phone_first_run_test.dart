@@ -96,13 +96,16 @@ void main() {
     await tester.ensureVisible(find.byKey(kNexusFirstRunPair));
     await tester.tap(find.byKey(kNexusFirstRunPair));
     await settle(tester);
+    // The sheet's own title, which is there whatever the device can scan or
+    // see: a QR button is a platform question, and this test is about the row
+    // reaching the sheet at all.
     await pumpUntil(
       tester,
-      find.text('Scan a QR code'),
+      find.text('Add device'),
       why: 'the pairing sheet from the first-run card',
     );
     await shot(binding, '25-first-run-pair');
-    Navigator.of(tester.element(find.text('Scan a QR code'))).pop();
+    Navigator.of(tester.element(find.text('Add device').first)).pop();
     await settle(tester);
 
     // 5. Skip takes the card away.
