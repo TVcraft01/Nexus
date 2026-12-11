@@ -15,6 +15,7 @@ import 'package:nexus/ui/error_log_page.dart'
         kNexusErrorLogClearConfirm,
         kNexusErrorLogEmpty,
         kNexusErrorLogPage,
+        nexusErrorLogActionKey,
         nexusErrorLogDetailKey,
         nexusErrorLogDetailToggleKey,
         nexusErrorLogRowKey;
@@ -64,6 +65,9 @@ void main() {
       ),
       findsOneWidget,
     );
+    // Every row ends in something that helps, whichever way it was opened.
+    expect(find.byKey(nexusErrorLogActionKey(0)), findsOneWidget);
+    expect(find.byKey(nexusErrorLogActionKey(1)), findsOneWidget);
     await shot(binding, '34-error-log');
 
     // 2. The detail is not on the face of the row; one tap shows it.
