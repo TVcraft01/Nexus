@@ -15,7 +15,6 @@ import 'package:nexus/core/speech.dart' show SpeechInput;
 import 'package:nexus/main_ui.dart'
     show
         kNexusBuildLabel,
-        kNexusDarkModeRow,
         kNexusThisDeviceClipboard,
         kNexusThisDeviceFiles,
         kNexusThisDeviceJobs,
@@ -25,57 +24,33 @@ import 'package:nexus/main_ui.dart'
         kNexusThisDeviceReminders,
         kNexusThisDeviceRow,
         kNexusThisDeviceScreen,
-        kNexusSettingsList,
         kNexusThisDeviceVoice;
 
 import 'phone_kit.dart';
 
-/// Scrolls [list] until [key] is on screen.
+/// Scrolls the page itself until [key] is on screen.
 ///
 /// The page's own list is named by its key, not by "the first ListView": the
 /// Settings list underneath a pushed page is still in the tree, and dragging it
 /// would scroll the screen nobody is looking at.
-Future<void> _scrollTo(
-  WidgetTester tester,
-  Key key, {
-  Finder? list,
-}) async {
-  final Finder target = list ?? find.byKey(kNexusSettingsList);
-  // From the top every time: a row may be above the current position.
-  await tester.drag(target, const Offset(0, 4000));
+Future<void> _scrollPage(WidgetTester tester, Key key) async {
+  final Finder page = find.byKey(kNexusThisDevicePage);
+  await tester.drag(page, const Offset(0, 4000));
   await settle(tester, frames: 4);
   await tester.dragUntilVisible(
     find.byKey(key),
-    target,
+    page,
     const Offset(0, -220),
     maxIteration: 40,
   );
   await settle(tester, frames: 3);
 }
 
-/// Leaves the app in light mode.
-///
-/// The appearance is a stored setting on the device, so a picture of this
-/// screen must not depend on which test ran before it.
-Future<void> _ensureLight(WidgetTester tester) async {
-  await tapTab(tester, 'Settings');
-  await settle(tester, frames: 6);
-  await _scrollTo(tester, kNexusDarkModeRow);
-  final Finder toggle = find.descendant(
-    of: find.byKey(kNexusDarkModeRow),
-    matching: find.byType(Switch),
-  );
-  if (toggle.evaluate().isNotEmpty && tester.widget<Switch>(toggle).value) {
-    await tester.tap(find.byKey(kNexusDarkModeRow));
-    await settle(tester, frames: 10);
-  }
-}
-
 /// Settings → This iPhone, the way a thumb gets there.
 Future<void> _openThisDevice(WidgetTester tester) async {
   await tapTab(tester, 'Settings');
   await settle(tester, frames: 6);
-  await _scrollTo(tester, kNexusThisDeviceRow);
+  await scrollSettingsTo(tester, kNexusThisDeviceRow);
   await tester.tap(find.byKey(kNexusThisDeviceRow));
   await settle(tester, frames: 10);
   expect(find.byKey(kNexusThisDevicePage), findsOneWidget);
@@ -89,7 +64,12 @@ void main() {
     WidgetTester tester,
   ) async {
     await launchNexus(tester);
-    await _ensureLight(tester);
+
+    // Light first, by the app's own switch, so the picture does not depend on
+    // what this device was left in.
+    await tapTab(tester, 'Settings');
+    await settle(tester, frames: 6);
+    await setDarkMode(tester, false);
     await _openThisDevice(tester);
 
     // 1. Every feature the first-run rows and the Talk card send people here
@@ -104,7 +84,7 @@ void main() {
       kNexusThisDevicePairing,
       kNexusThisDevicePc,
     ]) {
-      await _scrollTo(tester, row, list: find.byKey(kNexusThisDevicePage));
+      await _scrollPage(tester, row);
       expect(find.byKey(row), findsOneWidget, reason: 'no row for $row');
     }
 
@@ -116,11 +96,7 @@ void main() {
     expect(find.text('Needs an Android phone'), findsWidgets);
 
     // 3. The build label closes the page.
-    await _scrollTo(
-      tester,
-      kNexusBuildLabel,
-      list: find.byKey(kNexusThisDevicePage),
-    );
+    await _scrollPage(tester, kNexusBuildLabel);
     expect(find.text(buildLabel), findsOneWidget);
 
     // Back to the top for the picture: the page is read from its first row.
@@ -132,19 +108,15 @@ void main() {
     // too, or it is the same bug in a new place.
     await tester.pageBack();
     await settle(tester, frames: 8);
-    await _scrollTo(tester, kNexusDarkModeRow);
-    await tester.tap(find.byKey(kNexusDarkModeRow));
-    await settle(tester, frames: 10);
-    await _scrollTo(tester, kNexusThisDeviceRow);
-    await tester.tap(find.byKey(kNexusThisDeviceRow));
-    await settle(tester, frames: 10);
-    expect(find.byKey(kNexusThisDevicePage), findsOneWidget);
+    await setDarkMode(tester, true);
+    await _openThisDevice(tester);
     expect(find.byKey(kNexusThisDeviceVoice), findsOneWidget);
     await shot(binding, '28-this-iphone-dark');
 
-    // Leave the device in light, whatever runs next.
+    // Leave the device in light, following the phone, whatever runs next.
     await tester.pageBack();
     await settle(tester, frames: 8);
-    await _ensureLight(tester);
+    await setDarkMode(tester, false);
+    await followSystemAppearance(tester);
   });
 }

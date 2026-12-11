@@ -19,7 +19,13 @@ import 'package:integration_test/integration_test.dart';
 
 import 'package:nexus/main.dart' as app;
 import 'package:nexus/main_ui.dart'
-    show NexusTabBar, kNexusSplashFade, kNexusWelcomeSkip;
+    show
+        NexusTabBar,
+        kNexusDarkModeRow,
+        kNexusFollowSystemRow,
+        kNexusSettingsList,
+        kNexusSplashFade,
+        kNexusWelcomeSkip;
 import 'package:nexus/ui/home_grid.dart' show NexusHomeGrid;
 
 /// How many screenshots this run has handed to the driver.
@@ -160,6 +166,67 @@ Future<void> tapCard(WidgetTester tester, Key card) async {
   await settle(tester, frames: 3);
   await tester.tap(find.byKey(card));
   await settle(tester);
+}
+
+/// Scrolls Settings from the top until [key] is on screen.
+///
+/// From the top every time: the appearance rows are near the top and the
+/// version row is at the bottom, and a search that only scrolls down finds the
+/// one and never the other.
+Future<void> scrollSettingsTo(WidgetTester tester, Key key) async {
+  await tester.drag(find.byKey(kNexusSettingsList), const Offset(0, 4000));
+  await settle(tester, frames: 4);
+  await tester.dragUntilVisible(
+    find.byKey(key),
+    find.byKey(kNexusSettingsList),
+    const Offset(0, -220),
+    maxIteration: 40,
+  );
+  await settle(tester, frames: 3);
+}
+
+/// The switch inside one Settings row.
+bool _switchValue(WidgetTester tester, Key row) =>
+    tester
+        .widget<Switch>(
+          find
+              .descendant(of: find.byKey(row), matching: find.byType(Switch))
+              .first,
+        )
+        .value;
+
+/// Turns "use your device’s light or dark setting" off, so the dark switch is
+/// the one in charge. It is on by default, and while it is on the dark row is
+/// disabled on purpose — a tap there changes nothing.
+Future<void> _releaseSystemAppearance(WidgetTester tester) async {
+  await scrollSettingsTo(tester, kNexusFollowSystemRow);
+  if (!_switchValue(tester, kNexusFollowSystemRow)) return;
+  await tester.tap(find.byKey(kNexusFollowSystemRow));
+  await settle(tester, frames: 10);
+}
+
+/// Puts Settings into dark or light by its own controls, and checks the switch
+/// moved: a screenshot of an appearance that never changed proves nothing.
+Future<void> setDarkMode(WidgetTester tester, bool dark) async {
+  await _releaseSystemAppearance(tester);
+  await scrollSettingsTo(tester, kNexusDarkModeRow);
+  if (_switchValue(tester, kNexusDarkModeRow) != dark) {
+    await tester.tap(find.byKey(kNexusDarkModeRow));
+    await settle(tester, frames: 14);
+  }
+  expect(
+    _switchValue(tester, kNexusDarkModeRow),
+    dark,
+    reason: 'the appearance did not change to dark=$dark',
+  );
+}
+
+/// Hands the appearance back to the phone's own setting, where it started.
+Future<void> followSystemAppearance(WidgetTester tester) async {
+  await scrollSettingsTo(tester, kNexusFollowSystemRow);
+  if (_switchValue(tester, kNexusFollowSystemRow)) return;
+  await tester.tap(find.byKey(kNexusFollowSystemRow));
+  await settle(tester, frames: 10);
 }
 
 /// Saves one screenshot to the PC through the driver.

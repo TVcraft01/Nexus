@@ -16,6 +16,9 @@ part of '../main_ui.dart';
 /// Settings' own list, so a test scrolls this screen and not another.
 const Key kNexusSettingsList = Key('nexus-settings-list');
 
+/// The row that hands the appearance to the phone's own light/dark setting.
+const Key kNexusFollowSystemRow = Key('nexus-follow-system-row');
+
 const Key kNexusBrainProgress = Key('nexus-brain-progress');
 
 /// The same bar, for the vision model. Two downloads share one bar widget, and
@@ -620,6 +623,7 @@ class _SettingsTabState extends State<SettingsTab> {
         children: <Widget>[
           const NexusSectionLabel('Theme', first: true),
           NexusRow(
+            key: kNexusFollowSystemRow,
             title: 'Use your device’s light or dark setting',
             subtitle: 'On, Nexus matches your system. Off, you choose below.',
             leading: const NexusIconTile(Icons.brightness_auto_outlined),
