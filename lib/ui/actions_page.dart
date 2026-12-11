@@ -162,6 +162,18 @@ class _ActionsPageState extends State<ActionsPage> {
           const SizedBox(height: NexusSpace.lg),
           if (widget.run == null)
             _note(palette, kNexusNoRunnerText)
+          // A device whose catalogue is empty is not a device still loading:
+          // the page says so in one line instead of showing an introduction
+          // above nothing. The iPhone has no job in the catalogue yet, which
+          // is what this gap used to hide.
+          else if (groups.isEmpty)
+            _note(
+              palette,
+              _platform == 'ios'
+                  ? 'No job in this build runs on this iPhone yet. Everything '
+                        'else on Home still works.'
+                  : 'No job in this build runs on this device yet.',
+            )
           else
             for (final (ActionJob job, List<JobAction> actions) in groups) ...[
               _heading(palette, job.label),

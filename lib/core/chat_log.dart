@@ -32,6 +32,7 @@ import 'package:path_provider/path_provider.dart'
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'thought.dart' show NexusThoughtSplit, splitNexusThought;
+import 'frame_safe_notify.dart';
 
 /// What a stored answer is replaced with when it is one of the old
 /// key-value hallucinations.
@@ -922,7 +923,7 @@ class ChatLog extends ChangeNotifier {
         ? active
         : (cleaned.isEmpty ? null : cleaned.first.id);
     if (migrated || scrubbed || _activeId != active) _persistSessions();
-    notifyListeners();
+    notifySafely(notifyListeners);
   }
 
   /// Replaces the open conversation with [entries] — the thread, as the screen
@@ -945,7 +946,7 @@ class ChatLog extends ChangeNotifier {
         entries: List<ChatEntry>.of(entries),
         updatedAt: now,
       );
-    notifyListeners();
+    notifySafely(notifyListeners);
     _persist();
   }
 
@@ -955,14 +956,14 @@ class ChatLog extends ChangeNotifier {
     final ChatSession? current = activeSession;
     if (current != null && current.entries.isEmpty) {
       _activeId = current.id;
-      notifyListeners();
+      notifySafely(notifyListeners);
       _persistSessions();
       return;
     }
     final ChatSession session = _newSession();
     _sessions = <ChatSession>[..._sessions, session];
     _activeId = session.id;
-    notifyListeners();
+    notifySafely(notifyListeners);
     _persistSessions();
   }
 
@@ -976,7 +977,7 @@ class ChatLog extends ChangeNotifier {
     if (index < 0) return;
     _sessions = List<ChatSession>.of(_sessions)
       ..[index] = _sessions[index].copyWith(customTitle: cleaned);
-    notifyListeners();
+    notifySafely(notifyListeners);
     _persistSessions();
   }
 
@@ -986,7 +987,7 @@ class ChatLog extends ChangeNotifier {
     if (index < 0) return;
     _sessions = List<ChatSession>.of(_sessions)
       ..[index] = _sessions[index].copyWith(pinned: !_sessions[index].pinned);
-    notifyListeners();
+    notifySafely(notifyListeners);
     _persistSessions();
   }
 
@@ -996,7 +997,7 @@ class ChatLog extends ChangeNotifier {
     if (!_sessions.any((ChatSession session) => session.id == id)) return;
     if (_activeId == id) return;
     _activeId = id;
-    notifyListeners();
+    notifySafely(notifyListeners);
     _persistSessions();
   }
 
@@ -1016,7 +1017,7 @@ class ChatLog extends ChangeNotifier {
         entries: const <ChatEntry>[],
         updatedAt: DateTime.now(),
       );
-    notifyListeners();
+    notifySafely(notifyListeners);
     _persist();
   }
 
@@ -1050,7 +1051,7 @@ class ChatLog extends ChangeNotifier {
         _activeId = _sessions.first.id;
       }
     }
-    notifyListeners();
+    notifySafely(notifyListeners);
     _persistSessions();
   }
 
@@ -1061,7 +1062,7 @@ class ChatLog extends ChangeNotifier {
     _activeId = null;
     _sessions = <ChatSession>[_newSession()];
     _activeId = _sessions.first.id;
-    notifyListeners();
+    notifySafely(notifyListeners);
     if (_sessionsStore != null) {
       try {
         await _sessionsStore.wipeSessions();

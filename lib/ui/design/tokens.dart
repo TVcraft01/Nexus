@@ -164,9 +164,16 @@ class NexusPalette extends ThemeExtension<NexusPalette> {
     scrim: _Light.scrim,
   );
 
-  /// The palette for the current theme.
-  static NexusPalette of(BuildContext context) =>
-      Theme.of(context).extension<NexusPalette>() ?? dark;
+  /// The palette for the theme in [context].
+  ///
+  /// The fallback is the brightness's own set, never always dark: a theme that
+  /// forgot to register the extension should look like the theme it belongs to,
+  /// not like a dark card with the light theme's ink on it.
+  static NexusPalette of(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    return theme.extension<NexusPalette>() ??
+        (theme.brightness == Brightness.dark ? dark : light);
+  }
 
   /// A tint of [accent] at [alpha] — the fill behind "this is Nexus" states.
   Color accentTint([double alpha = 0.12]) => accent.withValues(alpha: alpha);
