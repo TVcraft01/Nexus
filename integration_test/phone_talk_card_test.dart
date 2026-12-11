@@ -36,18 +36,19 @@ void main() {
     await launchNexus(tester);
     expect(tester.takeException(), isNull);
 
-    // 1. First in the order, and above the fold on a 375 x 667 screen.
+    // 1. First in the order — first in the first row, left of Files — and high
+    //    enough on a 375 x 667 screen to be seen without a scroll.
     final Rect talk = tester.getRect(find.byKey(kNexusTileTalk));
     final Rect files = tester.getRect(find.byKey(kNexusTileFiles));
     expect(
-      talk.top,
-      lessThan(files.top),
-      reason: 'the Talk card is not above the Files card',
+      talk.left,
+      lessThan(files.left),
+      reason: 'the Talk card is not the first card of its row',
     );
     expect(
-      talk.left,
-      lessThanOrEqualTo(files.left),
-      reason: 'the Talk card is not in the first column',
+      talk.top,
+      closeTo(files.top, 1),
+      reason: 'the Talk card is not in the first row with Files',
     );
     expect(
       talk.top,
