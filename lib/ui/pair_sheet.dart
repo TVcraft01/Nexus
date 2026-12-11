@@ -164,9 +164,6 @@ class _PairSheetState extends State<_PairSheet> {
   /// 2 = pair over cable.
   int _tab = -1;
 
-  /// Whether "More ways to connect" is open.
-  bool _moreWays = false;
-
   late PairingSession _session;
   late final TextEditingController _codeController;
   late final TextEditingController _addressController;
@@ -446,11 +443,10 @@ class _PairSheetState extends State<_PairSheet> {
                   ],
                 ),
               ),
-              IconButton(
-                onPressed: () => Navigator.pop(context),
-                tooltip: 'Close',
-                icon: const Icon(Icons.close_rounded),
-              ),
+              // No close button here: the sheet chrome draws one in the
+              // corner for every sheet (`_SheetWithClose`), and a second X on
+              // this header read as two ways out, one of which sat in the
+              // route's drag band and did nothing.
             ],
           ),
           const SizedBox(height: 6),
@@ -546,33 +542,19 @@ class _PairSheetState extends State<_PairSheet> {
         const SizedBox(height: NexusSpace.lg),
         Divider(color: palette.separator, height: 1),
         const SizedBox(height: NexusSpace.sm),
-        // Progressive disclosure: every transport is here, none of them is in
-        // the way of the two that matter.
-        NexusPressable(
-          onTap: () => setState(() => _moreWays = !_moreWays),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: NexusSpace.md),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    'More ways to connect',
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                ),
-                Icon(
-                  _moreWays
-                      ? Icons.expand_less_rounded
-                      : Icons.expand_more_rounded,
-                  color: palette.textTertiary,
-                ),
-              ],
-            ),
+        // Every transport is listed, not hidden behind a disclosure: on a
+        // fresh install the switch above is the only thing to do, and a page
+        // with one row and a chevron under it read as an empty screen. These
+        // are the ways in, so they are on the page.
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: NexusSpace.md),
+          child: Text(
+            'More ways to connect',
+            style: Theme.of(context).textTheme.titleMedium,
           ),
         ),
-        if (_moreWays) ...[
-          NexusGroup(
-            children: [
+        NexusGroup(
+          children: [
               NexusRow(
                 title: 'Enter a code from the other device',
                 minHeight: NexusSize.rowCompact,
@@ -626,7 +608,6 @@ class _PairSheetState extends State<_PairSheet> {
             ],
           ),
           const SizedBox(height: NexusSpace.md),
-        ],
       ],
     );
   }

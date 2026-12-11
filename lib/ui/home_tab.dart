@@ -19,7 +19,13 @@ class HomeTab extends StatefulWidget {
     this.onOpenSettings,
     this.onGoHome,
     this.store,
+    this.mesh,
   });
+
+  /// The mesh, for the one answer Chat gives itself that is about other
+  /// devices: a fetch with nothing paired has nothing to fetch from, and that
+  /// is a fact this screen can state without a model.
+  final MeshService? mesh;
 
   /// Back to the grid, from Chat's own top bar. Null in a test that pumps this
   /// tab alone, where there is no grid to go back to.
@@ -1072,6 +1078,22 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // prose that asks nothing. The answer arrives on the next send and is read
     // as the other half of this sentence.
     final InterpretResult half = _commands.interpret(read);
+    // "Get report.pdf from my PC" on an install with nothing paired is a
+    // command with one true answer, and a fresh install has no model to ask.
+    // Say it here: the same sentence the command service uses, at once.
+    if (half.outcome == InterpretOutcome.matched &&
+        half.command?.action == AgentActions.fileFetch &&
+        (widget.mesh?.pairedDevices.isEmpty ?? true)) {
+      final String name =
+          (half.command!.arguments['filename'] as String? ?? '').trim();
+      _sayLocally(
+        'No device is paired yet, so there is nothing to get "$name" from. '
+        'Pair a device in Devices, then ask again.',
+        _thread.length - 1,
+        spoken: spoken,
+      );
+      return;
+    }
     // What Nexus can do is the capability registry's answer, not the model's.
     // Asked on this PC, the 1B listed a flashlight, Bluetooth and a volume
     // control — things a Linux desktop has no executor for — because the
