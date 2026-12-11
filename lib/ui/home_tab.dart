@@ -3658,6 +3658,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
             children: <Widget>[
               if (!cramped)
                 _HomeHeader(
+                  brain: _brain,
                   onMenu: widget.wide
                       ? null
                       : () => _homeScaffold.currentState?.openDrawer(),
@@ -4371,11 +4372,16 @@ class _IncognitoBanner extends StatelessWidget {
 /// like another way to attach a file. The top-right corner is where a phone puts
 /// a mode, and the speaker glyph says which mode without a label.
 class _HomeHeader extends StatelessWidget {
-  const _HomeHeader({required this.onMenu});
+  const _HomeHeader({required this.onMenu, this.brain});
 
   /// Opens the conversation drawer. Null in the wide layout, where the history
   /// is a permanent column and there is no drawer to open.
   final VoidCallback? onMenu;
+
+  /// Where answers come from, as the page last read it. The chip beside the
+  /// wordmark is drawn from this: no source means nothing can answer, and the
+  /// chip has nothing true to say.
+  final AiStatus? brain;
 
   @override
   Widget build(BuildContext context) {
@@ -4400,8 +4406,13 @@ class _HomeHeader extends StatelessWidget {
           // its own intrinsic width and the speaker stays pinned right.
           // Flexible, not fixed: at 360 px and 200 % text the chip's own
           // label is wider than the header has left, and a Spacer after a
-          // fixed child is what overflowed by 158 px.
-          const Flexible(child: _HiveChip()),
+          // fixed child is what overflowed by 158 px. The chip itself draws
+          // nothing until something can answer.
+          Flexible(
+            child: _HiveChip(
+              brainReady: brain != null && brain!.source != AiSource.none,
+            ),
+          ),
           const Spacer(),
           const _IncognitoButton(),
           const _SpeakRepliesButton(),
@@ -4419,11 +4430,23 @@ class _HomeHeader extends StatelessWidget {
 /// the user changing a setting — and the router's [HiveRouter.compute] is the
 /// one source for both the chip and the route itself.
 class _HiveChip extends StatelessWidget {
-  const _HiveChip();
+  const _HiveChip({required this.brainReady});
+
+  /// Whether anything can answer at all — a model on this phone, or a PC.
+  ///
+  /// False while the empty screen below says "Chat needs a model": a chip
+  /// that reads "Phone" over that sentence is two answers to one question,
+  /// and the chip is the one the user sees first.
+  final bool brainReady;
 
   @override
   Widget build(BuildContext context) {
+    if (!brainReady) return const SizedBox.shrink();
     final c = context.ui;
+    // The chip's word, or the glyph alone. "On-De…" was a word cut in half:
+    // the label is one short word, and at large text the icon says it alone
+    // rather than the pill cutting a letter off.
+    final bool labelFits = MediaQuery.textScalerOf(context).scale(11.5) <= 16;
     return ValueListenableBuilder<HiveCompute>(
       valueListenable: HiveRouter.compute,
       builder: (BuildContext context, HiveCompute compute, Widget? _) {
@@ -4443,33 +4466,38 @@ class _HiveChip extends StatelessWidget {
                   ? Border.all(color: c.accent.withValues(alpha: 0.3))
                   : null,
             ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Icon(
-                  pc ? Icons.computer_rounded : Icons.smartphone_rounded,
-                  size: 13,
-                  color: ink,
-                ),
-                const SizedBox(width: 5),
-                // Flexible: the chip can be given less room than its label
-                // needs (a 360 px header at 200 % text), and a fixed Text in a
-                // min-size Row then overflows instead of ellipsising.
-                Flexible(
-                  child: Text(
-                    pc ? 'PC Compute' : 'On-Device',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    softWrap: false,
-                    style: NexusType.rowMeta(c).copyWith(
-                      fontSize: 11.5,
-                      height: 1.1,
-                      color: ink,
-                      fontWeight: pc ? FontWeight.w600 : FontWeight.w400,
-                    ),
+            // The pill never cuts its word. If the header has less room than
+            // the label needs, the whole pill is drawn smaller instead of
+            // "Phone" losing a letter to an ellipsis.
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Icon(
+                    pc ? Icons.computer_rounded : Icons.smartphone_rounded,
+                    size: 13,
+                    color: ink,
                   ),
-                ),
-              ],
+                  if (labelFits) ...<Widget>[
+                    const SizedBox(width: 5),
+                    // One short word, and never an ellipsis: the pill holds
+                    // what it says. At large text the glyph carries the
+                    // meaning and the tooltip still has the sentence.
+                    Text(
+                      pc ? 'PC' : 'Phone',
+                      maxLines: 1,
+                      softWrap: false,
+                      style: NexusType.rowMeta(c).copyWith(
+                        fontSize: 11.5,
+                        height: 1.1,
+                        color: ink,
+                        fontWeight: pc ? FontWeight.w600 : FontWeight.w400,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
             ),
           ),
         );

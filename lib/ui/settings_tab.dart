@@ -323,9 +323,13 @@ class _SettingsTabState extends State<SettingsTab> {
   Future<void> _setTool(ToolKind tool, bool value) async {
     final MeshService? mesh = widget.mesh;
     if (mesh == null) return;
-    await ToolSwitches.of(mesh.store).set(tool, value);
+    // The flag first, the frame second, the disk third: the worker reads the
+    // same flag, and a switch that waits for a file write before it moves looks
+    // like a control that missed the tap.
+    ToolSwitches.infoFor(tool).write(mesh.store, value);
     widget.onToolsChanged?.call();
     if (mounted) setState(() {});
+    await mesh.store.save();
   }
 
   /// The glyph for one tool. One place, so the switch row and the error log
@@ -545,15 +549,6 @@ class _SettingsTabState extends State<SettingsTab> {
   /// one send per tap, and the row shows that it is working.
   bool _sendingClip = false;
 
-  /// Turns clipboard sync on or off. The mesh reads the flag per copy, so this
-  /// is the whole change — no restart, and the next copy is the one affected.
-  Future<void> _setClipboardSync(bool value) async {
-    final MeshService? mesh = widget.mesh;
-    if (mesh == null || mesh.store.clipboardSync == value) return;
-    setState(() => mesh.store.clipboardSync = value);
-    unawaited(mesh.store.save());
-  }
-
   /// Sends what is on this device's clipboard now, and says what happened.
   ///
   /// Reading and sending are one action: a text this screen never read is a
@@ -645,6 +640,11 @@ class _SettingsTabState extends State<SettingsTab> {
     final c = context.ui;
     return NexusTabBody(
       title: 'Settings',
+      // A page with a title and no line under it read as a page that had lost
+      // its subtitle; and the last line of the System prompt note, cut by the
+      // page edge while scrolling, landed exactly where a subtitle goes and was
+      // read as a broken string.
+      subtitle: 'This device, and how Nexus behaves.',
       child: ListView(
         // Named, because a test that scrolls "the first ListView" can scroll a
         // page underneath this one — the shell keeps its tabs alive.
@@ -654,7 +654,7 @@ class _SettingsTabState extends State<SettingsTab> {
           NexusLayout.gutter,
           0,
           NexusLayout.gutter,
-          28,
+          48,
         ),
         children: <Widget>[
           const NexusSectionLabel('Theme', first: true),
@@ -741,20 +741,32 @@ class _SettingsTabState extends State<SettingsTab> {
           if (widget.mesh != null) ...<Widget>[
             const NexusSectionLabel('Tools'),
             for (final ToolSwitch tool in ToolSwitches.all())
-              NexusRow(
-                key: nexusToolSwitchKey(tool.tool),
-                title: tool.title,
-                subtitle: tool.line,
-                leading: NexusIconTile(_toolIcon(tool.tool)),
-                trailing: Switch(
-                  value: tool.read(widget.mesh!.store),
-                  onChanged: (bool value) =>
-                      unawaited(_setTool(tool.tool, value)),
-                ),
-                // The whole row is the control, as it is for every other
-                // switch on this screen.
-                onTap: () => unawaited(
-                  _setTool(tool.tool, !tool.read(widget.mesh!.store)),
+              KeyedSubtree(
+                // The clipboard switch used to have its own row under a
+                // Clipboard heading, so the same flag had two switches with
+                // two different names. It lives here with the other five now;
+                // this key stays on it for the shell's own checks.
+                key: tool.tool == ToolKind.clipboard
+                    ? kNexusClipboardSyncToggle
+                    : null,
+                child: NexusRow(
+                  key: nexusToolSwitchKey(tool.tool),
+                  title: tool.title,
+                  // The line follows the switch: a row that said "Off: no
+                  // reminder rings" under a switch that was on told the owner
+                  // the opposite of what he could see.
+                  subtitle: tool.line(tool.read(widget.mesh!.store)),
+                  leading: NexusIconTile(_toolIcon(tool.tool)),
+                  trailing: Switch(
+                    value: tool.read(widget.mesh!.store),
+                    onChanged: (bool value) =>
+                        unawaited(_setTool(tool.tool, value)),
+                  ),
+                  // The whole row is the control, as it is for every other
+                  // switch on this screen.
+                  onTap: () => unawaited(
+                    _setTool(tool.tool, !tool.read(widget.mesh!.store)),
+                  ),
                 ),
               ),
           ],
@@ -841,26 +853,11 @@ class _SettingsTabState extends State<SettingsTab> {
           // the row that switches it, not on a page behind it. The second row
           // is the deliberate version of the same wire: one copy, now, without
           // waiting for the user to press Ctrl+C again.
+          // The switch itself is in Tools with the other five, so this section
+          // holds only the deliberate send: cutting a row the user can see in
+          // two places was a second answer to one question.
           if (widget.mesh != null) ...<Widget>[
             const NexusSectionLabel('Clipboard'),
-            NexusRow(
-              key: kNexusClipboardSyncToggle,
-              title: 'Clipboard sync',
-              subtitle:
-                  'Send what you copy to paired devices — off until you turn '
-                  'it on',
-              leading: const NexusIconTile(Icons.sync_rounded),
-              trailing: Switch.adaptive(
-                value: widget.mesh!.store.clipboardSync,
-                onChanged: (bool value) => unawaited(_setClipboardSync(value)),
-              ),
-              // The whole row is the control, as it is for the appearance
-              // switches above: a thumb that lands on the label is asking for
-              // the same thing.
-              onTap: () => unawaited(
-                _setClipboardSync(!widget.mesh!.store.clipboardSync),
-              ),
-            ),
             NexusRow(
               key: kNexusSendClipboard,
               title: 'Send this clipboard',
@@ -1271,8 +1268,9 @@ class _SettingsTabState extends State<SettingsTab> {
           NexusRow(
             key: const ValueKey<String>('app-version-row'),
             title: 'Version',
-            subtitle:
-                'Nexus $appVersion — on-device answers, no account, no cloud',
+            // The number is on the right, once: the subtitle used to say
+            // "Nexus 1.0.1" directly beside the value 1.0.1.
+            subtitle: 'On-device answers, no account, no cloud',
             leading: const NexusIconTile(Icons.info_outline_rounded),
             trailing: Text(appVersion, style: NexusType.rowMeta(c)),
             onTap: _versionTapped,
@@ -1397,9 +1395,12 @@ class _SystemPromptFieldState extends State<_SystemPromptField> {
           // "answer in French", and a field that promises more than the model
           // can do is a field the user blames themselves for. The example is
           // deliberately a short fact rather than an instruction.
+          // One sentence, because it is read in passing under a field the user
+          // is already filling in. The old note was three lines of small grey
+          // text ending in a bracketed example; its last line was the fragment
+          // that looked like a broken string when the page was scrolled.
           Text(
-            'Note: Small on-device models may ignore complex instructions. '
-            'For best results, keep it brief (e.g., \'My name is TVCraft\').',
+            'Short facts work best. A small model may ignore long instructions.',
             key: const Key('nexus-system-prompt-note'),
             style: NexusType.rowMeta(c).copyWith(height: 1.45),
           ),

@@ -258,9 +258,9 @@ void main() {
       );
       expect(toggle, findsOneWidget);
       expect(
-        find.textContaining('off until you turn it on'),
+        find.textContaining('Off. Nothing you copy leaves this phone.'),
         findsOneWidget,
-        reason: 'the row says what off means',
+        reason: 'the row says what off means, in the state the switch is in',
       );
       expect(tester.widget<Switch>(toggle).value, isFalse);
 

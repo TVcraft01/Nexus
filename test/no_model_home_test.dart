@@ -22,7 +22,7 @@ import 'package:nexus/core/paired_devices.dart'
 import 'package:nexus/core/screen_capture.dart'
     show ScreenCapture, ScreenCaptureResult;
 import 'package:nexus/core/store.dart';
-import 'package:nexus/main_ui.dart' show NexusUiApp;
+import 'package:nexus/main_ui.dart' show NexusUiApp, kNexusSheetClose;
 import 'package:nexus/mesh/mesh_service.dart' hide PairedDevice;
 import 'package:nexus/ui/home_grid.dart';
 import 'package:nexus/ui/theme.dart';
@@ -202,11 +202,11 @@ void main() {
     await _pumpGrid(tester, opened: <String>[], mesh: mesh);
 
     await _tapTile(tester, kNexusTileReminders);
-    expect(find.byKey(kNexusCloseReminders), findsOneWidget);
-    await tester.tap(find.byKey(kNexusCloseReminders));
+    expect(find.byKey(kNexusSheetClose), findsOneWidget);
+    await tester.tap(find.byKey(kNexusSheetClose));
     await tester.pumpAndSettle();
     expect(
-      find.byKey(kNexusCloseReminders),
+      find.byKey(kNexusSheetClose),
       findsNothing,
       reason: 'the sheet must never be a screen the user cannot leave',
     );

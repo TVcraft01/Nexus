@@ -186,6 +186,10 @@ import 'mesh/mesh_service.dart'
 // reads an old answer; this export keeps every existing importer of the shell
 // (tests included) compiling without a second name for the same thing.
 export 'core/thought.dart' show NexusThoughtSplit, splitNexusThought;
+
+// The close control every sheet now carries, so a test (and any screen) can
+// name the one way out instead of the way one sheet used to have.
+export 'ui/components/nexus_ui.dart' show kNexusSheetClose;
 import 'mesh/nearby.dart' show NearbyDevices;
 import 'core/version.dart';
 import 'ui/artifact_page.dart';
@@ -954,9 +958,22 @@ abstract final class NexusTheme {
       // to its own dark set when the extension is missing. Registering only one
       // of them is how a light theme ended up drawing dark cards with dark
       // text on them: the ground and the words came from different palettes.
+      //
+      // The legacy palette carries the accent too. It used to keep its own
+      // system blue, so every screen that read `NexusPalette.accent` — the
+      // error log's Clear, the pairing sheet's first button, the Home cards,
+      // the archive rows — painted iOS blue inside a purple app while the rest
+      // of the shell painted the accent the owner chose. One accent now.
       extensions: <ThemeExtension<dynamic>>[
         c,
-        brightness == Brightness.dark ? NexusPalette.dark : NexusPalette.light,
+        (brightness == Brightness.dark
+                ? NexusPalette.dark
+                : NexusPalette.light)
+            .copyWith(
+              accent: c.accent,
+              accentStrong: c.accent,
+              onAccent: c.onAccent,
+            ),
       ],
       appBarTheme: AppBarTheme(
         backgroundColor: c.background,
@@ -974,18 +991,26 @@ abstract final class NexusTheme {
         selectionColor: c.accent.withValues(alpha: 0.18),
         selectionHandleColor: c.accent,
       ),
+      // Off is a state, not an absence. In dark mode the old pair — a surface
+      // thumb on a raised track with a hairline rim — was three near-blacks
+      // stacked, and a switch that is off read as a hole. Off now takes the
+      // muted ink for its thumb and a rim that is lighter than the track.
       switchTheme: SwitchThemeData(
         thumbColor: WidgetStateProperty.resolveWith(
-          (states) =>
-              states.contains(WidgetState.selected) ? c.onAccent : c.surface,
+          (states) => states.contains(WidgetState.selected)
+              ? c.onAccent
+              : (brightness == Brightness.dark ? c.textMuted : c.surface),
         ),
         trackColor: WidgetStateProperty.resolveWith(
           (states) =>
               states.contains(WidgetState.selected) ? c.accent : c.raised,
         ),
         trackOutlineColor: WidgetStateProperty.resolveWith(
-          (states) =>
-              states.contains(WidgetState.selected) ? c.accent : c.hairline,
+          (states) => states.contains(WidgetState.selected)
+              ? c.accent
+              : (brightness == Brightness.dark
+                    ? c.textMuted.withValues(alpha: 0.55)
+                    : c.hairline),
         ),
       ),
       popupMenuTheme: PopupMenuThemeData(
@@ -2573,6 +2598,10 @@ class _NexusShellState extends State<NexusShell> {
   }
 
   void _select(int index) {
+    // A notice belongs to the screen that raised it. The Screenshot card's
+    // sentence is about Home; it used to stay on screen after the user moved to
+    // Chat and cover the field he was about to type in.
+    ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
     // A visit is also a fresh reading: the PC's Ollama coming up after the app
     // started is the case this catches, and the moment to ask is the moment the
     // user looks at the rows that answer it.
@@ -3504,13 +3533,86 @@ class NexusTabBody extends StatelessWidget {
               Expanded(
                 child: Align(
                   alignment: Alignment.topCenter,
-                  child: SizedBox(width: width, child: child),
+                  child: SizedBox(
+                    width: width,
+                    child: _ScrolledTop(child: child),
+                  ),
                 ),
               ),
             ],
           );
         },
       ),
+    );
+  }
+}
+
+/// The list under a fixed title block, with a short wash at its top edge once
+/// it has been scrolled.
+///
+/// The content is clipped by the bottom of the title block, so a line that is
+/// halfway out shows its shaved letter tops directly under the page title. On
+/// Settings that line was the last line of the System prompt note, and it read
+/// as a broken word under "Settings" rather than as content leaving the page.
+/// The wash is the page colour at the edge, so a cut line fades into the page
+/// instead of ending in a straight cut. At rest nothing is drawn, which keeps
+/// the first row of a fresh page untouched.
+class _ScrolledTop extends StatefulWidget {
+  const _ScrolledTop({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_ScrolledTop> createState() => _ScrolledTopState();
+}
+
+class _ScrolledTopState extends State<_ScrolledTop> {
+  bool _scrolled = false;
+
+  bool _onScroll(ScrollNotification notification) {
+    final bool scrolled = notification.metrics.pixels > 0.5;
+    if (scrolled == _scrolled) return false;
+    // Dispatched while the position updates, which can be inside layout: the
+    // state change waits for the frame.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) setState(() => _scrolled = scrolled);
+    });
+    return false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.ui;
+    return Stack(
+      children: <Widget>[
+        Positioned.fill(
+          child: NotificationListener<ScrollNotification>(
+            onNotification: _onScroll,
+            child: widget.child,
+          ),
+        ),
+        if (_scrolled)
+          Positioned(
+            left: 0,
+            right: 0,
+            top: 0,
+            height: 12,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: <Color>[
+                      c.background,
+                      c.background.withValues(alpha: 0),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }
@@ -4037,7 +4139,7 @@ class _AccentRow extends StatelessWidget {
                         ),
                         const SizedBox(height: 3),
                         Text(
-                          '${selected.label} · choose accent color',
+                          '${selected.label} · tap to change',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: NexusType.rowMeta(c),
@@ -7308,6 +7410,13 @@ class _DevicesTabState extends State<DevicesTab> {
         if (!known.contains(device.id)) device,
     ];
     final MeshService? mesh = widget.mesh;
+    // One truth for the whole screen. With pairing off the list used to say
+    // "no device can pair with this one" and then offer a +, a "Pair a device"
+    // row and a Discover button that all tried to pair. The switch owns the
+    // state; every control below it follows.
+    // No mesh at all is a build with nothing to pair with (and a widget test
+    // on its own): there is no state to follow, so nothing is gated.
+    final bool pairingOn = mesh == null || mesh.store.pairingEnabled;
     return NexusTabBody(
       title: 'Devices',
       subtitle: 'Paired directly, over your own network.',
@@ -7316,9 +7425,14 @@ class _DevicesTabState extends State<DevicesTab> {
       // of the list to find. Both open the same sheet.
       trailing: IconButton(
         key: kNexusAddDevice,
-        tooltip: kNexusAddDeviceLabel,
-        onPressed: () =>
-            unawaited(showDevicePairingSheet(context, mesh: widget.mesh)),
+        tooltip: pairingOn
+            ? kNexusAddDeviceLabel
+            : 'Turn on Mesh pairing below to add a device',
+        onPressed: pairingOn
+            ? () => unawaited(
+                showDevicePairingSheet(context, mesh: widget.mesh),
+              )
+            : null,
         icon: const Icon(Icons.add_rounded),
         color: c.accent,
       ),
@@ -7354,8 +7468,10 @@ class _DevicesTabState extends State<DevicesTab> {
               onForget: row.device.isThisDevice
                   ? null
                   : () => unawaited(_forget(row.device)),
-              onPairAgain: () =>
-                  unawaited(showDevicePairingSheet(context, mesh: mesh)),
+              onPairAgain: pairingOn
+                  ? () =>
+                        unawaited(showDevicePairingSheet(context, mesh: mesh))
+                  : null,
             ),
             const SizedBox(height: 10),
           ],
@@ -7373,8 +7489,7 @@ class _DevicesTabState extends State<DevicesTab> {
               title: 'Mesh pairing',
               subtitle: mesh.store.pairingEnabled
                   ? 'Other devices can pair with this one from its code.'
-                  : 'Off — no device can pair with this one until you turn '
-                        'this on.',
+                  : 'Off. Nothing new can pair with this phone.',
               leading: const NexusIconTile(Icons.link_rounded),
               trailing: Switch.adaptive(
                 value: mesh.store.pairingEnabled,
@@ -7416,17 +7531,23 @@ class _DevicesTabState extends State<DevicesTab> {
             ),
           ),
           NexusRow(
+            key: kNexusPairTitleRow,
             title: kNexusPairTitle,
-            subtitle: 'Show your code, or scan one from another device',
+            subtitle: pairingOn
+                ? 'Show your code, or scan one from another device'
+                : 'Turn Mesh pairing on above, then pair from here.',
             leading: const NexusIconTile(Icons.add_rounded),
-            accentTitle: true,
-            onTap: () =>
-                unawaited(showDevicePairingSheet(context, mesh: widget.mesh)),
+            accentTitle: pairingOn,
+            onTap: pairingOn
+                ? () => unawaited(
+                    showDevicePairingSheet(context, mesh: widget.mesh),
+                  )
+                : null,
           ),
           const SizedBox(height: 14),
           OutlinedButton.icon(
             key: kNexusDiscoverNearby,
-            onPressed: _discovering ? null : _discoverNearby,
+            onPressed: !pairingOn || _discovering ? null : _discoverNearby,
             icon: _discovering
                 ? const SizedBox(
                     width: 16,
@@ -8226,6 +8347,9 @@ String nexusPairRefusal(String raw) {
 
 /// The title on the sheet, the QR page and the scanner.
 const String kNexusPairTitle = 'Pair a device';
+
+/// The Devices row that opens that sheet, as opposed to the sheet it opens.
+const Key kNexusPairTitleRow = Key('nexus-pair-title-row');
 
 /// The Settings row that opens the pre-approval sheet.
 ///

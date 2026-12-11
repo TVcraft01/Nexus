@@ -2384,7 +2384,7 @@ void main() {
     await openTab(tester, 'Settings', 3);
 
     expect(find.text('Accent colour'), findsOneWidget);
-    expect(find.textContaining('choose accent color'), findsOneWidget);
+    expect(find.textContaining('tap to change'), findsOneWidget);
     expect(
       tabIconColor(tester, Icons.settings_rounded),
       NexusAccent.purple.light,
@@ -2640,8 +2640,7 @@ void main() {
     // complex instruction, so the note says to keep it brief.
     expect(
       find.text(
-        'Note: Small on-device models may ignore complex instructions. '
-        'For best results, keep it brief (e.g., \'My name is TVCraft\').',
+        'Short facts work best. A small model may ignore long instructions.',
       ),
       findsOneWidget,
     );

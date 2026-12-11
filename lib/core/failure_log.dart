@@ -263,8 +263,9 @@ class FailureLog extends ChangeNotifier {
       ]);
 }
 
-/// "14:32 today", "14:32 yesterday", "14:32 on 9 Dec" — short enough for a row
-/// and precise enough to place a failure in a session.
+/// "Today, 14:32", "Yesterday, 18:20", "9 Dec, 14:32" — short enough for a row
+/// and precise enough to place a failure in a session. The day comes first
+/// because that is how a person says it; "14:32 today" read as a typo.
 String errorLogWhen(DateTime time, {DateTime? now}) {
   final DateTime today = now ?? DateTime.now();
   final DateTime day = DateTime(time.year, time.month, time.day);
@@ -273,8 +274,8 @@ String errorLogWhen(DateTime time, {DateTime? now}) {
   final String clock =
       '${time.hour.toString().padLeft(2, '0')}:'
       '${time.minute.toString().padLeft(2, '0')}';
-  if (days == 0) return '$clock today';
-  if (days == 1) return '$clock yesterday';
+  if (days == 0) return 'Today, $clock';
+  if (days == 1) return 'Yesterday, $clock';
   const List<String> months = <String>[
     'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', //
     'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
@@ -283,5 +284,5 @@ String errorLogWhen(DateTime time, {DateTime? now}) {
       time.year == today.year
       ? '${time.day} ${months[time.month - 1]}'
       : '${time.day} ${months[time.month - 1]} ${time.year}';
-  return '$clock on $date';
+  return '$date, $clock';
 }

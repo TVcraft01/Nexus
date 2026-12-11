@@ -13,6 +13,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:nexus/main_ui.dart' show NexusTabBar, VoiceSettingsPage;
 import 'package:nexus/ui/actions_page.dart' show ActionsPage, kNexusActionsPage;
+import 'package:nexus/ui/components/nexus_ui.dart' show kNexusSheetClose;
 import 'package:nexus/ui/home_grid.dart';
 
 import 'phone_kit.dart';
@@ -70,13 +71,13 @@ void main() {
 
     // The Reminders card: a sheet, closed by its own X.
     await tapCard(tester, kNexusTileReminders);
-    await pumpUntil(tester, find.byKey(kNexusCloseReminders));
+    await pumpUntil(tester, find.byKey(kNexusSheetClose));
     await settle(tester, frames: 4);
     await shot(binding, '11-card-reminders');
-    await tester.tap(find.byKey(kNexusCloseReminders));
+    await tester.tap(find.byKey(kNexusSheetClose));
     await pumpUntilGone(
       tester,
-      find.byKey(kNexusCloseReminders),
+      find.byKey(kNexusSheetClose),
       why: 'the Reminders sheet',
     );
 

@@ -130,11 +130,12 @@ class ArchiveSection extends StatelessWidget {
         0,
         (int sum, ChatSession session) => sum + session.entries.length,
       );
-      _say(
-        context,
-        'Saved $lines chat lines, ${_failures.entries.length} failures and '
-        '${store.agentLearned.length} phrases.',
-      );
+      // "Messages", not "chat lines": what the person wrote is a message, and
+      // the count says what went into the file in the words the chat uses.
+      final String said = 'Saved ${_count(lines, 'message')}, '
+          '${_count(_failures.entries.length, 'failure')} and '
+          '${_count(store.agentLearned.length, 'phrase')}.';
+      _say(context, said);
     } finally {
       _busy = false;
     }
@@ -216,13 +217,10 @@ class ArchiveSection extends StatelessWidget {
       }
 
       if (!context.mounted) return;
-      final StringBuffer said = StringBuffer('Imported $addedLines chat');
-      said.write(addedLines == 1 ? ' line' : ' lines');
-      said.write(
-        ', $addedFailures '
-        '${addedFailures == 1 ? 'failure' : 'failures'} and $addedPhrases '
-        '${addedPhrases == 1 ? 'phrase' : 'phrases'}',
-      );
+      final StringBuffer said = StringBuffer('Imported ');
+      said.write(_count(addedLines, 'message'));
+      said.write(', ${_count(addedFailures, 'failure')}');
+      said.write(' and ${_count(addedPhrases, 'phrase')}');
       said.write('.');
       if (apply.isNotEmpty) {
         said.write(' ${apply.length} switches were set from the file.');
@@ -242,6 +240,12 @@ class ArchiveSection extends StatelessWidget {
     }
   }
 
+  /// One number and its noun: "1 message", "0 failures". A count the reading
+  /// eye stumbles over ("1 failures") makes the whole notice read as machine
+  /// output, and these notices are the proof of what the file holds.
+  static String _count(int n, String noun) =>
+      n == 1 ? '1 $noun' : '$n ${noun}s';
+
   /// One notice at a time: two stacked snack bars hide the first one's counts.
   static void _say(BuildContext context, String text) {
     ScaffoldMessenger.of(context)
@@ -259,6 +263,13 @@ bool _busy = false;
 /// Local rather than the shell's row widget on purpose: `settings_tab.dart` is
 /// part of the shell's library and this file is imported by it, so reaching back
 /// into it would make the two libraries depend on each other.
+///
+/// The numbers below are not stylistic choices: they are the shell's own
+/// `NexusRow` values (4/12 row inset, a 40 pt tile, a 12 pt gap, 15 pt title,
+/// 3 pt gap, 12.5 pt second line). They were different once — a 38 pt tile, a
+/// 17 pt title, 16 pt of page padding inside a list that already had its own
+/// gutter — and the two rows sat lower and further right than everything
+/// around them. A row in a list is aligned to the list, not to its own taste.
 class _ArchiveRow extends StatelessWidget {
   const _ArchiveRow({
     required this.rowKey,
@@ -281,18 +292,20 @@ class _ArchiveRow extends StatelessWidget {
       key: rowKey,
       onTap: onTap,
       child: Padding(
+        // The list already carries its gutter; a row adds 4, like every other
+        // row in Settings.
         padding: const EdgeInsets.symmetric(
-          horizontal: NexusSpace.page,
+          horizontal: NexusSpace.xs,
           vertical: NexusSpace.md,
         ),
         child: Row(
           children: <Widget>[
             Container(
-              width: 38,
-              height: 38,
+              width: 40,
+              height: 40,
               decoration: BoxDecoration(
                 color: palette.surfaceSecondary,
-                borderRadius: BorderRadius.circular(NexusRadius.sm),
+                borderRadius: BorderRadius.circular(NexusRadius.md),
               ),
               child: Icon(icon, size: 20, color: palette.textSecondary),
             ),
@@ -304,21 +317,26 @@ class _ArchiveRow extends StatelessWidget {
                   Text(
                     title,
                     style: NexusType.rowTitle.copyWith(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w500,
+                      height: 1.25,
+                      letterSpacing: 0,
                       color: palette.textPrimary,
                     ),
                   ),
-                  const SizedBox(height: 2),
+                  const SizedBox(height: 3),
                   Text(
                     subtitle,
                     style: NexusType.caption1.copyWith(
+                      fontSize: 12.5,
                       color: palette.textSecondary,
-                      height: 1.35,
+                      height: 1.3,
                     ),
                   ),
                 ],
               ),
             ),
-            const SizedBox(width: NexusSpace.sm),
+            const SizedBox(width: NexusSpace.md),
             Icon(
               Icons.chevron_right_rounded,
               size: 20,

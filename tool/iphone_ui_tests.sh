@@ -49,6 +49,7 @@ TESTS=(
   phone_error_log_test
   phone_incognito_test
   phone_archive_test
+  phone_dark_pages_test
 )
 
 # Every picture a full run must leave behind. A test that passes without its
@@ -95,6 +96,17 @@ SHOTS=(
   37-incognito-dark
   38-archive
   39-archive-dark
+  40-dark-home
+  41-dark-cards
+  42-dark-reminders
+  43-dark-talk
+  44-dark-learn
+  45-dark-actions
+  46-dark-voice
+  47-dark-devices
+  48-dark-files
+  49-dark-chat
+  50-dark-first-run
 )
 
 echo "== iPhone $UDID =="

@@ -209,6 +209,10 @@ void main() {
         160,
         scrollable: find.byType(Scrollable).first,
       );
+      // The row can be built and still end past the bottom edge of a test
+      // surface: scroll it truly into view before the tap.
+      await tester.ensureVisible(row);
+      await tester.pumpAndSettle();
       await tester.tap(row);
       await tester.pumpAndSettle();
 

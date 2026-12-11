@@ -208,12 +208,15 @@ class ThisDevicePage extends StatelessWidget {
             ? ThisDeviceState.needsDevice
             : ThisDeviceState.works,
         line: !clipboardOn
-            ? 'Clipboard sync is off, so nothing you copy leaves this phone.'
+            ? 'Clipboard sharing is off, so nothing you copy leaves this '
+                  'phone.'
             : paired.isEmpty
-            ? 'Clipboard sync is on, but no device is paired to send it to.'
+            ? 'Clipboard sharing is on, but no device is paired to send it to.'
             : 'Copy here, then send it from Settings → Send this clipboard.',
+        // Names the switch exactly as Settings draws it: "Clipboard sync" was
+        // a row this screen offered that no other screen had.
         next: !clipboardOn
-            ? 'Turn it on in Settings → Clipboard sync.'
+            ? 'Turn it on in Settings → Clipboard sharing.'
             : paired.isEmpty
             ? 'Pair a device in Devices → Add device.'
             : null,
@@ -259,7 +262,7 @@ class ThisDevicePage extends StatelessWidget {
             ? 'A reminder rings with Nexus closed, on the phone’s own clock.'
             : 'Reminders ring on a phone.',
         next: !remindersOn
-            ? 'Turn them on in Settings → Tools.'
+            ? 'Turn Reminders on in Settings.'
             : device.isMobile
             ? (ReminderAlarms.asksForPermission
                   ? 'This system asks once to show notifications. Allow it and '
@@ -281,11 +284,11 @@ class ThisDevicePage extends StatelessWidget {
         line: !actionsOn
             ? 'Jobs and actions are off, so nothing runs here.'
             : jobs == 0
-            ? 'No job in this build runs on this iPhone yet. Everything else on '
-                  'Home still works.'
+            ? 'No job runs on this iPhone yet. Everything else on Home still '
+                  'works.'
             : '$jobs jobs run here, with no model and no network.',
         next: !actionsOn
-            ? 'Turn them on in Settings → Tools.'
+            ? 'Turn Jobs and actions on in Settings.'
             : jobs == 0
             ? 'Run jobs from an Android phone, or ask a paired PC.'
             : null,
@@ -310,7 +313,7 @@ class ThisDevicePage extends StatelessWidget {
             : 'Screen capture is Android only. Nothing here will ask to record '
                   'your screen.',
         next: !screenOn
-            ? 'Turn it on in Settings → Tools.'
+            ? 'Turn Screen capture on in Settings.'
             : ScreenCapture.available
             ? null
             : 'Use an Android phone when you need a screenshot.',
@@ -332,7 +335,7 @@ class ThisDevicePage extends StatelessWidget {
         next: mesh == null
             ? null
             : !pairingOn
-            ? 'Turn it on in Settings → Tools.'
+            ? 'Turn Pairing and discovery on in Settings.'
             : 'Devices → Add device, then scan the code.',
       ),
 

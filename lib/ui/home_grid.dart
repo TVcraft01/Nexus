@@ -74,8 +74,8 @@ const Key kNexusTileClipboard = Key('nexus-tile-clipboard');
 const Key kNexusTileVoice = Key('nexus-tile-voice');
 const Key kNexusTileChat = Key('nexus-tile-chat');
 
-/// The two controls in the Reminders sheet, by key rather than by wording.
-const Key kNexusCloseReminders = Key('nexus-close-reminders');
+/// The Reminders sheet's own action, by key rather than by wording. Its way
+/// out is the close control every sheet carries (`kNexusSheetClose`).
 const Key kNexusAddReminder = Key('nexus-add-reminder');
 
 /// What the Chat field starts with when a reminder is added from the sheet, so
@@ -229,11 +229,14 @@ class NexusHomeGrid extends StatelessWidget {
         key: kNexusTileScreen,
         icon: Icons.photo_camera_outlined,
         title: 'Screenshot',
+        // The card states its limit, the way the Talk tile does: a card that
+        // promises a screenshot and then answers "needs Android" is a card that
+        // lied for one tap.
         subtitle: _off(ToolKind.screenCapture)
             ? kToolOffLine
             : android
             ? 'One frame of this screen.'
-            : 'Takes a screenshot on the phone.',
+            : 'Not on iPhone yet. Needs Android.',
         onTap: _off(ToolKind.screenCapture)
             ? _backToTools
             : () => _captureScreen(context),
@@ -251,7 +254,12 @@ class NexusHomeGrid extends StatelessWidget {
         key: kNexusTileVoice,
         icon: Icons.mic_none_outlined,
         title: 'Voice',
-        subtitle: 'Wake word and spoken replies.',
+        // Spoken replies work on this phone; listening and the wake word do
+        // not. The card says the working half and names the missing one, so it
+        // agrees with the Talk tile and with the Voice page.
+        subtitle: SpeechInput.current.available
+            ? 'Wake word and spoken replies.'
+            : 'Spoken replies. Voice input needs Android.',
         onTap: onOpenVoice,
       ),
       _JobTile(
@@ -261,6 +269,14 @@ class NexusHomeGrid extends StatelessWidget {
         subtitle: 'Type or talk. No model needed.',
         onTap: onOpenChat,
       ),
+    ];
+
+    // Every card in the grid, in reading order. Learn is the tenth one: a tile
+    // in the same two columns rather than a wide row of its own, so the grid
+    // ends on a full row and no card is left alone beside an empty cell.
+    final List<Widget> cards = <Widget>[
+      for (final _JobTile job in jobs) _Tile(job: job),
+      _LearnCard(onOpenChat: onOpenChat, onTryPhrase: onTryPhrase),
     ];
 
     return ColoredBox(
@@ -311,11 +327,11 @@ class NexusHomeGrid extends StatelessWidget {
                 );
                 final double cardWidth =
                     (constraints.maxWidth - gap * (columns - 1)) / columns;
-                final List<List<_JobTile>> rows = <List<_JobTile>>[
-                  for (int start = 0; start < jobs.length; start += columns)
-                    jobs.sublist(
+                final List<List<Widget>> rows = <List<Widget>>[
+                  for (int start = 0; start < cards.length; start += columns)
+                    cards.sublist(
                       start,
-                      math.min(start + columns, jobs.length),
+                      math.min(start + columns, cards.length),
                     ),
                 ];
 
@@ -337,10 +353,7 @@ class NexusHomeGrid extends StatelessWidget {
                           children: <Widget>[
                             for (int c = 0; c < rows[r].length; c++) ...<Widget>[
                               if (c > 0) const SizedBox(width: gap),
-                              SizedBox(
-                                width: cardWidth,
-                                child: _Tile(job: rows[r][c]),
-                              ),
+                              SizedBox(width: cardWidth, child: rows[r][c]),
                             ],
                           ],
                         ),
@@ -350,8 +363,6 @@ class NexusHomeGrid extends StatelessWidget {
                 );
               },
             ),
-            const SizedBox(height: NexusSpace.lg),
-            _LearnCard(onOpenChat: onOpenChat, onTryPhrase: onTryPhrase),
             const SizedBox(height: NexusSpace.lg),
             Text(
               _pairedLine(),
@@ -557,26 +568,11 @@ class NexusHomeGrid extends StatelessWidget {
               NexusSpace.xxl,
             ),
             children: <Widget>[
-              // The sheet's own way out. A swipe down on the grabber also
-              // closes it, but a sheet that only answers a gesture is a trap
-              // on a phone whose gesture is not the one the user tried.
-              Row(
-                children: <Widget>[
-                  Expanded(
-                    child: Text(
-                      'Reminders',
-                      style: NexusType.title.copyWith(
-                        color: palette.textPrimary,
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    key: kNexusCloseReminders,
-                    tooltip: 'Close',
-                    onPressed: () => Navigator.of(context).pop(),
-                    icon: const Icon(Icons.close_rounded),
-                  ),
-                ],
+              // The title only: the way out is the close the sheet chrome
+              // draws for every sheet, so no sheet shows two X buttons.
+              Text(
+                'Reminders',
+                style: NexusType.title.copyWith(color: palette.textPrimary),
               ),
               if (!permission.canRing) ...<Widget>[
                 Text(
@@ -852,7 +848,7 @@ class _FirstRunCardState extends State<_FirstRunCard> {
             ),
             const SizedBox(height: NexusSpace.xxs),
             Text(
-              'Three things that work right now, on this device.',
+              'Three things that work right now, with no download.',
               style: NexusType.caption.copyWith(color: palette.textSecondary),
             ),
             const SizedBox(height: NexusSpace.sm),
@@ -1013,12 +1009,16 @@ class _LearnCardState extends State<_LearnCard> {
   }
 
   /// The card's one line, in the three states it can honestly be in.
+  ///
+  /// "Review", not "teach" and not "pass": the card is about phrases this phone
+  /// could not do, and the words a person reads have to say that without a word
+  /// they would have to learn first.
   String get _line {
     final List<DreamInsight>? insights = _insights;
-    if (insights == null) return 'Reading what I could not do…';
-    if (insights.isEmpty) return 'Nothing to teach yet. Tap to start a pass.';
+    if (insights == null) return 'Checking what you asked…';
+    if (insights.isEmpty) return 'Nothing to review yet.';
     final int n = insights.length;
-    return '$n ${n == 1 ? 'thing' : 'things'} I could teach you. Tap to see them.';
+    return '$n to review. Tap to see.';
   }
 
   /// The review itself: the phrases, how often, and the way back to Chat.
@@ -1041,7 +1041,7 @@ class _LearnCardState extends State<_LearnCard> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
                   Text(
-                    'What I could teach you',
+                    'Phrases I did not understand',
                     style: NexusType.title.copyWith(
                       color: palette.textPrimary,
                     ),
@@ -1049,9 +1049,9 @@ class _LearnCardState extends State<_LearnCard> {
                   const SizedBox(height: NexusSpace.xs),
                   Text(
                     insights.isEmpty
-                        ? 'Nothing yet — I understood everything you asked.'
-                        : 'Things I had to give up on, from my own log. Say one '
-                              'again in Chat and I will try it.',
+                        ? 'Nothing yet. I understood everything you asked.'
+                        : 'Phrases I could not do. Say one again in Chat and I '
+                              'will try it.',
                     style: NexusType.caption.copyWith(
                       color: palette.textSecondary,
                     ),
@@ -1064,7 +1064,7 @@ class _LearnCardState extends State<_LearnCard> {
                         Navigator.of(context).pop();
                         await _read();
                       },
-                      child: const Text('Start a pass'),
+                      child: const Text('Check again'),
                     )
                   else
                     Flexible(
@@ -1123,7 +1123,7 @@ class _LearnCardState extends State<_LearnCard> {
                     ),
                   const SizedBox(height: NexusSpace.md),
                   Text(
-                    'This reads my own log on this device. No model, no '
+                    'This reads only what this phone kept. No model, no '
                     'network.',
                     style: NexusType.caption.copyWith(
                       color: palette.textTertiary,
@@ -1139,58 +1139,68 @@ class _LearnCardState extends State<_LearnCard> {
   @override
   Widget build(BuildContext context) {
     final NexusPalette palette = NexusPalette.of(context);
+    // The same chrome as every other card in the grid, to the letter: icon
+    // tile at the top, words at the bottom, and the same least height. Learn is
+    // the tenth tile, not a card of a different shape under the grid.
     return NexusPressable(
       key: kNexusLearnCard,
       onTap: () => unawaited(_open()),
       tint: palette.accentTint(0.08),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: palette.surface,
-          borderRadius: NexusRadius.card,
-          border: Border.all(color: palette.separator, width: 0.5),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.all(NexusSpace.lg),
-          // A row, not a fixed height: the line wraps at 200 % text and the
-          // card grows with it, the same rule the grid's cards follow.
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Container(
-                width: 38,
-                height: 38,
-                decoration: BoxDecoration(
-                  color: palette.accentTint(0.14),
-                  borderRadius: NexusRadius.row,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: kNexusCardMinHeight),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: palette.surface,
+            borderRadius: NexusRadius.card,
+            border: Border.all(color: palette.separator, width: 0.5),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(NexusSpace.lg),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: <Widget>[
+                Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    color: palette.accentTint(0.14),
+                    borderRadius: NexusRadius.row,
+                  ),
+                  child: Icon(
+                    Icons.psychology_alt_outlined,
+                    size: 20,
+                    color: palette.accent,
+                  ),
                 ),
-                child: Icon(
-                  Icons.psychology_alt_outlined,
-                  size: 20,
-                  color: palette.accent,
-                ),
-              ),
-              const SizedBox(width: NexusSpace.md),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      'Learn',
-                      style: NexusType.rowTitle.copyWith(
-                        color: palette.textPrimary,
+                Padding(
+                  padding: const EdgeInsets.only(top: NexusSpace.md),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        'Learn',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: NexusType.rowTitle.copyWith(
+                          color: palette.textPrimary,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: NexusSpace.xxs),
-                    Text(
-                      _line,
-                      style: NexusType.caption.copyWith(
-                        color: palette.textSecondary,
+                      const SizedBox(height: NexusSpace.xxs),
+                      Text(
+                        _line,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: NexusType.caption.copyWith(
+                          color: palette.textSecondary,
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
