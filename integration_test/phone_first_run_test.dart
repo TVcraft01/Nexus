@@ -34,7 +34,8 @@ void main() {
     // on "multiple exceptions" says how many and never which, and the answer
     // is what the next person needs. The framework still fails the test.
     final List<String> reports = <String>[];
-    final FlutterExceptionHandler? previousOnError = FlutterError.onError;
+    final void Function(FlutterErrorDetails)? previousOnError =
+        FlutterError.onError;
     FlutterError.onError = (FlutterErrorDetails details) {
       reports.add(details.exceptionAsString());
       previousOnError?.call(details);
