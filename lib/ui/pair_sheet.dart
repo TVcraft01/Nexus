@@ -79,8 +79,15 @@ Future<void> showPairSheet(
   await showNexusSheet<void>(
     context: context,
     color: NexusColors.surface,
-    builder: (context, controller) =>
-        _PairSheet(mesh: mesh, nearby: nearby, scroll: controller),
+    // The sheet paints itself with the shipped dark palette ([NexusColors] is
+    // the dark identity, not a light/dark pair), so it declares that theme for
+    // its own subtree. Without it the sheet was a near-black ground with the
+    // light theme's near-black ink on top: its title, its one-line summary and
+    // every section label were invisible, in dark mode and light alike.
+    builder: (context, controller) => Theme(
+      data: buildNexusTheme(brightness: Brightness.dark),
+      child: _PairSheet(mesh: mesh, nearby: nearby, scroll: controller),
+    ),
   );
 }
 
