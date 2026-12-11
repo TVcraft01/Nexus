@@ -47,8 +47,20 @@ workflows:
           fi
           echo "CocoaPods is in sync: $(grep -c '^  - ' Podfile.lock) pod entries"
 
+      # Which commit this binary is, written into it. The "This iPhone" page and
+      # Settings print it, so two builds of version 1.0.1 can be told apart on
+      # the phone. `$CM_ENV` carries both to the build step below.
+      - name: Stamp the build
+        script: |
+          echo "NEXUS_BUILD_SHA=${CM_COMMIT:0:7}" >> "$CM_ENV"
+          echo "NEXUS_BUILD_DATE=$(date -u +%Y-%m-%d)" >> "$CM_ENV"
+          cat "$CM_ENV"
+
       - name: Build iOS without signing
-        script: flutter build ios --release --no-codesign
+        script: |
+          flutter build ios --release --no-codesign \
+            --dart-define=NEXUS_BUILD_SHA="$NEXUS_BUILD_SHA" \
+            --dart-define=NEXUS_BUILD_DATE="$NEXUS_BUILD_DATE"
     artifacts:
       - build/ios/iphoneos/Runner.app
 
@@ -96,7 +108,16 @@ workflows:
           rm -rf Pods
           pod install --repo-update
 
-      - name: Run the five UI tests on a 375 x 667 iPhone simulator
+      # The same stamp as the unsigned build, so the screenshots show which
+      # commit they were taken from. `tool/iphone_ui_tests.sh` reads both and
+      # passes them to every `flutter drive`.
+      - name: Stamp the build
+        script: |
+          echo "NEXUS_BUILD_SHA=${CM_COMMIT:0:7}" >> "$CM_ENV"
+          echo "NEXUS_BUILD_DATE=$(date -u +%Y-%m-%d)" >> "$CM_ENV"
+          cat "$CM_ENV"
+
+      - name: Run the ten UI tests on a 375 x 667 iPhone simulator
         script: |
           set -uo pipefail
 

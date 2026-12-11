@@ -24,6 +24,16 @@ UDID="${1:-d9be148c5044f445208a591d41ea2c427da44fbc}"
 DRIVER="test_driver/integration_test.dart"
 OUT="screenshots"
 
+# Which build this run is, written into the binary the tests drive. A
+# Codemagic build passes both (see codemagic.yaml); a local run falls back to
+# the checkout it is running from, and the screens print that.
+SHA="${NEXUS_BUILD_SHA:-}"
+if [ -z "$SHA" ]; then
+  SHA="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+fi
+DATE="${NEXUS_BUILD_DATE:-$(date -u +%Y-%m-%d)}"
+echo "Build label: $SHA $DATE"
+
 TESTS=(
   phone_talk_card_test
   phone_dream_card_test
@@ -33,6 +43,8 @@ TESTS=(
   phone_add_reminder_test
   phone_no_model_test
   phone_tabs_and_cards_test
+  phone_settings_build_label_test
+  phone_this_device_test
 )
 
 # Every picture a full run must leave behind. A test that passes without its
@@ -66,6 +78,10 @@ SHOTS=(
   24-first-run-actions
   25-first-run-pair
   26-first-run-skipped
+  27-this-iphone
+  28-this-iphone-dark
+  29-settings-build
+  30-settings-build-dark
 )
 
 echo "== iPhone $UDID =="
@@ -95,6 +111,8 @@ for test in "${TESTS[@]}"; do
   flutter drive \
     --driver="$DRIVER" \
     --target="integration_test/${test}.dart" \
+    --dart-define=NEXUS_BUILD_SHA="$SHA" \
+    --dart-define=NEXUS_BUILD_DATE="$DATE" \
     -d "$UDID" 2>&1 | tee "$log"
   status="${PIPESTATUS[0]}"
   if [ "$status" -ne 0 ]; then
