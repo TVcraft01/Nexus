@@ -13,6 +13,7 @@ import 'package:nexus/main_ui.dart'
         kNexusDarkModeRow,
         kNexusThisDeviceJobs,
         kNexusThisDevicePage,
+        kNexusSettingsList,
         kNexusThisDeviceRow,
         nexusToolSwitchKey;
 import 'package:nexus/ui/home_grid.dart'
@@ -71,11 +72,15 @@ void main() {
     await tapTab(tester, 'Home');
     await settle(tester, frames: 6);
     expect(find.text(kToolOffLine), findsWidgets);
+    await tester.ensureVisible(find.byKey(kNexusTileReminders));
+    await settle(tester, frames: 4);
     await tester.tap(find.byKey(kNexusTileReminders));
-    await settle(tester, frames: 8);
+    await settle(tester, frames: 10);
+    // The promise is "a way back on", so the test looks for the screen the
+    // switch lives on, not for a tab number.
     expect(
-      selectedTab(tester),
-      3,
+      find.byKey(kNexusSettingsList),
+      findsOneWidget,
       reason: 'the off card did not lead back to the switch',
     );
 
@@ -85,8 +90,10 @@ void main() {
     await tapTab(tester, 'Home');
     await settle(tester, frames: 6);
     await shot(binding, '32-tools-off-home');
+    await tester.ensureVisible(find.byKey(kNexusTileActions));
+    await settle(tester, frames: 4);
     await tester.tap(find.byKey(kNexusTileActions));
-    await settle(tester, frames: 8);
+    await settle(tester, frames: 10);
     await scrollSettingsTo(tester, kNexusThisDeviceRow);
     await tester.tap(find.byKey(kNexusThisDeviceRow));
     await settle(tester, frames: 10);
