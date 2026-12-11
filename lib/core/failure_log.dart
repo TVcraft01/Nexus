@@ -20,6 +20,7 @@ import 'package:flutter/foundation.dart' show ChangeNotifier, visibleForTesting;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'frame_safe_notify.dart';
+import 'incognito.dart';
 
 /// What the row can offer as its one next step.
 enum FailureAction {
@@ -225,13 +226,18 @@ class FailureLog extends ChangeNotifier {
     String? actionLabel,
     DateTime? time,
   }) {
+    // Incognito shuts the log's mouth without hiding that something failed:
+    // the row is still made, so no gap appears in the log, but the technical
+    // line is where another tool's raw words end up and it is not kept while
+    // the switch is on. The sentence is the app's own wording, not the user's.
+    final String keptDetail = Incognito.instance.isOn ? '' : detail;
     _entries.insert(
       0,
       FailureEntry(
         time: time ?? DateTime.now(),
         tool: tool,
         sentence: sentence,
-        detail: detail,
+        detail: keptDetail,
         action: action,
         actionLabel: actionLabel,
       ),

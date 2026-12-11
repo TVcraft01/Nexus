@@ -47,6 +47,8 @@ TESTS=(
   phone_this_device_test
   phone_tool_switches_test
   phone_error_log_test
+  phone_incognito_test
+  phone_archive_test
 )
 
 # Every picture a full run must leave behind. A test that passes without its
@@ -89,6 +91,10 @@ SHOTS=(
   33-tools-switches-dark
   34-error-log
   35-error-log-dark
+  36-incognito
+  37-incognito-dark
+  38-archive
+  39-archive-dark
 )
 
 echo "== iPhone $UDID =="

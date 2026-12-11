@@ -3662,6 +3662,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                       ? null
                       : () => _homeScaffold.currentState?.openDrawer(),
                 ),
+              // Shown on every width: a switch that changes what the phone
+              // keeps has to say so where the conversation is, not only in
+              // Settings. It draws nothing while incognito is off.
+              const _IncognitoBanner(),
               if (!cramped && _hiveBanner)
                 _PcConnectedBanner(
                   onDismiss: () => setState(() => _hiveBanner = false),
@@ -4285,6 +4289,78 @@ class _PcUpgradeBanner extends StatelessWidget {
   }
 }
 
+/// The incognito switch, in the chat header.
+const Key kNexusChatIncognitoSwitch = Key('nexus-chat-incognito-switch');
+
+/// The strip under the header that says what incognito keeps, and what it does
+/// not. Only drawn while the switch is on.
+const Key kNexusIncognitoBanner = Key('nexus-incognito-banner');
+
+/// The eye in the header: one tap turns incognito on or off, and the glyph says
+/// which way it is now.
+///
+/// A glyph rather than a labelled switch because the header already carries the
+/// wordmark, the compute chip and the speaker, and a fourth labelled control
+/// at 360 px is the overflow this header was rebuilt to avoid. The state is not
+/// left to the glyph alone: [kIncognitoOnSentence] is on screen while it is on.
+class _IncognitoButton extends StatelessWidget {
+  const _IncognitoButton();
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.ui;
+    return ListenableBuilder(
+      listenable: Incognito.instance,
+      builder: (BuildContext context, Widget? _) {
+        final bool on = Incognito.instance.isOn;
+        return IconButton(
+          key: kNexusChatIncognitoSwitch,
+          onPressed: () => unawaited(Incognito.instance.toggle()),
+          tooltip: on
+              ? 'Incognito is on — tap to record chats again'
+              : 'Incognito — keep this chat off the record',
+          icon: Icon(
+            on ? Icons.visibility_off_rounded : Icons.visibility_rounded,
+            size: NexusLayout.icon,
+            color: on ? c.accent : c.textMuted,
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// What incognito does, in the words of [kIncognitoOnSentence].
+class _IncognitoBanner extends StatelessWidget {
+  const _IncognitoBanner();
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.ui;
+    return ListenableBuilder(
+      listenable: Incognito.instance,
+      builder: (BuildContext context, Widget? _) {
+        if (!Incognito.instance.isOn) return const SizedBox.shrink();
+        return Container(
+          key: kNexusIncognitoBanner,
+          width: double.infinity,
+          margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: c.raised,
+            borderRadius: const BorderRadius.all(Radius.circular(12)),
+            border: Border.all(color: c.accent.withValues(alpha: 0.35)),
+          ),
+          child: Text(
+            Incognito.instance.sentence,
+            style: NexusType.rowMeta(c).copyWith(height: 1.4),
+          ),
+        );
+      },
+    );
+  }
+}
+
 /// The slim header: wordmark on the left, the conversation's two switches on
 /// the right.
 ///
@@ -4327,6 +4403,7 @@ class _HomeHeader extends StatelessWidget {
           // fixed child is what overflowed by 158 px.
           const Flexible(child: _HiveChip()),
           const Spacer(),
+          const _IncognitoButton(),
           const _SpeakRepliesButton(),
         ],
       ),
