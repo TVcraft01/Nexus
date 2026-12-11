@@ -22,6 +22,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'identity.dart';
 import 'pair_invite.dart';
+import 'frame_safe_notify.dart';
 
 /// One device in the paired list.
 class PairedDevice {
@@ -417,7 +418,7 @@ class PairedDevices extends ChangeNotifier {
       stored.insert(0, local);
     }
     _devices = stored;
-    notifyListeners();
+    notifySafely(notifyListeners);
   }
 
   /// Adds a scanned invite. Answers false when that device is already paired,
@@ -426,7 +427,7 @@ class PairedDevices extends ChangeNotifier {
     if (contains(invite.deviceId)) return false;
     _devices = <PairedDevice>[..._devices, PairedDevice.fromInvite(invite)];
     _revision++;
-    notifyListeners();
+    notifySafely(notifyListeners);
     _persist();
     return true;
   }
@@ -441,7 +442,7 @@ class PairedDevices extends ChangeNotifier {
     if (next.length == _devices.length) return false;
     _devices = next;
     _revision++;
-    notifyListeners();
+    notifySafely(notifyListeners);
     _persist();
     return true;
   }

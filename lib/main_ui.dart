@@ -204,6 +204,9 @@ import 'ui/home_grid.dart';
 import 'ui/image_viewer_page.dart';
 import 'ui/local_files.dart' show openLocalFile;
 import 'ui/pair_sheet.dart' show showPairSheet;
+// The token palette, registered beside this file's own colours so the two
+// systems cannot disagree about which theme is on screen.
+import 'ui/theme.dart' show NexusPalette;
 import 'ui/privacy_policy_view.dart' show PrivacyPolicyView;
 import 'ui/remote_files_page.dart' show RemoteFilesPage;
 import 'ui/server_agent_page.dart';
@@ -936,7 +939,16 @@ abstract final class NexusTheme {
       dividerColor: c.hairline,
       textTheme: GoogleFonts.interTextTheme(base.textTheme)
           .apply(bodyColor: c.textStrong, displayColor: c.textStrong),
-      extensions: <ThemeExtension<dynamic>>[c],
+      // Both colour systems, registered together. The shell reads
+      // [NexusUiColors] through `context.ui`, and Home, Actions and the pairing
+      // sheet read [NexusPalette] through `NexusPalette.of` — which falls back
+      // to its own dark set when the extension is missing. Registering only one
+      // of them is how a light theme ended up drawing dark cards with dark
+      // text on them: the ground and the words came from different palettes.
+      extensions: <ThemeExtension<dynamic>>[
+        c,
+        brightness == Brightness.dark ? NexusPalette.dark : NexusPalette.light,
+      ],
       appBarTheme: AppBarTheme(
         backgroundColor: c.background,
         surfaceTintColor: Colors.transparent,
