@@ -341,6 +341,16 @@ set debugDemoDevices(bool? value) => _demoDevicesOverride = value;
 
 /// The shell's paired list, as one object the Devices tab listens to.
 class PairedDevices extends ChangeNotifier {
+
+  /// Listeners are marked at the end of the frame when one is in progress.
+  /// A discovery tick can land inside a build, and a ListenableBuilder cannot
+  /// be marked then — the framework refuses and blames the widget, not the
+  /// notifier. Every path to a listener goes through this method, so the guard
+  /// lives here rather than at the call sites. See `notifySafely`.
+  void notifyListeners() => notifySafely(_notifyNow);
+
+  void _notifyNow() => super.notifyListeners();
+
   PairedDevices({PairedDevicesStore? store, List<PairedDevice>? seed})
     : _store = store ?? SharedPrefsPairedDevicesStore(),
       _devices = List<PairedDevice>.of(seed ?? _initialRows());
@@ -418,7 +428,7 @@ class PairedDevices extends ChangeNotifier {
       stored.insert(0, local);
     }
     _devices = stored;
-    notifySafely(notifyListeners);
+    notifyListeners();
   }
 
   /// Adds a scanned invite. Answers false when that device is already paired,
@@ -427,7 +437,7 @@ class PairedDevices extends ChangeNotifier {
     if (contains(invite.deviceId)) return false;
     _devices = <PairedDevice>[..._devices, PairedDevice.fromInvite(invite)];
     _revision++;
-    notifySafely(notifyListeners);
+    notifyListeners();
     _persist();
     return true;
   }
@@ -442,7 +452,7 @@ class PairedDevices extends ChangeNotifier {
     if (next.length == _devices.length) return false;
     _devices = next;
     _revision++;
-    notifySafely(notifyListeners);
+    notifyListeners();
     _persist();
     return true;
   }

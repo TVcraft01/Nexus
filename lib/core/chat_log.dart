@@ -806,6 +806,16 @@ List<ChatEntry> _scrubEntries(
 /// for the changes the thread does not make itself, [clear] from Settings and a
 /// session selected in the drawer.
 class ChatLog extends ChangeNotifier {
+
+  /// Listeners are marked at the end of the frame when one is in progress.
+  /// A discovery tick can land inside a build, and a ListenableBuilder cannot
+  /// be marked then — the framework refuses and blames the widget, not the
+  /// notifier. Every path to a listener goes through this method, so the guard
+  /// lives here rather than at the call sites. See `notifySafely`.
+  void notifyListeners() => notifySafely(_notifyNow);
+
+  void _notifyNow() => super.notifyListeners();
+
   ChatLog({ChatLogStore? store, ChatSessionStore? sessions}) {
     final ChatLogStore actual = store ?? DocumentsChatLogStore();
     _store = actual;
@@ -923,7 +933,7 @@ class ChatLog extends ChangeNotifier {
         ? active
         : (cleaned.isEmpty ? null : cleaned.first.id);
     if (migrated || scrubbed || _activeId != active) _persistSessions();
-    notifySafely(notifyListeners);
+    notifyListeners();
   }
 
   /// Replaces the open conversation with [entries] — the thread, as the screen
@@ -946,7 +956,7 @@ class ChatLog extends ChangeNotifier {
         entries: List<ChatEntry>.of(entries),
         updatedAt: now,
       );
-    notifySafely(notifyListeners);
+    notifyListeners();
     _persist();
   }
 
@@ -956,14 +966,14 @@ class ChatLog extends ChangeNotifier {
     final ChatSession? current = activeSession;
     if (current != null && current.entries.isEmpty) {
       _activeId = current.id;
-      notifySafely(notifyListeners);
+      notifyListeners();
       _persistSessions();
       return;
     }
     final ChatSession session = _newSession();
     _sessions = <ChatSession>[..._sessions, session];
     _activeId = session.id;
-    notifySafely(notifyListeners);
+    notifyListeners();
     _persistSessions();
   }
 
@@ -977,7 +987,7 @@ class ChatLog extends ChangeNotifier {
     if (index < 0) return;
     _sessions = List<ChatSession>.of(_sessions)
       ..[index] = _sessions[index].copyWith(customTitle: cleaned);
-    notifySafely(notifyListeners);
+    notifyListeners();
     _persistSessions();
   }
 
@@ -987,7 +997,7 @@ class ChatLog extends ChangeNotifier {
     if (index < 0) return;
     _sessions = List<ChatSession>.of(_sessions)
       ..[index] = _sessions[index].copyWith(pinned: !_sessions[index].pinned);
-    notifySafely(notifyListeners);
+    notifyListeners();
     _persistSessions();
   }
 
@@ -997,7 +1007,7 @@ class ChatLog extends ChangeNotifier {
     if (!_sessions.any((ChatSession session) => session.id == id)) return;
     if (_activeId == id) return;
     _activeId = id;
-    notifySafely(notifyListeners);
+    notifyListeners();
     _persistSessions();
   }
 
@@ -1017,7 +1027,7 @@ class ChatLog extends ChangeNotifier {
         entries: const <ChatEntry>[],
         updatedAt: DateTime.now(),
       );
-    notifySafely(notifyListeners);
+    notifyListeners();
     _persist();
   }
 
@@ -1051,7 +1061,7 @@ class ChatLog extends ChangeNotifier {
         _activeId = _sessions.first.id;
       }
     }
-    notifySafely(notifyListeners);
+    notifyListeners();
     _persistSessions();
   }
 
@@ -1062,7 +1072,7 @@ class ChatLog extends ChangeNotifier {
     _activeId = null;
     _sessions = <ChatSession>[_newSession()];
     _activeId = _sessions.first.id;
-    notifySafely(notifyListeners);
+    notifyListeners();
     if (_sessionsStore != null) {
       try {
         await _sessionsStore.wipeSessions();
