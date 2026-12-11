@@ -78,6 +78,10 @@ class _FakeEndpoint implements IrohEndpoint {
   final List<Completer<IrohPipe?>> _waiters = <Completer<IrohPipe?>>[];
   bool closed = false;
 
+  /// How many upcoming accepts fail with a [TimeoutException], the way the real
+  /// endpoint does when a peer connects and sends no stream.
+  int stallNext = 0;
+
   @override
   String get ticket => 'ticket:$_id';
 
@@ -106,6 +110,12 @@ class _FakeEndpoint implements IrohEndpoint {
 
   @override
   Future<IrohPipe?> accept() {
+    if (stallNext > 0) {
+      stallNext--;
+      return Future<IrohPipe?>.error(
+        TimeoutException('no stream from an accepted peer'),
+      );
+    }
     if (_ready.isNotEmpty) return Future<IrohPipe?>.value(_ready.removeAt(0));
     if (closed) return Future<IrohPipe?>.value(null);
     final Completer<IrohPipe?> waiter = Completer<IrohPipe?>();
@@ -281,6 +291,38 @@ void main() {
     server.add(<int>[9, 8, 7]);
     await server.flush();
     expect(await back.future.timeout(const Duration(seconds: 3)), <int>[9, 8, 7]);
+
+    a.dispose();
+    b.dispose();
+  });
+
+  test('a connection that sends no stream does not stall the loop', () async {
+    // The real endpoint gives a silent peer five seconds and then throws. The
+    // accept loop has to survive that throw: it is the only loop the link has,
+    // so a swallowed error there would end every future connection.
+    final _FakeNetwork net = _FakeNetwork();
+    final IrohLink a = IrohLink(net.bind);
+    final IrohLink b = IrohLink(net.bind);
+    await a.start(await irohSecretForSeed(List<int>.filled(32, 9)));
+    (a.endpoint! as _FakeEndpoint).stallNext = 1;
+    await b.start(await irohSecretForSeed(List<int>.filled(32, 10)));
+
+    final Completer<Socket> accepted = Completer<Socket>();
+    a.onInbound = (Socket socket) {
+      if (!accepted.isCompleted) accepted.complete(socket);
+    };
+
+    final Socket client = (await b.linkTo('a', a.ticket))!;
+    client.add(<int>[7, 8, 9]);
+    await client.flush();
+
+    final Socket server = await accepted.future.timeout(
+      const Duration(seconds: 5),
+    );
+    final List<int> got = <int>[];
+    server.listen(got.addAll);
+    await _until(() => got.length >= 3);
+    expect(got, <int>[7, 8, 9]);
 
     a.dispose();
     b.dispose();
