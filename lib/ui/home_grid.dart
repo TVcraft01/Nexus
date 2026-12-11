@@ -42,6 +42,9 @@ const Key kNexusTileTalk = Key('nexus-tile-talk');
 /// The button in the Talk tile's explanation sheet that goes to Chat.
 const Key kNexusTalkTypeInstead = Key('nexus-talk-type-instead');
 
+/// The button in the same sheet that opens "This iPhone".
+const Key kNexusTalkThisPhone = Key('nexus-talk-this-phone');
+
 /// The card that shows what the app has learned, and what it could learn.
 const Key kNexusLearnCard = Key('nexus-learn-card');
 
@@ -100,6 +103,7 @@ class NexusHomeGrid extends StatelessWidget {
     required this.onOpenVoice,
     required this.onOpenActions,
     required this.onTalk,
+    this.onOpenThisPhone,
     this.onTryPhrase,
     this.onAddReminder,
     this.onOpenSettings,
@@ -119,6 +123,11 @@ class NexusHomeGrid extends StatelessWidget {
 
   /// The Files page, where a peer's tree is browsed and a local file is opened.
   final VoidCallback onOpenFiles;
+
+  /// "This iPhone": the capability screen the Talk sheet links to. Null in a
+  /// shell that has no such page (a widget test of this grid alone), and the
+  /// sheet then offers only the ways it can take itself.
+  final VoidCallback? onOpenThisPhone;
 
   /// The chat page, where typing and talking live.
   final VoidCallback onOpenChat;
@@ -430,6 +439,20 @@ class NexusHomeGrid extends StatelessWidget {
                     },
                     child: const Text('Type instead'),
                   ),
+                  // The long answer to "not on iPhone yet": every feature this
+                  // device does have, and what each one needs.
+                  if (onOpenThisPhone != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: NexusSpace.md),
+                      child: TextButton(
+                        key: kNexusTalkThisPhone,
+                        onPressed: () {
+                          Navigator.of(context).pop();
+                          onOpenThisPhone!.call();
+                        },
+                        child: const Text('What this iPhone can do'),
+                      ),
+                    ),
                 ],
               ),
             ),

@@ -150,7 +150,10 @@ import 'core/store.dart' show AgentPolicy, ControlPath, NexusStore;
 import 'core/pair_bridge.dart';
 import 'core/pair_invite.dart';
 import 'core/pair_token.dart';
+import 'core/action_jobs.dart' show verifiedActions;
+import 'core/build_label.dart';
 import 'core/paired_devices.dart';
+import 'core/reminder_alarms.dart' show ReminderAlarms;
 import 'core/qr_pairing.dart' show QrPairingToken;
 import 'core/screen_capture.dart';
 import 'core/thought.dart';
@@ -227,6 +230,7 @@ part 'ui/connections_view.dart';
 part 'ui/home_tab.dart';
 part 'ui/live_mode_page.dart';
 part 'ui/settings_tab.dart';
+part 'ui/this_device_page.dart';
 part 'ui/this_pc_page.dart';
 
 // ---------------------------------------------------------------------------
@@ -2529,6 +2533,17 @@ class _NexusShellState extends State<NexusShell> {
   }
 
   /// Shows tab [index], and puts Settings back at its first row on the way in.
+  /// Opens "This iPhone" as a page. Two places ask for it — the Settings row
+  /// and the Talk card's explanation sheet — and both get the same screen with
+  /// the same mesh behind it.
+  void _openThisDevice() {
+    Navigator.of(context, rootNavigator: true).push<void>(
+      MaterialPageRoute<void>(
+        builder: (BuildContext _) => ThisDevicePage(mesh: widget.mesh),
+      ),
+    );
+  }
+
   void _select(int index) {
     // A visit is also a fresh reading: the PC's Ollama coming up after the app
     // started is the case this catches, and the moment to ask is the moment the
@@ -2681,6 +2696,9 @@ class _NexusShellState extends State<NexusShell> {
           // them. Pairing is the shell's, because the sheet needs the mesh.
           firstRun: widget.firstRun,
           onOpenSettings: () => _select(_settingsIndex),
+          // The Talk card's explanation offers this page, because "not on
+          // iPhone" is a fact with a longer answer one tap away.
+          onOpenThisPhone: _openThisDevice,
           onPair: widget.mesh == null
               ? null
               : () => unawaited(showPairSheet(context, mesh: widget.mesh!)),

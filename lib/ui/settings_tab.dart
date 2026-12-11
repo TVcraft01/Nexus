@@ -838,6 +838,22 @@ class _SettingsTabState extends State<SettingsTab> {
               ),
             ),
           ],
+          // What this phone can do, answered by the app's own checks rather
+          // than by a list somebody typed. The first-run rows and the Talk
+          // card both send people here when a feature says no.
+          const NexusSectionLabel('This iPhone'),
+          NexusRow(
+            key: kNexusThisDeviceRow,
+            title: 'This iPhone',
+            subtitle: 'What works here, and what needs another device',
+            leading: const NexusIconTile(Icons.phone_iphone_rounded),
+            trailing: const NexusChevron(),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (BuildContext _) => ThisDevicePage(mesh: widget.mesh),
+              ),
+            ),
+          ),
           const NexusSectionLabel('Connections'),
           NexusRow(
             key: kNexusConnectionsRow,
@@ -1142,6 +1158,17 @@ class _SettingsTabState extends State<SettingsTab> {
             leading: const NexusIconTile(Icons.info_outline_rounded),
             trailing: Text(appVersion, style: NexusType.rowMeta(c)),
             onTap: _versionTapped,
+          ),
+          // Which build this is. Two builds of the same version look identical
+          // on this screen without it: the commit and the day come from a
+          // compile-time value the build sets (see `core/build_label.dart`).
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 2, 20, 4),
+            child: Text(
+              buildLabel,
+              key: kNexusBuildLabelSettings,
+              style: NexusType.rowMeta(c),
+            ),
           ),
         ],
       ),

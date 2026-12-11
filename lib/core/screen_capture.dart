@@ -48,12 +48,17 @@ class ScreenCapture {
   @visibleForTesting
   static Future<ScreenCaptureResult> Function()? override;
 
+  /// Whether this build can capture a screen at all: the projection channel is
+  /// Android's, so this is answered once here and read by every caller that has
+  /// to say so before offering the gesture.
+  static bool get available => Platform.isAndroid;
+
   /// Asks the platform for one frame. The user's answer to the system dialog is
   /// the whole gate — a refusal comes back here as a sentence.
   static Future<ScreenCaptureResult> capture() async {
     final Future<ScreenCaptureResult> Function()? fake = override;
     if (fake != null) return fake();
-    if (!Platform.isAndroid) {
+    if (!available) {
       return const ScreenCaptureResult(
         null,
         'Screen capture needs an Android phone.',
