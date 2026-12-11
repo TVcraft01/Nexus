@@ -39,6 +39,7 @@ class PairedDevice {
     this.ramBytes,
     this.platform = '',
     this.ollama = false,
+    this.irohTicket = '',
   });
 
   /// The mesh id from the pairing code — the key the list is unique on, so the
@@ -97,6 +98,15 @@ class PairedDevice {
   /// inventing a machine.
   final String platform;
 
+  /// The peer's anywhere ticket (see lib/mesh/iroh_link.dart), when one was
+  /// shared while pairing: the address a device off the local network can be
+  /// dialled on. Empty for a row paired by a build without the anywhere link,
+  /// which simply means the LAN path is the only one for it.
+  ///
+  /// It is public data — a public key and where a relay may be reached — not a
+  /// secret, so it is stored beside the row and never in the key store.
+  final String irohTicket;
+
   /// Whether this peer said it had Ollama answering when it was paired.
   ///
   /// It is the PC's half of the hive handshake: a desktop that can think is a
@@ -116,6 +126,7 @@ class PairedDevice {
     int? ramBytes,
     String? platform,
     bool? ollama,
+    String? irohTicket,
   }) => PairedDevice(
     id: id,
     name: name ?? this.name,
@@ -129,6 +140,7 @@ class PairedDevice {
     ramBytes: ramBytes ?? this.ramBytes,
     platform: platform ?? this.platform,
     ollama: ollama ?? this.ollama,
+    irohTicket: irohTicket ?? this.irohTicket,
   );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -144,6 +156,7 @@ class PairedDevice {
     if (ramBytes != null) 'ram_bytes': ramBytes,
     if (platform.isNotEmpty) 'platform': platform,
     if (ollama) 'ollama': true,
+    if (irohTicket.isNotEmpty) 'iroh': irohTicket,
   };
 
   /// Reads one address list back, dropping anything that is not a string.
@@ -182,6 +195,7 @@ class PairedDevice {
           : null,
       platform: raw['platform'] is String ? raw['platform'] as String : '',
       ollama: raw['ollama'] == true,
+      irohTicket: raw['iroh'] is String ? raw['iroh'] as String : '',
     );
   }
 
@@ -200,6 +214,7 @@ class PairedDevice {
     ramBytes: invite.ramBytes,
     platform: invite.platform,
     ollama: invite.ollama,
+    irohTicket: invite.irohTicket,
   );
 
   @override

@@ -13,6 +13,7 @@ import '../core/network_info.dart';
 import '../core/pair_payload.dart';
 import '../core/qr_pairing.dart';
 import '../mesh/discovery.dart';
+import '../mesh/iroh_link.dart' show IrohLink, IrohStatus;
 import '../mesh/mesh_service.dart';
 import 'cable_pair_page.dart';
 import 'components/nexus_ui.dart';
@@ -171,6 +172,11 @@ class _PairSheetState extends State<_PairSheet> {
   bool _pairing = false;
   String? _error;
 
+  /// The anywhere ticket a scanned code carried, held until the pairing it
+  /// belongs to succeeds — there is no row to write it to before that.
+  String? _scannedTicketFor;
+  String? _scannedTicket;
+
   /// Camera scanning needs a real camera; the phone can scan, desktop types.
   bool get _canScan =>
       defaultTargetPlatform == TargetPlatform.android ||
@@ -266,6 +272,10 @@ class _PairSheetState extends State<_PairSheet> {
             .where((d) => d.id == payload.id)
             .expand((d) => [d.address, ...d.addresses])) {
       add(a);
+    }
+    if (payload.irohTicket.isNotEmpty) {
+      _scannedTicketFor = payload.id;
+      _scannedTicket = payload.irohTicket;
     }
     setState(() {
       _codeController.text = payload.code;
@@ -387,6 +397,14 @@ class _PairSheetState extends State<_PairSheet> {
     if (!mounted) return;
     setState(() => _pairing = false);
     if (result.ok) {
+      // The scanned ticket belongs to the row that pairing just made: with it,
+      // the two devices can reach each other the moment they leave this Wi-Fi.
+      final String? ticketFor = _scannedTicketFor;
+      final String? ticket = _scannedTicket;
+      if (ticketFor != null && ticket != null && ticket.isNotEmpty) {
+        await widget.mesh.setIrohTicket(ticketFor, ticket);
+      }
+      if (!mounted) return;
       HapticFeedback.lightImpact();
       Navigator.pop(context);
       ScaffoldMessenger.of(context).showSnackBar(
@@ -396,6 +414,88 @@ class _PairSheetState extends State<_PairSheet> {
       );
     } else {
       setState(() => _error = result.error);
+    }
+  }
+
+  /// Takes the ticket the other device shows and keeps it with its pairing row.
+  Future<void> _enterTicket() async {
+    final peers = widget.mesh.pairedDevices.toList()
+      ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    if (peers.isEmpty) {
+      setState(
+        () => _error = 'Pair with the other device first, then paste its '
+            'ticket here.',
+      );
+      return;
+    }
+    final controller = TextEditingController();
+    String chosen = peers.first.id;
+    final bool? save = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) => StatefulBuilder(
+        builder: (BuildContext context, StateSetter setDialog) => AlertDialog(
+          title: const Text('The other device’s ticket'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Text(
+                'On the other device: Settings → Reach this device from '
+                'anywhere. Copy its ticket and paste it here.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 12),
+              CupertinoTextField(
+                controller: controller,
+                autofocus: true,
+                placeholder: 'nexus://iroh?t=…',
+                padding: const EdgeInsets.all(10),
+              ),
+              if (peers.length > 1) ...<Widget>[
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final peer in peers)
+                      ChoiceChip(
+                        label: Text(peer.name),
+                        selected: chosen == peer.id,
+                        onSelected: (_) => setDialog(() => chosen = peer.id),
+                      ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+    final String ticket = controller.text.trim();
+    controller.dispose();
+    if (save != true || !mounted) return;
+    final bool ok = await widget.mesh.setIrohTicket(chosen, ticket);
+    if (!mounted) return;
+    setState(
+      () => _error = ok
+          ? null
+          : 'That does not look like a ticket. Copy the whole line from the '
+                'other device.',
+    );
+    if (ok) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Ticket saved — reach works from anywhere.')),
+      );
     }
   }
 
@@ -714,9 +814,98 @@ class _PairSheetState extends State<_PairSheet> {
               label: const Text('Show a new code'),
             ),
           const SizedBox(height: 14),
+          _buildAnywhere(context),
+          const SizedBox(height: 14),
           _buildInboundRequests(context),
         ],
       ),
+    );
+  }
+
+  /// The anywhere half of pairing: this device's iroh ticket as a QR and a
+  /// short code, plus the way to enter the other device's.
+  ///
+  /// It is on the same screen as the code because it is the same act — "this
+  /// is how you reach me" — and it is below the LAN code because the LAN code
+  /// is still the fast path when both devices are on one Wi-Fi.
+  Widget _buildAnywhere(BuildContext context) {
+    final IrohLink? link = widget.mesh.irohLink;
+    if (link == null) return const SizedBox.shrink();
+    final bool ready = link.status == IrohStatus.ready && link.ticket.isNotEmpty;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          'Reach from anywhere',
+          style: Theme.of(context).textTheme.titleMedium,
+        ),
+        const SizedBox(height: 6),
+        Text(
+          'The ticket below is this device’s address outside your Wi-Fi. It '
+          'does not change, and it keeps working on mobile data or behind two '
+          'routers.',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        if (ready) ...<Widget>[
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Center(
+              child: QrImageView(
+                data: link.ticket,
+                size: 132,
+                backgroundColor: Colors.white,
+                errorCorrectionLevel: QrErrorCorrectLevel.Q,
+                eyeStyle: const QrEyeStyle(
+                  eyeShape: QrEyeShape.square,
+                  color: Color(0xFF0B0F14),
+                ),
+                dataModuleStyle: const QrDataModuleStyle(
+                  dataModuleShape: QrDataModuleShape.square,
+                  color: Color(0xFF0B0F14),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Center(
+            child: Text(
+              link.shortCode,
+              style: NexusType.title.copyWith(
+                fontWeight: FontWeight.w700,
+                letterSpacing: 3,
+                fontFeatures: const [FontFeature.tabularFigures()],
+                color: NexusColors.text,
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            link.sentence,
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: NexusColors.muted,
+            ),
+          ),
+        ] else
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              link.sentence,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+        const SizedBox(height: 10),
+        OutlinedButton.icon(
+          onPressed: () => unawaited(_enterTicket()),
+          icon: const Icon(Icons.content_paste_rounded, size: 16),
+          label: const Text('Enter the other device’s ticket'),
+        ),
+      ],
     );
   }
 
