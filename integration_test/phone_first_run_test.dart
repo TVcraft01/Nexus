@@ -83,7 +83,7 @@ void main() {
     );
 
     // 2. A reminder: the real Chat field, with the sentence started.
-    await tester.ensureVisible(find.byKey(kNexusFirstRunReminder));
+    await revealCard(tester, kNexusFirstRunReminder);
     await tester.tap(find.byKey(kNexusFirstRunReminder));
     await settle(tester, frames: 10);
     expect(
@@ -100,7 +100,7 @@ void main() {
 
     // 3. A job this device can do: the real Actions page.
     await tapTab(tester, 'Home');
-    await tester.ensureVisible(find.byKey(kNexusFirstRunActions));
+    await revealCard(tester, kNexusFirstRunActions);
     await tester.tap(find.byKey(kNexusFirstRunActions));
     await pumpUntil(
       tester,
@@ -122,7 +122,7 @@ void main() {
     // 4. Pairing: the real sheet, which is the point of the app. Its own title
     //    is what is looked for — a QR button is a platform question, and this
     //    test is about the row reaching the sheet at all.
-    await tester.ensureVisible(find.byKey(kNexusFirstRunPair));
+    await revealCard(tester, kNexusFirstRunPair);
     await tester.tap(find.byKey(kNexusFirstRunPair));
     await pumpUntil(
       tester,
@@ -143,7 +143,7 @@ void main() {
     await settle(tester, frames: 10);
 
     // 5. Skip takes the card away.
-    await tester.ensureVisible(find.byKey(kNexusFirstRunSkip));
+    await revealCard(tester, kNexusFirstRunSkip);
     await tester.tap(find.byKey(kNexusFirstRunSkip));
     await settle(tester, frames: 10);
     await pumpUntilGone(
