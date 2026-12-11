@@ -306,10 +306,19 @@ class _ErrorLogPageState extends State<ErrorLogPage> {
       ),
     );
 
+    // Every row ends in something that helps. When the page was opened without
+    // the handler an entry asks for — a build that cannot retry, or cannot open
+    // the system page — copying the detail takes its place rather than the row
+    // offering nothing.
+    final Widget copy = button(
+      entry.actionLabel ?? 'Copy detail',
+      () => unawaited(_copyDetail(entry)),
+    );
+
     return switch (entry.action) {
       FailureAction.retry =>
         widget.onRetry == null
-            ? const <Widget>[]
+            ? <Widget>[copy]
             : <Widget>[
                 button(
                   entry.actionLabel ?? 'Try again',
@@ -318,7 +327,7 @@ class _ErrorLogPageState extends State<ErrorLogPage> {
               ],
       FailureAction.openSettings =>
         widget.onOpenSettings == null
-            ? const <Widget>[]
+            ? <Widget>[copy]
             : <Widget>[
                 button(
                   entry.actionLabel ?? 'Open Settings',
