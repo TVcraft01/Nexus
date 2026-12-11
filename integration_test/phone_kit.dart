@@ -120,6 +120,18 @@ Future<void> launchNexus(
     timeout: timeout,
     why: 'the shell did not open',
   );
+  // The welcome page of a fresh install can arrive a frame after the bar does,
+  // and it covers Home. A test that starts under it finds no Home card at all:
+  // that is what "the Talk card is missing" looked like on a new simulator,
+  // where the app had never been opened before. Look again, after the bar.
+  for (int i = 0; i < 12; i++) {
+    if (find.byKey(kNexusWelcomeSkip).evaluate().isNotEmpty) {
+      await tester.tap(find.byKey(kNexusWelcomeSkip));
+      await settle(tester, frames: 6);
+      break;
+    }
+    await tester.pump(const Duration(milliseconds: 100));
+  }
   await settle(tester, frames: 10);
   // The splash mark is a full-screen overlay over the first frames. A picture
   // taken under it is a picture of the splash, not of the screen, so it is
