@@ -102,6 +102,12 @@ for test in "${TESTS[@]}"; do
     echo "STOPPED: $test did not pass on the phone (flutter drive exit $status)."
     echo "The last lines of $log:"
     tail -30 "$log"
+    # The framework's own exception blocks, in full: the summary at the end of
+    # a run says how many there were, never what they were, and the answer is
+    # usually three lines above the failure it caused.
+    echo
+    echo "Every exception block the app reported:"
+    grep -n -A 25 "EXCEPTION CAUGHT" "$log" || echo "  (none in the log)"
     exit "$status"
   fi
 done

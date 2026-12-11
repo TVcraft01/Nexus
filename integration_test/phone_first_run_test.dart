@@ -7,6 +7,11 @@
 //   * are the three examples above the download, and the download above Skip?
 //   * does each one open a real screen with the work already started?
 //   * does Skip take the card away?
+//
+// Each screen is given time to finish arriving before it is photographed or
+// left (`settle`), and each one is left by its own control — the sheet's Close
+// button, the page's navigator — never by a pop fired into a running
+// animation.
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
@@ -33,6 +38,7 @@ void main() {
       find.byKey(kNexusFirstRunCard),
       why: 'the first-run card',
     );
+    await settle(tester, frames: 10);
     await shot(binding, '22-first-run');
 
     // 1. The order: three examples, then the download, then Skip.
@@ -57,7 +63,7 @@ void main() {
     // 2. A reminder: the real Chat field, with the sentence started.
     await tester.ensureVisible(find.byKey(kNexusFirstRunReminder));
     await tester.tap(find.byKey(kNexusFirstRunReminder));
-    await settle(tester);
+    await settle(tester, frames: 10);
     expect(
       selectedTab(tester),
       4,
@@ -74,49 +80,60 @@ void main() {
     await tapTab(tester, 'Home');
     await tester.ensureVisible(find.byKey(kNexusFirstRunActions));
     await tester.tap(find.byKey(kNexusFirstRunActions));
-    await settle(tester);
     await pumpUntil(
       tester,
       find.byType(ActionsPage),
       why: 'the Actions page from the first-run card',
     );
+    await settle(tester, frames: 10);
     await shot(binding, '24-first-run-actions');
-    // Popped by the page's own navigator rather than by a back-button finder:
-    // the page's header is its own, and a test that needs a particular back
-    // affordance would be testing the header, not the way back.
+    // Popped by the page's own navigator once it has finished arriving, rather
+    // than by a back-button finder: the page's header is its own, and a test
+    // that needs a particular back affordance would be testing the header.
     Navigator.of(tester.element(find.byType(ActionsPage))).pop();
-    await settle(tester);
     await pumpUntilGone(
       tester,
       find.byType(ActionsPage),
       why: 'the Actions page after closing it',
     );
+    await settle(tester, frames: 10);
 
-    // 4. Pairing: the real sheet, which is the point of the app.
+    // 4. Pairing: the real sheet, which is the point of the app. Its own title
+    //    is what is looked for — a QR button is a platform question, and this
+    //    test is about the row reaching the sheet at all.
     await tester.ensureVisible(find.byKey(kNexusFirstRunPair));
     await tester.tap(find.byKey(kNexusFirstRunPair));
-    await settle(tester);
-    // The sheet's own title, which is there whatever the device can scan or
-    // see: a QR button is a platform question, and this test is about the row
-    // reaching the sheet at all.
     await pumpUntil(
       tester,
       find.text('Add device'),
       why: 'the pairing sheet from the first-run card',
     );
+    await settle(tester, frames: 12);
     await shot(binding, '25-first-run-pair');
-    Navigator.of(tester.element(find.text('Add device').first)).pop();
-    await settle(tester);
+    // Left through the navigator the sheet lives on, once it has finished
+    // arriving: a pop fired into a running animation is what failed here
+    // before, and `settle` above is what makes this one safe.
+    Navigator.of(tester.element(find.text('Add device'))).pop();
+    await pumpUntilGone(
+      tester,
+      find.text('Add device'),
+      why: 'the pairing sheet after Close',
+    );
+    await settle(tester, frames: 10);
 
     // 5. Skip takes the card away.
     await tester.ensureVisible(find.byKey(kNexusFirstRunSkip));
     await tester.tap(find.byKey(kNexusFirstRunSkip));
-    await settle(tester);
+    await settle(tester, frames: 10);
     await pumpUntilGone(
       tester,
       find.byKey(kNexusFirstRunCard),
       why: 'the first-run card after Skip',
     );
     await shot(binding, '26-first-run-skipped');
+
+    // Nothing went wrong on the way: a leftover exception is a failure, not a
+    // line in a log.
+    expect(tester.takeException(), isNull);
   });
 }
