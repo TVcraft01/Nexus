@@ -18,6 +18,7 @@
 ///      build where nothing is on 51820 (see `FileTransferService.start`).
 library;
 
+import 'dart:convert' show base64Url;
 import 'dart:io' show File, Platform;
 import 'dart:math' show Random;
 
@@ -25,7 +26,10 @@ import 'package:flutter/foundation.dart'
     show TargetPlatform, debugPrint, defaultTargetPlatform;
 
 import '../mesh/bridge.dart';
+import '../mesh/iroh_link.dart';
 import '../mesh/mesh_service.dart';
+import '../mesh/offline_pairing.dart' show PairingIdentity;
+import 'identity_seed_store.dart';
 import 'agent/agent_dashboard.dart';
 import 'agent/agent_records.dart' show AgentDefinition;
 import 'agent/agent_runner.dart';
@@ -59,6 +63,7 @@ class AppServices {
     required this.store,
     required this.identity,
     required this.mesh,
+    this.iroh,
     this.agents,
     this.agentService,
     this.dashboard,
@@ -70,6 +75,10 @@ class AppServices {
   final NexusStore store;
   final DeviceInfo identity;
   final MeshService mesh;
+
+  /// The anywhere link (iroh): null on a launch that never made one. It is the
+  /// last route the mesh tries, never the first — see [MeshService.attachIroh].
+  final IrohLink? iroh;
 
   /// Agent definitions and the opt-in usage log, on this device's disk.
   final AgentStore? agents;
@@ -157,6 +166,19 @@ Future<AppServices> startAppServices({
     capabilityProbe: capabilityProbe,
   );
   await mesh.start();
+
+  // The anywhere link starts after the LAN listener: the local path is the one
+  // that must work even when this fails. A bind that fails (no native library,
+  // no keyring) leaves the mesh exactly as it was and the Settings row says so
+  // in one sentence.
+  final IrohLink iroh = IrohLink(
+    IrohFlutterEndpoint.bind,
+    enabled: store.irohReach,
+  );
+  mesh.attachIroh(iroh);
+  if (iroh.enabled) {
+    await iroh.start(await irohSecretForThisDevice());
+  }
 
   // Agent definitions are data, so they are read before anything can run: a
   // launch that restored no agents would show an empty dashboard and quietly
@@ -311,6 +333,7 @@ Future<AppServices> startAppServices({
     store: store,
     identity: identity,
     mesh: mesh,
+    iroh: iroh,
     agents: agents,
     agentService: agentService,
     dashboard: dashboard,
@@ -369,10 +392,41 @@ Future<AgentOutcome> _nothingToRunYet(AgentDefinition agent) async =>
 /// Android foreground service and the listening socket on 51820 — and leaves
 /// the process able to start again.
 Future<void> stopAppServices(AppServices services) async {
+  services.iroh?.dispose();
   await services.bridge?.stop();
   await services.dashboard?.stop();
   await services.agentService?.dispose();
   await services.mesh.stop();
+}
+
+/// The iroh key for this device, derived from the identity seed offline
+/// pairing already keeps in the platform's secret store.
+///
+/// The seed is made here, once, if this device never paired offline: the
+/// endpoint's identity has to be the device's identity, so it cannot be a
+/// second random key that appears the first time somebody is off the LAN.
+/// Null when the store cannot be read — the link then stays unavailable rather
+/// than inventing an identity that would change on the next launch.
+Future<List<int>?> irohSecretForThisDevice({IdentitySeedStore? store}) async {
+  try {
+    final IdentitySeedStore seeds =
+        store ?? identitySeedStoreForThisPlatform();
+    Map<String, dynamic>? saved = await seeds.read();
+    if (saved == null) {
+      final PairingIdentity fresh = await PairingIdentity.generate();
+      saved = await fresh.toJson();
+      await seeds.write(saved);
+    }
+    final Object? seed = saved['seed'];
+    if (seed is! String || seed.isEmpty) return null;
+    final List<int> secret = await irohSecretForSeed(base64Url.decode(seed));
+    return secret;
+  } catch (error) {
+    // The type only: a stack trace from a key store can carry a path, and the
+    // seed must never reach a log.
+    debugPrint('NEXUS iroh: no identity seed (${error.runtimeType})');
+    return null;
+  }
 }
 
 /// A clipboard kept in a file, turned on only by `NEXUS_CLIPBOARD_FILE=<path>`.

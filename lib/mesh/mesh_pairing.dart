@@ -139,9 +139,34 @@ mixin _MeshPairing on _MeshBase {
         code: code,
         ip: ips.isNotEmpty ? ips.first : null,
         ips: ips,
+        // Public half of this device's anywhere identity, so a device that
+        // scans or pastes this code is reachable from the first message, not
+        // only after somebody remembers to exchange tickets. Empty when the
+        // link is off: the other side then has the LAN path alone, and its
+        // Settings row says so.
+        irohTicket: irohLink?.ticket ?? '',
       ),
       expiresAt: pendingCodeExpiry!,
     );
+  }
+
+  /// Remembers the anywhere ticket of an already-paired device.
+  ///
+  /// The ticket is public (it is the device's address, not a secret), so the
+  /// one thing to get right is where it is kept: with the pairing row, next to
+  /// the secret it belongs to. A wrong or empty ticket is refused here; a
+  /// ticket for an unknown device is ignored, because there is no row to
+  /// attach it to and inventing one would be a pairing nobody approved.
+  Future<bool> setIrohTicket(String deviceId, String ticket) async {
+    final peer = _paired[deviceId];
+    final value = ticket.trim();
+    if (peer == null || value.isEmpty) return false;
+    if (peer.irohTicket == value) return true;
+    peer.irohTicket = value;
+    store.upsertPaired(peer.toJson());
+    await store.save();
+    notifyListeners();
+    return true;
   }
 
   /// Starts "show my QR": a minimal single-use v2 token valid ~120s.

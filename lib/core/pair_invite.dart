@@ -108,6 +108,7 @@ class PairInvite {
     this.ollama = false,
     this.meshCode = '',
     this.meshPort = 0,
+    this.irohTicket = '',
   });
 
   /// What the other user sees on their screen — "Paired with My phone".
@@ -146,6 +147,12 @@ class PairInvite {
   /// bigger model on it without another round trip, and the Devices screen can
   /// add up the mesh's RAM from the list it already has.
   final int? ramBytes;
+
+  /// The other device's anywhere ticket (see lib/mesh/iroh_link.dart), or
+  /// empty when its build has no peer-to-peer link or the switch was off. A
+  /// code with one pairs over the LAN *and* leaves a route for later, when the
+  /// two devices are not on the same network.
+  final String irohTicket;
 
   /// The platform token the other device named — `linux`, `android`, `macos`.
   ///
@@ -187,6 +194,7 @@ class PairInvite {
     ollama: ollama,
     meshCode: code,
     meshPort: port,
+    irohTicket: irohTicket,
   );
 
   /// Whether the PC said Ollama was answering when it showed this code.
@@ -226,6 +234,7 @@ class PairInvite {
     // it against the file link's port.
     if (meshCode.isNotEmpty && meshPort > 0) 'mesh_code': meshCode,
     if (meshCode.isNotEmpty && meshPort > 0) 'mesh_port': '$meshPort',
+    if (irohTicket.isNotEmpty) 'iroh': irohTicket,
   });
 
   /// The PC's code: the same identity, plus the two fields a phone needs to
@@ -247,6 +256,7 @@ class PairInvite {
     if (ollama) 'ollama': true,
     if (meshCode.isNotEmpty && meshPort > 0) 'mesh_code': meshCode,
     if (meshCode.isNotEmpty && meshPort > 0) 'mesh_port': meshPort,
+    if (irohTicket.isNotEmpty) 'iroh': irohTicket,
   });
 
   /// Reads a scanned string, or null when it is not a Nexus pairing code.
@@ -298,6 +308,7 @@ class PairInvite {
       ollama: decoded['ollama'] == true,
       meshCode: _field(decoded, 'mesh_code') ?? '',
       meshPort: _intOf(decoded, 'mesh_port'),
+      irohTicket: _field(decoded, 'iroh') ?? '',
     );
   }
 
@@ -353,6 +364,7 @@ class PairInvite {
       // pair of facts a scan needs to complete the pairing the code began.
       meshCode: mesh.code,
       meshPort: mesh.port,
+      irohTicket: mesh.irohTicket,
     );
   }
 

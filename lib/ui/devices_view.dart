@@ -25,6 +25,10 @@ import 'theme.dart';
 // layer; re-exported so this file's callers keep one import for both.
 export 'components/nexus_ui.dart' show platformIcon, platformLabel;
 
+/// The sentence a device sheet shows when no route to that device exists —
+/// neither the LAN nor the anywhere link.
+const Key kNexusNoRouteSentence = Key('nexus-no-route-sentence');
+
 /// The connection supervisor's live verdict that this paired link is down and
 /// being retried *right now*, or null when it has nothing to say: the
 /// supervisor is not running, or this peer was never watched. Null means the
@@ -498,6 +502,9 @@ class _DeviceDetailSheetState extends State<_DeviceDetailSheet> {
     final visible = mesh.isVisible(device.id);
     final lastSeen = mesh.lastSeenAt(device.id);
     final retry = _retryingLink(mesh, device.id);
+    // Null while a route exists or is being tried: this is only ever the
+    // sentence for "there is no way through", never a progress line.
+    final noRoute = mesh.noRouteSentenceFor(device.id);
 
     // Same three states as the row it was opened from, so the sheet never
     // contradicts the row that led here.
@@ -549,6 +556,16 @@ class _DeviceDetailSheetState extends State<_DeviceDetailSheet> {
                   ),
                 ],
               ),
+              if (noRoute != null) ...<Widget>[
+                const SizedBox(height: NexusSpace.md),
+                Text(
+                  noRoute,
+                  key: kNexusNoRouteSentence,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: palette.textSecondary,
+                  ),
+                ),
+              ],
               if (capabilities.isNotEmpty) ...[
                 const SizedBox(height: NexusSpace.xl),
                 Text(

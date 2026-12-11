@@ -181,6 +181,7 @@ import 'mesh/file_transfer_service.dart'
         NexusRequestResult,
         ReceivedFile,
         kFileTransferPort;
+import 'mesh/iroh_link.dart' show IrohLink;
 import 'mesh/mesh_lifecycle.dart' show MeshLifecycleObserver;
 import 'mesh/mesh_service.dart'
     show

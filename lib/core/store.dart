@@ -123,6 +123,17 @@ class NexusStore {
   set broadcastDiscovery(bool value) =>
       _settings()['broadcastDiscovery'] = value;
 
+  /// Whether paired devices may reach this one from another network over the
+  /// peer-to-peer link (see lib/mesh/iroh_link.dart). ON on a fresh install:
+  /// the switch exists for the person who does not want it, and the link still
+  /// tries a direct connection before any relay. Off means the endpoint is not
+  /// even bound, so no iroh code path runs. A stored value always wins.
+  bool get irohReach =>
+      ((_data['settings'] as Map<String, dynamic>?)?['irohReach'] as bool?) ??
+      true;
+
+  set irohReach(bool value) => _settings()['irohReach'] = value;
+
   /// Whether this device may pair with new devices. OFF on a fresh install:
   /// pairing is explicit and user-controlled — showing a QR / typing a code
   /// is consent, but nothing pairs silently and no inbound request is

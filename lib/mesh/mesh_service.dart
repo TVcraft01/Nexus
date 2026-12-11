@@ -37,6 +37,7 @@ import '../core/watchdog_latch.dart';
 import 'connection_supervisor.dart';
 import 'connectivity_monitor.dart';
 import 'discovery.dart';
+import 'iroh_link.dart';
 import 'mesh_transport.dart';
 import 'serial_bridge.dart';
 import 'tcp_discovery.dart';
@@ -88,6 +89,11 @@ class PairedDevice {
   bool capabilitiesAnnounced;
   bool announcedCapsVerified;
 
+  /// The peer's anywhere ticket (see `iroh_link.dart`), learned when the two
+  /// devices paired. Empty for a peer paired by a build without the link; the
+  /// LAN path is then the only one, which is exactly what that row knows.
+  String irohTicket;
+
   PairedDevice({
     required this.id,
     required this.name,
@@ -102,6 +108,7 @@ class PairedDevice {
     Set<String>? announcedCaps,
     this.capabilitiesAnnounced = false,
     this.announcedCapsVerified = false,
+    this.irohTicket = '',
   }) : addresses = addresses ?? [address],
        announcedCaps = announcedCaps ?? <String>{};
 
@@ -119,6 +126,7 @@ class PairedDevice {
     'announcedCaps': announcedCaps.toList()..sort(),
     'capabilitiesAnnounced': capabilitiesAnnounced,
     'announcedCapsVerified': announcedCapsVerified,
+    if (irohTicket.isNotEmpty) 'irohTicket': irohTicket,
   };
 
   factory PairedDevice.fromJson(Map<String, dynamic> json) => PairedDevice(
@@ -145,6 +153,9 @@ class PairedDevice {
         <String>{},
     capabilitiesAnnounced: json['capabilitiesAnnounced'] == true,
     announcedCapsVerified: json['announcedCapsVerified'] == true,
+    irohTicket: json['irohTicket'] is String
+        ? json['irohTicket'] as String
+        : '',
   );
 }
 
@@ -597,6 +608,14 @@ abstract class _MeshBase extends ChangeNotifier
   /// ANSWER, or a delegated question would bounce between devices forever.
   /// Also advertised in ping/pong, so peers can find who to escalate to.
   LocalBrain? brain;
+
+  /// The anywhere link (iroh), when this build has one. Null on a build with
+  /// no peer-to-peer transport, which is the same as the user's switch being
+  /// off: every path in [_outboundSocket] below stays exactly as it was.
+  ///
+  /// It is the last route tried, never the first — the LAN path above it is
+  /// the fast one at home, and only a failed LAN dial makes iroh dial at all.
+  IrohLink? irohLink;
 
   /// deviceId → whether it advertises a local brain of its own.
   final Map<String, bool> _peerHasBrain = {};
@@ -1061,6 +1080,32 @@ abstract class _MeshBase extends ChangeNotifier
     return _reachability[id] ?? PeerReach.unreachable;
   }
 
+  /// The one sentence a screen shows when [id] cannot be reached by any path
+  /// this build has: no LAN route and no working anywhere link.
+  ///
+  /// Null while a route exists or is still being tried — a row that said "no
+  /// route" during a reconnect would be a spinner with words. Two different
+  /// truths are said here, because the fix differs: the link is off or broken,
+  /// or the link is fine but this peer has no ticket to dial.
+  String? noRouteSentenceFor(String id) {
+    if (isOnline(id) || isVisible(id)) return null;
+    final PairedDevice? peer = _paired[id];
+    final IrohLink? link = irohLink;
+    if (peer == null) return null;
+    if (link != null &&
+        link.enabled &&
+        (link.status == IrohStatus.starting || link.status == IrohStatus.ready)) {
+      if (link.status == IrohStatus.starting) return null;
+      if (peer.irohTicket.isNotEmpty) return null;
+      return '${peer.name} is not on this network. This device can reach it '
+          'from anywhere once it has the other device’s ticket — pair it again '
+          'on the same Wi-Fi, or paste its ticket in Add device.';
+    }
+    return '${peer.name} is not on this network, and the anywhere link is off '
+        'on this device. Turn on “Reach this device from anywhere (iroh)” on '
+        'both devices to reach it on mobile data or from another Wi-Fi.';
+  }
+
   /// Plain text for Settings: the UDP flag, then one line per paired device.
   /// Nothing here is a guess — each word comes from the pass that proved it.
   String get discoveryStatusLine {
@@ -1500,6 +1545,23 @@ abstract class _MeshBase extends ChangeNotifier
           return socket;
         } catch (_) {
           // Unreachable via this address and port — try the next one.
+        }
+      }
+    }
+    // No LAN address answered. This is the case the anywhere link exists for:
+    // two home routers, mobile data, a PC behind CGNAT. A probe (cache false)
+    // never takes this road — it is a sweep of local hosts, and a dial over
+    // the internet is not a fact about the local network.
+    if (cache) {
+      final IrohLink? link = irohLink;
+      if (link != null) {
+        final Socket? socket = await link.linkTo(peer.id, peer.irohTicket);
+        if (socket != null) {
+          _outbound[peer.id] = socket;
+          _inboundPeer[socket] =
+              peer.id; // so replies on this socket are attributed
+          _onClientSocket(socket);
+          return socket;
         }
       }
     }
@@ -2193,6 +2255,17 @@ class MeshService extends _MeshBase
     with _MeshPairing, _MeshRelay, _MeshSync, _MeshFiles, _MeshOffline {
   /// The canonical mesh port.
   static const int defaultPort = 51820;
+
+  /// Attaches the anywhere link (see lib/mesh/iroh_link.dart).
+  ///
+  /// Inbound connections it accepts are handed to the same frame path as a LAN
+  /// socket, and a dial that found no LAN route falls through to
+  /// [IrohLink.linkTo] — so pairing, presence, the brain handoff and the file
+  /// fetch all cross it without knowing it exists.
+  void attachIroh(IrohLink link) {
+    irohLink = link;
+    link.onInbound = _onClientSocket;
+  }
 
   /// The ports to try, in order, when dialling one address of a peer: the
   /// canonical mesh port first, then the peer's announced (stored) port.
