@@ -125,7 +125,7 @@ workflows:
           echo "NEXUS_BUILD_DATE=$(date -u +%Y-%m-%d)" >> "$CM_ENV"
           cat "$CM_ENV"
 
-      - name: Run the ten UI tests on a 375 x 667 iPhone simulator
+      - name: Run the UI tests on a 375 x 667 iPhone simulator
         script: |
           set -uo pipefail
 
