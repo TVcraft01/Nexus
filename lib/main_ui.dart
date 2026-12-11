@@ -7437,11 +7437,14 @@ class _DevicesTabState extends State<DevicesTab> {
         color: c.accent,
       ),
       child: ListView(
+        // Enough room under the last row that the Discover button is never
+        // the thing a small phone's fold cuts in half: it sat exactly on the
+        // edge in the review, which reads as a button nobody can reach.
         padding: const EdgeInsets.fromLTRB(
           NexusLayout.gutter,
           0,
           NexusLayout.gutter,
-          28,
+          48,
         ),
         children: <Widget>[
           // The one request waiting for a person, above everything: it is the

@@ -266,7 +266,11 @@ class NexusHomeGrid extends StatelessWidget {
         key: kNexusTileChat,
         icon: Icons.forum_outlined,
         title: 'Chat',
-        subtitle: 'Type or talk. No model needed.',
+        // "Type or talk. No model needed." was two claims, and both were
+        // wrong on this phone: talking needs Android, and a real answer needs
+        // a model — the quick ones (time, sums, actions) do not, which is what
+        // the card says now.
+        subtitle: 'Type a question. Quick answers need no model.',
         onTap: onOpenChat,
       ),
     ];
