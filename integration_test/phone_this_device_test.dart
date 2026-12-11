@@ -41,15 +41,16 @@ Future<void> _scrollTo(
   Finder? list,
 }) async {
   final Finder target = list ?? find.byKey(kNexusSettingsList);
-  for (int i = 0; i < 14; i++) {
-    if (find.byKey(key).evaluate().isNotEmpty) {
-      await settle(tester, frames: 3);
-      return;
-    }
-    await tester.drag(target, const Offset(0, -260));
-    await settle(tester, frames: 3);
-  }
-  fail('after 14 drags, the list still did not show $key');
+  // From the top every time: a row may be above the current position.
+  await tester.drag(target, const Offset(0, 4000));
+  await settle(tester, frames: 4);
+  await tester.dragUntilVisible(
+    find.byKey(key),
+    target,
+    const Offset(0, -220),
+    maxIteration: 40,
+  );
+  await settle(tester, frames: 3);
 }
 
 /// Leaves the app in light mode.
@@ -134,8 +135,6 @@ void main() {
     await _scrollTo(tester, kNexusDarkModeRow);
     await tester.tap(find.byKey(kNexusDarkModeRow));
     await settle(tester, frames: 10);
-    await tester.drag(find.byKey(kNexusSettingsList), const Offset(0, 2600));
-    await settle(tester, frames: 4);
     await _scrollTo(tester, kNexusThisDeviceRow);
     await tester.tap(find.byKey(kNexusThisDeviceRow));
     await settle(tester, frames: 10);
