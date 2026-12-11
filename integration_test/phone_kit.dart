@@ -12,7 +12,7 @@
 // waits for a quiet that never comes. [settle] pumps a fixed number of frames
 // instead, and [pumpUntil] waits for one thing with a deadline.
 import 'package:flutter/foundation.dart' show debugPrint;
-import 'package:flutter/material.dart' show Key, Scrollable;
+import 'package:flutter/material.dart' show Key, Scrollable, Switch;
 import 'package:flutter/services.dart' show MissingPluginException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
