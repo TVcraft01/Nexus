@@ -888,11 +888,17 @@ class _HomeListState extends State<_HomeList> {
     // covers the tallest case on the smallest phone; the grid is ten cards,
     // so building it early is cheap.
     cacheExtent: 2000,
-    padding: const EdgeInsets.fromLTRB(
+    // The same bottom room `NexusPage` leaves: the bar is translucent and the
+    // list scrolls under it, so a fixed 40 pt cut the last row — "Not paired
+    // yet." and its Pair a device button — in half on a fresh install.
+    padding: EdgeInsets.fromLTRB(
       NexusSpace.page,
       NexusSpace.xl,
       NexusSpace.page,
-      NexusSpace.huge,
+      NexusSpace.xxxl +
+          NexusSpace.xxl +
+          NexusSpace.lg +
+          MediaQuery.paddingOf(context).bottom,
     ),
     children: widget.children,
   );

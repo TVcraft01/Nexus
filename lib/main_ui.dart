@@ -2869,6 +2869,7 @@ class _NexusShellState extends State<NexusShell> {
           onOpenSettings: () => _select(_settingsIndex),
           onGoHome: () => _select(0),
           store: widget.mesh?.store,
+          mesh: widget.mesh,
         ),
         if (_developerMode) const DeveloperLogsTab(),
       ],
