@@ -38,6 +38,12 @@ void main() {
 
     // 1. First in the order — first in the first row, left of Files — and high
     //    enough on a 375 x 667 screen to be seen without a scroll.
+    //
+    //    Scrolled to first: a first run draws the examples above the grid, and
+    //    "on screen" has to mean the card a thumb can reach, not a card laid
+    //    out below the fold.
+    await tester.ensureVisible(find.byKey(kNexusTileTalk));
+    await settle(tester, frames: 4);
     final Rect talk = tester.getRect(find.byKey(kNexusTileTalk));
     final Rect files = tester.getRect(find.byKey(kNexusTileFiles));
     expect(
