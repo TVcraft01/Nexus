@@ -81,8 +81,16 @@ void main() {
       why: 'the Actions page from the first-run card',
     );
     await shot(binding, '24-first-run-actions');
-    await tester.pageBack();
+    // Popped by the page's own navigator rather than by a back-button finder:
+    // the page's header is its own, and a test that needs a particular back
+    // affordance would be testing the header, not the way back.
+    Navigator.of(tester.element(find.byType(ActionsPage))).pop();
     await settle(tester);
+    await pumpUntilGone(
+      tester,
+      find.byType(ActionsPage),
+      why: 'the Actions page after closing it',
+    );
 
     // 4. Pairing: the real sheet, which is the point of the app.
     await tester.ensureVisible(find.byKey(kNexusFirstRunPair));
