@@ -37,6 +37,14 @@ import 'package:iroh_flutter/iroh_flutter.dart' as iroh;
 /// refused by iroh itself, before a byte of ours is read.
 const String kNexusIrohAlpn = 'nexus/mesh/1';
 
+/// How long an accepted connection may stay silent before the link lets it go.
+///
+/// A QUIC stream is lazy: the peer's first `writeAll` is what announces it. So
+/// an endpoint can complete a connection and then never send a stream, and the
+/// one accept loop the link has would wait on it for ever. Every peer of ours
+/// writes a frame at once; five seconds is many times what that takes.
+const Duration kIrohFirstStreamTimeout = Duration(seconds: 5);
+
 /// What the anywhere link is doing, in the words the Settings row needs.
 enum IrohStatus {
   /// The user turned it off. Nothing is bound and nothing is dialled.
@@ -149,7 +157,22 @@ class IrohFlutterEndpoint implements IrohEndpoint {
     if (_closed) return null;
     final connection = await _endpoint.accept();
     if (connection == null) return null;
-    final (send, recv) = await connection.acceptBi();
+    // A connection that sends no stream is let go here, not waited on: the
+    // loop that called this is the only one the link has, and a silent peer
+    // must not be able to hold it. The throw is caught by `_acceptLoop`, which
+    // then goes back to accepting; the connection itself idles out on its own.
+    final (send, recv) = await connection
+        .acceptBi()
+        .timeout(
+          kIrohFirstStreamTimeout,
+          onTimeout: () {
+            debugPrint('NEXUS iroh: a peer connected and sent no stream');
+            throw TimeoutException(
+              'no stream from an accepted peer',
+              kIrohFirstStreamTimeout,
+            );
+          },
+        );
     return _QuicPipe(send, recv);
   }
 
