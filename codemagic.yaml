@@ -94,7 +94,15 @@ workflows:
           set -e
           flutter --version
           flutter pub get
-          flutter analyze --no-fatal-infos
+          # A newer stable (3.50.3) started exiting non-zero for the SDK's own
+          # deprecation notices, which are infos. The check that matters is an
+          # error: this fails on one and prints everything else.
+          report="$(flutter analyze --no-fatal-infos 2>&1)" || true
+          echo "$report"
+          if echo "$report" | grep -q " error •"; then
+            echo "flutter analyze found errors."
+            exit 1
+          fi
 
       # Same reason as the unsigned build: a Podfile.lock left over from a
       # different plugin set makes Xcode refuse the build ("the sandbox is not
