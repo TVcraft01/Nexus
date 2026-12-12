@@ -1,6 +1,7 @@
 package dev.nexus.nexus
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -62,25 +63,31 @@ class InstalledAppsTest {
   }
 
   @Test
-  fun `the audio probes ask for music player, app music and audio files`() {
-    val probes = InstalledApps.audioProbes()
+  fun `the audio probes ask for music player, app music, audio files and media buttons`() {
+    val probes = InstalledApps.audioProbes().map { it.action to it.receiver }
+    assertEquals(4, probes.size)
+    assertTrue(probes.contains(InstalledApps.ACTION_MUSIC_PLAYER to false))
+    assertTrue(probes.contains(InstalledApps.ACTION_MAIN to false))
+    assertTrue(probes.contains(InstalledApps.ACTION_VIEW to false))
+    // Musify 10.6.0 answers only this one, as a receiver.
+    assertTrue(probes.contains(InstalledApps.ACTION_MEDIA_BUTTON to true))
+  }
 
-    // The literals are what Android actually matches, so assert on them rather
-    // than on the constants (which could drift with a rename).
+  @Test
+  fun `a media button answer only counts when the app may play audio`() {
+    // Musify 10.6.0, on the real phone: takes media keys and asks for the
+    // playback permission.
     assertTrue(
-      "the old MUSIC_PLAYER intent is still asked",
-      probes.any { it.action == "android.intent.action.MUSIC_PLAYER" },
+      InstalledApps.declaresMediaPlayback(
+        arrayOf(
+          "android.permission.INTERNET",
+          "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+        ),
+      ),
     )
-    assertTrue(
-      "the launcher's music bucket is asked",
-      probes.any {
-        it.action == "android.intent.action.MAIN" &&
-          it.category == "android.intent.category.APP_MUSIC"
-      },
-    )
-    assertTrue(
-      "anything that opens an audio file is asked",
-      probes.any { it.action == "android.intent.action.VIEW" && it.mimeType == "audio/*" },
-    )
+    // Termux and KDE Connect answer media buttons and declare nothing.
+    assertFalse(InstalledApps.declaresMediaPlayback(arrayOf("android.permission.INTERNET")))
+    assertFalse(InstalledApps.declaresMediaPlayback(null))
+    assertFalse(InstalledApps.declaresMediaPlayback(emptyArray()))
   }
 }
