@@ -82,6 +82,16 @@ class AppDirectory {
       }
       _apps = sortApps(read);
       _loaded = true;
+      // One line per list, so a real phone can be checked from its own log:
+      // "NEXUS apps: listApps returned 132 apps". Nothing personal is written
+      // — only counts, plus the player labels, which are the point of the
+      // music fix.
+      debugPrint(
+        method == 'musicPlayers'
+            ? 'NEXUS apps: $method returned ${_apps.length} players: '
+                  '${_apps.map((a) => a.label).join(', ')}'
+            : 'NEXUS apps: $method returned ${_apps.length} apps',
+      );
     } catch (error) {
       debugPrint('NEXUS apps: $method failed: $error');
       _loaded = false;

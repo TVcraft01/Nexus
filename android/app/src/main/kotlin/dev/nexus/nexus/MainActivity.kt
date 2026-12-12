@@ -3447,21 +3447,23 @@ class MainActivity : FlutterActivity() {
                 val q = name.trim()
                 val lower = contactMatchKey(q)
                 if (lower.isEmpty()) return@use Triple(null, null, emptyList())
-                // Exact (case/accents folded) match dials straight away. When
-                // the user's wording is a word inside a longer display name
-                // ("call TVcraft01" -> "TVcraft01 Dad"), a strong word-boundary
-                // substring match dials too — the full word they said is right
-                // there in the contact name. Short queries stay exact-only so
-                // "call a" never rings Anna by accident.
-                val matched = allNames.firstOrNull { contactMatchKey(it) == lower }
-                    ?: if (lower.length >= 3) allNames.firstOrNull {
-                        Regex("\\b" + Regex.escape(lower)).containsMatchIn(contactMatchKey(it))
-                    } else null
+                // One name from the best tier dials. Two names in that same
+                // tier are a question (noContactResult offers them), because
+                // ringing the wrong person is worse than asking. The tiers,
+                // and the normaliser that strips emoji and symbols — so a
+                // contact saved as <3maman💚 answers to "maman" — live in
+                // ContactNames.kt.
+                val best = matchContactNames(allNames.toList(), q)
+                val matched = if (best != null && best.names.size == 1) best.names.first() else null
                 // Normalize once, here, so calls, the dialer fallback, texts
                 // and video all receive the same clean international number.
                 val number = matched?.let { numberByName[it] }
                     ?.let { e164Number(it, simCountryIso()) }
-                val ranked = rankedContactMatches(numberByName.keys.toList(), name)
+                val ranked = if (best != null && best.names.size > 1) {
+                    best.names.take(5)
+                } else {
+                    rankedContactMatches(numberByName.keys.toList(), name)
+                }
                 Triple(number, matched, ranked)
             } ?: Triple(null, null, emptyList())
         } catch (e: Exception) {
@@ -3684,10 +3686,7 @@ val COUNTRY_CALLING_CODES: Map<String, String> = mapOf(
 
 /// Lowercased with diacritics folded ("café" -> "cafe") so typed queries
 /// without accents still match real contact names.
-fun contactMatchKey(s: String): String {
-    val folded = java.text.Normalizer.normalize(s.trim(), java.text.Normalizer.Form.NFD)
-    return folded.replace(Regex("\\p{Mn}+"), "").lowercase()
-}
+fun contactMatchKey(s: String): String = normaliseContactName(s)
 
 /// The closest matches for [query], best first (same tiers as above),
 /// deduplicated and capped at [limit] — what the assistant offers when the
