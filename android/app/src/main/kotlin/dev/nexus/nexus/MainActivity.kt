@@ -3,6 +3,7 @@ package dev.nexus.nexus
 import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.SearchManager
 import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -701,6 +702,24 @@ class MainActivity : FlutterActivity() {
                     requestCalendarEvents(
                         result,
                         args?.get("when")?.toString() ?: "today",
+                    )
+                } else if (call.method == "listApps") {
+                    // Every app with a launcher icon, sorted, so "open <app>"
+                    // and the app picker stop working from a fixed list.
+                    result.success(listApps())
+                } else if (call.method == "musicPlayers") {
+                    // Every app that answers an audio intent — not a list of
+                    // known services, so a third-party player counts too.
+                    result.success(musicPlayers())
+                } else if (call.method == "musicSearchOn") {
+                    // "play <track> on <player>": the named player's own
+                    // search, or a plain launch when it has none.
+                    val args = call.arguments as? Map<*, *>
+                    result.success(
+                        musicSearchOn(
+                            args?.get("package")?.toString() ?: "",
+                            args?.get("query")?.toString() ?: "",
+                        ),
                     )
                 } else if (call.method == "callNumber") {
                     // Resolving a name needs READ_CONTACTS, requested on first
@@ -1506,6 +1525,117 @@ class MainActivity : FlutterActivity() {
     /// Opens an installed app by name. The Dart side usually knows the exact
     /// package (its alias map), which is tried first; otherwise the display
     /// name of every installed app is fuzzy-matched, so "open deezer" and
+    /// Every app that has a launcher icon and can be opened, as
+    /// `[{id, label}]` sorted by label. The package manager is the only
+    /// source: a home screen that changes must not need a new build.
+    ///
+    /// `QUERY_ALL_PACKAGES` in the manifest is what makes this list complete
+    /// on Android 11+, where package visibility is filtered by default.
+    private fun listApps(): List<Map<String, Any?>> {
+        val launcher = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+        val entries = packageManager.queryIntentActivities(launcher, 0).mapNotNull { ri ->
+            val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
+            val label = try {
+                ri.loadLabel(packageManager)?.toString()?.trim()
+            } catch (e: Exception) {
+                null
+            }
+            InstalledApps.AppEntry(pkg, label?.takeIf { it.isNotEmpty() } ?: pkg)
+        }
+        return InstalledApps.sortAndDedupe(entries, skip = packageName)
+            .map { mapOf("id" to it.id, "label" to it.label) }
+    }
+
+    /// Every app that can play audio, as `[{id, label, web}]` sorted by
+    /// label. Three intents rather than a list of service names, so a fork
+    /// such as Musify is found the same way Spotify is.
+    ///
+    /// `web` is false for every entry here: a web player is a URL the Dart
+    /// side knows about, not an installed app.
+    private fun musicPlayers(): List<Map<String, Any?>> {
+        val found = HashMap<String, InstalledApps.AppEntry>()
+        for (probe in InstalledApps.audioProbes()) {
+            val resolved = try {
+                packageManager.queryIntentActivities(InstalledApps.intentFor(probe), 0)
+            } catch (e: Exception) {
+                Log.e(TAG, "musicPlayers: probe ${probe.action} failed", e)
+                continue
+            }
+            for (ri in resolved) {
+                val pkg = ri.activityInfo?.packageName ?: continue
+                if (pkg == packageName) continue
+                val label = try {
+                    ri.loadLabel(packageManager)?.toString()?.trim()
+                } catch (e: Exception) {
+                    null
+                }
+                val entry = InstalledApps.AppEntry(pkg, label?.takeIf { it.isNotEmpty() } ?: pkg)
+                val seen = found[pkg]
+                // Keep the first label that is a real name, not the package.
+                if (seen == null || (seen.label == pkg && entry.label != pkg)) {
+                    found[pkg] = entry
+                }
+            }
+        }
+        return InstalledApps.sortAndDedupe(found.values.toList())
+            .map { mapOf("id" to it.id, "label" to it.label, "web" to false) }
+    }
+
+    /// "play <track> on <player>", for a player the phone reported: its own
+    /// media-search intent when it has one, otherwise a plain launch and a
+    /// sentence that says the search did not happen. A silent fallback here
+    /// would look like the track was found when nothing was searched.
+    private fun musicSearchOn(pkg: String, query: String): Map<String, Any?> {
+        if (pkg.isBlank()) {
+            return mapOf("ok" to false, "message" to "Which app should play it?")
+        }
+        val label = try {
+            packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0))
+                .toString()
+        } catch (e: Exception) {
+            null
+        } ?: pkg
+        val trimmed = query.trim()
+        if (trimmed.isNotEmpty()) {
+            val search = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+                setPackage(pkg)
+                putExtra(SearchManager.QUERY, trimmed)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val answers = try {
+                packageManager.queryIntentActivities(search, 0).isNotEmpty()
+            } catch (e: Exception) {
+                false
+            }
+            if (answers) {
+                return try {
+                    startActivity(search)
+                    mapOf("ok" to true, "message" to "Searching $label for \"$trimmed\".")
+                } catch (e: Exception) {
+                    Log.e(TAG, "musicSearchOn: search in $pkg failed", e)
+                    mapOf("ok" to false, "message" to "Could not search in $label.")
+                }
+            }
+        }
+        val launch = packageManager.getLaunchIntentForPackage(pkg)
+            ?: return mapOf(
+                "ok" to false,
+                "message" to "I could not open $label on this phone.",
+            )
+        return try {
+            startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            mapOf(
+                "ok" to true,
+                "message" to if (trimmed.isEmpty()) "Opened $label."
+                else "Opened $label. It has no search I can use, so pick the track there.",
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "musicSearchOn: launch of $pkg failed", e)
+            mapOf("ok" to false, "message" to "Could not open $label.")
+        }
+    }
+
     /// "launch the music app" both work. An app process can't run
     /// `/system/bin/am` (Android denies it to non-shell UIDs), so this uses
     /// the real launcher Intent instead.

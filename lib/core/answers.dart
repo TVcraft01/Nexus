@@ -8,6 +8,7 @@ import 'dart:math';
 
 import 'agent_contract.dart';
 import 'capability.dart';
+import 'installed_apps.dart';
 import 'command_interpreter.dart';
 import 'memory.dart';
 import 'reminders.dart';
@@ -1119,7 +1120,9 @@ AgentDispatchResult localAnswer(ParsedCommand command, AnswerContext ctx) {
     case AgentActions.musicSearch:
       final query = command.arguments['query'] as String? ?? '';
       final app = command.arguments['app'] as String?;
-      final name = app == null ? null : musicApps[app]?.$1;
+      final name = app == null
+          ? null
+          : musicApps[app]?.$1 ?? audioPlayers.exact(app)?.label;
       return AgentDispatchResult(
         status: AgentResultStatus.succeeded,
         dispatch: AgentMessage(
