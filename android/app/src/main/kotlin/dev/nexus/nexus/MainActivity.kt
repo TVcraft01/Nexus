@@ -1547,9 +1547,19 @@ class MainActivity : FlutterActivity() {
             .map { mapOf("id" to it.id, "label" to it.label) }
     }
 
+    /// The permissions an installed package asks for, or null when it is gone.
+    private fun requestedPermissions(pkg: String): Array<String>? = try {
+        @Suppress("DEPRECATION")
+        packageManager.getPackageInfo(pkg, PackageManager.GET_PERMISSIONS)
+            .requestedPermissions
+    } catch (e: Exception) {
+        null
+    }
+
     /// Every app that can play audio, as `[{id, label, web}]` sorted by
-    /// label. Three intents rather than a list of service names, so a fork
-    /// such as Musify is found the same way Spotify is.
+    /// label. Audio intents rather than a list of service names, so a fork
+    /// such as Musify is found the same way Spotify is — Musify only answers
+    /// the media-button receiver, which is why that probe is there.
     ///
     /// `web` is false for every entry here: a web player is a URL the Dart
     /// side knows about, not an installed app.
@@ -1557,7 +1567,11 @@ class MainActivity : FlutterActivity() {
         val found = HashMap<String, InstalledApps.AppEntry>()
         for (probe in InstalledApps.audioProbes()) {
             val resolved = try {
-                packageManager.queryIntentActivities(InstalledApps.intentFor(probe), 0)
+                if (probe.receiver) {
+                    packageManager.queryBroadcastReceivers(InstalledApps.intentFor(probe), 0)
+                } else {
+                    packageManager.queryIntentActivities(InstalledApps.intentFor(probe), 0)
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "musicPlayers: probe ${probe.action} failed", e)
                 continue
@@ -1565,6 +1579,14 @@ class MainActivity : FlutterActivity() {
             for (ri in resolved) {
                 val pkg = ri.activityInfo?.packageName ?: continue
                 if (pkg == packageName) continue
+                // A media-button answer alone is weak: keep it only when the
+                // app also asks to play audio in the background.
+                if (probe.receiver && !InstalledApps.declaresMediaPlayback(
+                        requestedPermissions(pkg),
+                    )
+                ) {
+                    continue
+                }
                 val label = try {
                     ri.loadLabel(packageManager)?.toString()?.trim()
                 } catch (e: Exception) {

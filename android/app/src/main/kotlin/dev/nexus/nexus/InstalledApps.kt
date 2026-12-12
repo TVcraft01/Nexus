@@ -22,6 +22,14 @@ object InstalledApps {
     const val ACTION_MUSIC_PLAYER = "android.intent.action.MUSIC_PLAYER"
     const val ACTION_MAIN = "android.intent.action.MAIN"
     const val ACTION_VIEW = "android.intent.action.VIEW"
+    const val ACTION_MEDIA_BUTTON = "android.intent.action.MEDIA_BUTTON"
+
+    /// Since Android 14 an app may only play audio from a foreground service
+    /// if it declares this. It is the second half of the media-button test:
+    /// a player takes media keys *and* plays, while a chat app that forwards
+    /// them, or a video tool that never plays, declares nothing.
+    const val PERMISSION_MEDIA_PLAYBACK =
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
     const val CATEGORY_APP_MUSIC = "android.intent.category.APP_MUSIC"
 
     /// One openable app. [id] is the package name; it is what gets launched.
@@ -56,20 +64,35 @@ object InstalledApps {
         val action: String,
         val category: String? = null,
         val mimeType: String? = null,
+        /// True when the probe is answered by a broadcast receiver rather than
+        /// an activity, so the caller queries receivers.
+        val receiver: Boolean = false,
     )
 
-    /// The three probes, in the order the channel asks them.
+    /// The four probes, in the order the channel asks them.
     ///
     /// * `ACTION_MUSIC_PLAYER` — the old, blunt "music player" intent.
     /// * `ACTION_MAIN` + `CATEGORY_APP_MUSIC` — the launcher's own music-app
     ///   bucket, which is what a modern player registers.
-    /// * `ACTION_VIEW` with `audio/*` — the broadest one: anything that opens
-    ///   an audio file, which is what a small fork usually implements.
+    /// * `ACTION_VIEW` with `audio/*` — anything that opens an audio file.
+    /// * `ACTION_MEDIA_BUTTON` as a receiver — the last resort, and the one
+    ///   that catches a player which registers no music intent at all. Musify
+    ///   10.6.0 on the real phone answers none of the first three and this one,
+    ///   because it takes the headset's play/pause button like every player
+    ///   does. Apps that only forward media keys (a chat app, a video tool)
+    ///   are then dropped by [declaresMediaPlayback].
     fun audioProbes(): List<AudioProbe> = listOf(
         AudioProbe(ACTION_MUSIC_PLAYER),
         AudioProbe(ACTION_MAIN, CATEGORY_APP_MUSIC),
         AudioProbe(ACTION_VIEW, mimeType = "audio/*"),
+        AudioProbe(ACTION_MEDIA_BUTTON, receiver = true),
     )
+
+    /// Whether a package that only answered the media-button probe really
+    /// plays audio: it must request the media-playback foreground permission.
+    /// [requested] is `PackageInfo.requestedPermissions`, which can be null.
+    fun declaresMediaPlayback(requested: Array<String>?): Boolean =
+        requested?.contains(PERMISSION_MEDIA_PLAYBACK) == true
 
     /// The intent a probe stands for. Called from MainActivity only.
     fun intentFor(probe: AudioProbe): Intent {
