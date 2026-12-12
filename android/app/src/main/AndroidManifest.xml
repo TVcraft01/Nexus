@@ -41,6 +41,13 @@
     <uses-permission android:name="android.permission.READ_CALENDAR"/>
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
+    <!-- "Open <app>" and the app picker list every app on the phone that has a
+         launcher icon, so the assistant can open any of them and not only the
+         names hard-coded in the app. Android 11+ hides other packages by
+         default; this is the permission that makes the list complete. The list
+         is read locally, never sent anywhere, and only used to offer an app the
+         user can already see on their own home screen. -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
     <queries>
         <intent><action android:name="android.speech.tts.engine.TTS_SERVICE"/></intent>
         <provider android:authorities="com.android.contacts"/>

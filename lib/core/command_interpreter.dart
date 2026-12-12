@@ -1,7 +1,9 @@
 import 'dart:math' as math;
 
 import 'agent_contract.dart';
+import 'installed_apps.dart';
 import 'intent.dart';
+import 'word_match.dart';
 
 /// How an input was understood. These are genuinely different findings, and
 /// collapsing any two of them loses something a caller needs:
@@ -267,8 +269,63 @@ class CommandInterpreter {
         bestMeaning = entry.value;
       }
     }
-    if (bestMeaning == null || bestScore < 0.68) return null;
-    return (bestMeaning, bestScore);
+    if (bestMeaning != null && bestScore >= 0.68) {
+      return (bestMeaning, bestScore);
+    }
+    // Character-level similarity gives up when two letters are swapped
+    // ("opne spotfy" scores under the threshold), so the last resort compares
+    // words: every word of the input against its nearest word in each known
+    // phrase, one small edit allowed. Only a phrase whose words nearly all
+    // match wins, and the caller asks before anything runs.
+    return _closestByWords(normalizedInput, candidates);
+  }
+
+  /// Word-by-word typo matching, small distance first.
+  ///
+  /// Built for fast typing: "opne spotfy" keeps its word count and its shape,
+  /// so each word is one or two edits from the real one. A phrase only wins
+  /// when at least four words in five match and the total distance is small;
+  /// anything looser is sent back as not understood.
+  static (String meaning, double score)? _closestByWords(
+    String normalizedInput,
+    Map<String, String> candidates,
+  ) {
+    final words = normalizedInput
+        .split(' ')
+        .where((word) => word.trim().isNotEmpty)
+        .toList();
+    if (words.length < 2) return null;
+    String? best;
+    var bestScore = 0.0;
+    for (final entry in candidates.entries) {
+      final phrase = normalizePhrase(entry.key)
+          .split(' ')
+          .where((word) => word.trim().isNotEmpty)
+          .toList();
+      if (phrase.isEmpty) continue;
+      if ((phrase.length - words.length).abs() > 1) continue;
+      var total = 0;
+      var matched = 0;
+      for (final word in words) {
+        final near = closestWordWithDistance(
+          word,
+          phrase,
+          maxDistance: word.length >= 4 ? 2 : typoTolerance(word),
+        );
+        if (near == null) continue;
+        matched++;
+        total += near.$2;
+      }
+      final coverage = matched / words.length;
+      if (coverage < 0.8) continue;
+      final score = coverage - total * 0.05;
+      if (score > bestScore) {
+        bestScore = score;
+        best = entry.value;
+      }
+    }
+    if (best == null || bestScore < 0.75) return null;
+    return (best, bestScore);
   }
 
   /// Currency codes and the everyday names people actually say (EN + FR):
@@ -1570,12 +1627,26 @@ class CommandInterpreter {
       final appName = target
           .replaceFirst(RegExp(r'^(?:the |my )'), '')
           .replaceFirst(RegExp(r' (?:app|application)$'), '');
-      if (!knownOpenTargets.contains(appName)) return InterpretResult.unknown();
+      // The fixed list is a floor, not a ceiling: the phone reports every app
+      // with a launcher icon, so an app this build never heard of still opens.
+      // A name one small typo away is offered, never run — the executor asks
+      // "did you mean X?" before anything starts.
+      final listed = installedApps.exact(appName);
+      final near = listed == null ? installedApps.closest(appName) : null;
+      if (!knownOpenTargets.contains(appName) &&
+          listed == null &&
+          near == null) {
+        return InterpretResult.unknown();
+      }
       return InterpretResult.matched(
         ParsedCommand(
           action: AgentActions.appOpen,
           target: 'local',
-          arguments: {'query': target},
+          arguments: {
+            'query': target,
+            if (listed != null) 'guessId': listed.id,
+            if (near != null) 'guess': near.label,
+          },
         ),
       );
     }
@@ -2792,13 +2863,14 @@ class CommandInterpreter {
     // Greedy last-connector split first so titles keep their full text
     // ("love on the brain on spotify" → "love on the brain"), then a
     // lenient split for an empty title ("play on spotify").
+    final players = _musicAppsWithInstalledPlayers();
     final appTarget =
         _appTargetAtLast(norm,
-            prefix: _playPrefix, connector: _musicConnectors, apps: musicApps) ??
+            prefix: _playPrefix, connector: _musicConnectors, apps: players) ??
             _appTargetAtFirst(norm,
                 prefix: _playPrefix,
                 connector: _musicConnectors,
-                apps: musicApps,
+                apps: players,
                 allowEmptyTitle: true);
     if (appTarget != null) {
       final (song, app) = appTarget;
@@ -3267,6 +3339,29 @@ class CommandInterpreter {
       return ('clear', domain, app, name);
     }
     return null;
+  }
+
+  /// The fixed web players plus every audio player the phone reports.
+  ///
+  /// "play hotline bling on pulse" names a player this build never heard of
+  /// (Musify, his fork); the phone's own answer to `musicPlayers` puts it
+  /// here. An installed player carries no search URL — the executor opens the
+  /// package and searches inside it, so the template stays empty.
+  static Map<String, (String, String)> _musicAppsWithInstalledPlayers() {
+    final installed = audioPlayers.apps;
+    if (installed.isEmpty) return musicApps;
+    final merged = <String, (String, String)>{...musicApps};
+    for (final player in installed) {
+      final keys = <String>{
+        player.label.toLowerCase().trim(),
+        player.id.toLowerCase().trim(),
+      };
+      for (final key in keys) {
+        if (key.isEmpty) continue;
+        merged.putIfAbsent(key, () => (player.label, ''));
+      }
+    }
+    return merged;
   }
 
   /// Registry lookup for default phrases: full key first ("youtube music"),

@@ -18,6 +18,7 @@
 ///      build where nothing is on 51820 (see `FileTransferService.start`).
 library;
 
+import 'dart:async' show unawaited;
 import 'dart:convert' show base64Url;
 import 'dart:io' show File, Platform;
 import 'dart:math' show Random;
@@ -30,6 +31,7 @@ import '../mesh/iroh_link.dart';
 import '../mesh/mesh_service.dart';
 import '../mesh/offline_pairing.dart' show PairingIdentity;
 import 'identity_seed_store.dart';
+import 'installed_apps.dart';
 import 'agent/agent_dashboard.dart';
 import 'agent/agent_records.dart' show AgentDefinition;
 import 'agent/agent_runner.dart';
@@ -328,6 +330,14 @@ Future<AppServices> startAppServices({
   }
 
   agentService.startTicking();
+
+  // The phone's own app list, read in the background: "open <any app>" answers
+  // from it, and a launch must never wait for a package scan. A desktop has no
+  // such list, so this costs nothing there.
+  if (Platform.isAndroid) {
+    unawaited(installedApps.load());
+    unawaited(audioPlayers.load());
+  }
 
   return AppServices(
     store: store,

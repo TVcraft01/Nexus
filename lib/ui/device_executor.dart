@@ -17,6 +17,7 @@ import 'package:url_launcher/url_launcher.dart'
 
 import '../core/agent_contract.dart';
 import '../core/answers.dart';
+import '../core/installed_apps.dart';
 import '../core/app_defaults.dart';
 import '../core/command_interpreter.dart';
 import '../core/profile.dart';
@@ -176,7 +177,11 @@ class DeviceExecutor {
       );
     }
     if (request.action == AgentActions.appOpen) {
-      return _openApp(prepared['query']?.toString() ?? '');
+      return _openApp(
+        prepared['query']?.toString() ?? '',
+        guess: prepared['guess']?.toString(),
+        guessId: prepared['guessId']?.toString(),
+      );
     }
     if (request.action == AgentActions.appClose) {
       return _closeApp(prepared['query']?.toString() ?? '');
@@ -298,7 +303,11 @@ class DeviceExecutor {
   }
 
   // --- App management ---
-  Future<ActionResult> _openApp(String query) async {
+  Future<ActionResult> _openApp(
+    String query, {
+    String? guess,
+    String? guessId,
+  }) async {
     if (query.isEmpty)
       return const ActionResult(
         false,
@@ -307,9 +316,62 @@ class DeviceExecutor {
       );
     try {
       if (defaultTargetPlatform == TargetPlatform.android) {
+        // A guess is offered, never run: "open spotfy" asks first, and the
+        // user's next sentence is the app's real name.
+        if (guess != null && guess.isNotEmpty) {
+          return ActionResult(
+            false,
+            'I don\'t have an app called "$query" — did you mean $guess? '
+            'Say "open $guess" to run it.',
+            needsDetail: true,
+            candidates: <String>[guess],
+          );
+        }
         // Launching an app needs a real Intent — an app process cannot run
-        // `/system/bin/am` (Android denies it to non-shell UIDs). Kotlin
-        // fuzzy-matches the app's display name and opens it.
+        // `/system/bin/am` (Android denies it to non-shell UIDs). The phone's
+        // own app list gives the exact package; Kotlin opens that one.
+        if (guessId != null && guessId.isNotEmpty) {
+          return await _deviceBackend.run(AgentActions.appOpen, {
+            'query': query,
+            'hint': guessId,
+          });
+        }
+        final listed = installedApps.exact(query);
+        if (listed != null) {
+          return await _deviceBackend.run(AgentActions.appOpen, {
+            'query': query,
+            'hint': listed.id,
+          });
+        }
+        // Nothing exact, but something one small typo away: ask, do not run.
+        final near = installedApps.isLoaded ? installedApps.closest(query) : null;
+        if (near != null) {
+          return ActionResult(
+            false,
+            'I don\'t have an app called "$query" — did you mean ${near.label}? '
+            'Say "open ${near.label}" to run it.',
+            needsDetail: true,
+            candidates: <String>[near.label],
+          );
+        }
+        if (installedApps.isLoaded) {
+          // The phone listed every app it can open and none of them match, so
+          // there is nothing to guess at — say so instead of launching one.
+          final matches = installedApps.search(query);
+          if (matches.isEmpty) {
+            return ActionResult(
+              false,
+              'No app on this phone is called "$query".',
+            );
+          }
+          final names = matches.take(3).map((a) => a.label).join(', ');
+          return ActionResult(
+            false,
+            'No app is called "$query" — the closest names are $names.',
+            needsDetail: true,
+            candidates: matches.take(3).map((a) => a.label).toList(),
+          );
+        }
         return await _deviceBackend.run(AgentActions.appOpen, {
           'query': query,
           'hint': _androidPackageName(query),
@@ -1410,12 +1472,31 @@ class DeviceExecutor {
 
   /// "play hotline bling on spotify": routes to the named player instead of
   /// searching Deezer for the literal phrase — see [_openInApp].
-  Future<ActionResult> _musicPlayOn(String query, String app) => _openInApp(
-        query,
-        app,
-        musicApps,
-        (name, q) => q.isEmpty ? 'Playing in $name.' : 'Playing "$q" in $name.',
+  ///
+  /// A player the phone reports (Musify, his fork) is opened by package and
+  /// searched inside, so a player outside the fixed web list still counts.
+  Future<ActionResult> _musicPlayOn(String query, String app) async {
+    final listed = audioPlayers.exact(app);
+    if (listed != null && !musicApps.containsKey(app.toLowerCase().trim())) {
+      final result = await _deviceBackend.run('musicSearchOn', {
+        'package': listed.id,
+        'query': query.trim(),
+      });
+      if (result.ok) return result;
+      return ActionResult(
+        false,
+        result.message.isEmpty
+            ? 'I could not search in ${listed.label}.'
+            : result.message,
       );
+    }
+    return _openInApp(
+      query,
+      app,
+      musicApps,
+      (name, q) => q.isEmpty ? 'Playing in $name.' : 'Playing "$q" in $name.',
+    );
+  }
 
   Future<ActionResult> _musicSearch(String query) async {
     if (query.isEmpty) {
