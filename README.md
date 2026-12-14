@@ -132,6 +132,12 @@ has the incident, the dates, the keytool command that makes a new key and its
 four-line `android/key.properties`, what to do if Nexus is on a store (the Play
 Console upload-key reset), and what history cleanup would cost.
 
+In CI the workflow writes `android/key.properties` from four repository secrets:
+`ANDROID_KEYSTORE_BASE64` (the `.jks`, base64), `ANDROID_KEYSTORE_PASSWORD`,
+`ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. With none of them set, the
+`Android APK` job still builds and signs with a throwaway key made on the runner,
+so the release build is proven, and `Publish release` publishes nothing.
+
 `.github/scripts/check-secrets.sh` fails when a tracked file is a key file, a
 password or a token. To run it before your own commits:
 
