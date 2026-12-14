@@ -137,6 +137,13 @@ only the owner has, and `android/key.properties` (gitignored) tells Gradle where
 it is. A release build without that file stops with one sentence saying so;
 debug builds need nothing.
 
+In GitHub Actions the key arrives as four repository secrets, never as a file in
+the tree: `ANDROID_KEYSTORE_BASE64` (the keystore, base64), 
+`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. The
+Android job writes `android/key.properties` on the runner and deletes it with the
+runner. Without them, CI still builds, but signs with a throwaway key, which
+Android will not install over an existing Nexus — the job log says so.
+
 The old key was committed here with its password and stayed public for about
 108 days. Treat it as burned and never sign with it again. `docs/SECURITY.md`
 has the incident, the dates, the keytool command that makes a new key and its
