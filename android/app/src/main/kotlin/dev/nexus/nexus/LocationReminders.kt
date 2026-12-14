@@ -12,9 +12,10 @@ import io.flutter.plugin.common.MethodChannel
 /**
  * Place reminders on Android: the fence behind \"remind me at the store\".
  *
- * Dart resolves the name once (OpenStreetMap) and hands the coordinates
- * here; every pending fence is armed as a [LocationManager] proximity
- * alert, so arriving fires even when Nexus spent the afternoon closed.
+ * The user types the place and its coordinates on the Location reminders
+ * screen and Dart hands them here; every pending fence is armed as a
+ * [LocationManager] proximity alert, so arriving fires even when Nexus
+ * spent the afternoon closed. Nothing about a place leaves the phone.
  * The fence's receiver ([LocationFenceReceiver]) posts the notification
  * itself — reusing the nexus-reminders channel — and records the id; Dart
  * collects the fired ids on its next run, marks them spent in the store,
@@ -34,7 +35,8 @@ import io.flutter.plugin.common.MethodChannel
  * - `currentLocation` → {ok, lat, lon} or null — the last-known fix, never
  *   a permission ask; null biases nothing and fails nothing
  * - `syncLocationGeofences {fences: [{id, notificationId, lat, lng,
- *   radiusM, what, placeName}]}` — arms every fence, replacing same-id ones
+ *   radiusM, title, note, placeName, repeat}]}` — arms every fence,
+ *   replacing same-id ones
  * - `removeLocationGeofences {ids}` — drops fences whose reminders are
  *   gone or spent
  * - `takeFiredLocationIds` → [id, …], clearing the recorded set — each
@@ -167,7 +169,7 @@ class LocationReminders(private val activity: MainActivity) {
                     ?: (fence["lng"] as? Number)?.toDouble()
                     ?: continue
                 val radius = (fence["radiusM"] as? Number)?.toFloat()
-                    ?: 200f
+                    ?: 150f
                 manager.addProximityAlert(
                     lat,
                     lng,
@@ -204,8 +206,17 @@ class LocationReminders(private val activity: MainActivity) {
         val intent = Intent(activity, LocationFenceReceiver::class.java).apply {
             action = ACTION_FENCE
             putExtra("id", id)
-            putExtra("what", fence["what"]?.toString().orEmpty())
+            // `what` is read as a fallback: a fence armed by an older build
+            // still rings with its title instead of an empty notification.
+            putExtra(
+                "title",
+                fence["title"]?.toString()
+                    ?: fence["what"]?.toString().orEmpty(),
+            )
+            putExtra("note", fence["note"]?.toString().orEmpty())
+            putExtra("message", fence["message"]?.toString().orEmpty())
             putExtra("placeName", fence["placeName"]?.toString().orEmpty())
+            putExtra("repeat", fence["repeat"] == true)
             putExtra("notificationId", fenceNotificationId(fence, id))
         }
         // Mutable on purpose: the system fills in KEY_PROXIMITY_ENTERING
@@ -261,17 +272,28 @@ class LocationFenceReceiver : BroadcastReceiver() {
         if (!entering) return
         val id = intent.getStringExtra("id").orEmpty()
         if (id.isEmpty()) return
-        val what = intent.getStringExtra("what").orEmpty()
+        val title = intent.getStringExtra("title").orEmpty()
+        val note = intent.getStringExtra("note").orEmpty()
         val place = intent.getStringExtra("placeName").orEmpty()
-        val text = if (what.isEmpty()) {
-            "You arrived${if (place.isEmpty()) "" else " at $place"}."
+        // Dart sends the one line the reminder should say: "You need to buy
+        // milk." for a task, "You arrived at <place>." for a place. The
+        // fallback here is for a fence armed by an older build.
+        val message = intent.getStringExtra("message").orEmpty()
+        val arrival = if (place.isEmpty()) {
+            "You arrived."
         } else {
-            "$what — you arrived${if (place.isEmpty()) "" else " at $place"}."
+            "You arrived at $place."
         }
+        val line = message.ifEmpty { arrival }
+        // The title is the notification's own heading, so a lock screen shows
+        // what the reminder is about before the arrival sentence. The note is
+        // the second line when the user wrote one.
+        val body = if (note.isEmpty()) line else "$note\n$line"
         ReminderReceiver.showNotification(
             context,
             intent.getIntExtra("notificationId", id.hashCode() and 0x7fffffff),
-            text,
+            body,
+            if (title.isEmpty()) "Reminder" else title,
         )
         LocationReminders.recordFired(context, id)
     }

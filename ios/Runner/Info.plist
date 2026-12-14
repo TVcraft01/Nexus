@@ -30,6 +30,15 @@
 	     never recorded, uploaded or kept. -->
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Used for voice input and wake word when you turn them on</string>
+	<!-- Place reminders check the phone's position to tell when you reach a
+	     place. "Always" is the key that matters: iOS only delivers an arrival
+	     to an app that is not open when it may see the position all the time.
+	     The sentences are the prompt the person reads, so they say what the
+	     permission is for in plain words. Nothing is sent anywhere. -->
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Tell you when you arrive at a place you saved.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>Tell you when you arrive at a saved place, even when Nexus is closed.</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>CFBundleDevelopmentRegion</key>

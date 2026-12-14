@@ -27,6 +27,17 @@ Speech recognition and spoken replies run on the device. Push to talk, dictate
 into the composer, or start live conversation — a hands-free loop that listens,
 answers, and reads the answer back.
 
+### Location reminders
+Say "remind me to buy milk". Nexus finds the nearest supermarkets with
+OpenStreetMap, fences the closest three, and says "you need to buy milk" when
+you walk into one. Or pick a place yourself: a title, an optional note, and a
+circle around it (150 m by default). Either kind rings once or every time you
+arrive, and the phone checks your position itself, so it works with Nexus
+closed. Reminders stay on the phone; the shop search needs no account and no
+key. Add and manage them in **Settings → Place reminders**. See
+[docs/LOCATION_REMINDERS.md](docs/LOCATION_REMINDERS.md) for the permission and
+battery settings each phone needs, and for how the shop search works offline.
+
 ### Mesh
 Phone and PC find each other on your own network, pair by scanning a QR code,
 and stay connected over a direct socket. Files move between them without an

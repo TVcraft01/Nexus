@@ -152,7 +152,12 @@ class ReminderReceiver : BroadcastReceiver() {
     companion object {
         private const val TAG = "NexusReminders"
 
-        fun showNotification(context: Context, notificationId: Int, text: String) {
+        fun showNotification(
+            context: Context,
+            notificationId: Int,
+            text: String,
+            title: String = "Reminder",
+        ) {
             if (text.isEmpty()) return
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -181,8 +186,9 @@ class ReminderReceiver : BroadcastReceiver() {
                 )
                 val notification: Notification =
                     Notification.Builder(context, ReminderAlarms.CHANNEL_ID)
-                        .setContentTitle("Reminder")
+                        .setContentTitle(title)
                         .setContentText(text)
+                        .setStyle(Notification.BigTextStyle().bigText(text))
                         .setSmallIcon(android.R.drawable.ic_popup_reminder)
                         .setContentIntent(open)
                         .setAutoCancel(true)
