@@ -4,6 +4,10 @@ Nexus is an AI assistant that runs on the devices you already own. It pairs your
 phone and your PC directly, keeps the answers and the memories on those
 machines, and never asks you to make an account.
 
+> **Proprietary software.** Nexus is proprietary software. All rights reserved.
+> Copying, redistribution or resale is not allowed. This project is private and
+> is not open for reuse. See [LICENSE](LICENSE).
+
 Version **1.0.1**.
 
 ## Features
