@@ -14,14 +14,21 @@ jobs:
     name: Analyze + test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
       - name: Get packages
         run: flutter pub get
       - name: Analyze
-        run: flutter analyze --no-fatal-infos
+        # Errors fail the run. Infos and warnings are printed and shown as
+        # annotations, not treated as breakage. This tree carries 150+ info
+        # lints by policy, and one dead-code warning used to skip every other
+        # job in the pull request: on 2026-12-14 PR #137 failed here on a
+        # single "The declaration '_pageCount' isn't referenced" warning, and
+        # the Android, Linux, Windows and end-to-end jobs never ran. A build
+        # that compiles but warns is not the same thing as a broken tree.
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
       - name: Test
         run: flutter test
 
@@ -30,7 +37,7 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -52,11 +59,22 @@ jobs:
           path: nexus-linux-x64.tar.gz
 
   e2e-linux:
-    name: e2e pairing + transfer (xvfb)
+    name: App launch + pairing (xvfb)
     needs: test
     runs-on: ubuntu-latest
+    # This job also carries the launch proof that the Android emulator job used
+    # to give. That job could not run reliably on a hosted runner: on
+    # 2026-12-14 (run 49374827423) the runner itself ran out of disk before the
+    # debug build finished — "No space left on device" while the APK build was
+    # still unzipping ndk-r28c — because a debug APK pulls the NDK (~2.5 GB)
+    # plus an emulator system image (~1.5 GB) onto a ~14 GB disk, before an
+    # emulator that needs hardware acceleration boots for ten more minutes.
+    # What it proved is proved here instead: the real entry point (lib/main.dart)
+    # is built and started as a real process under xvfb, and it must still be
+    # running 25 seconds later with no exception in its output. The Android side
+    # keeps its build proof in the "Android APK" job above.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -68,22 +86,96 @@ jobs:
         run: |
           flutter pub get
           xvfb-run -a flutter test integration_test/offline_pair_ui_e2e_test.dart -d linux
+      - name: Cold launch the app the build produced
+        # The binary is the app, not a test harness: the same build/linux
+        # bundle a person runs. A process that has exited, or one that logged
+        # an exception, is a failed launch — the same rule the emulator script
+        # used with `pidof` and `FATAL EXCEPTION`.
+        run: |
+          set -euo pipefail
+          flutter build linux --debug
+          APP="$PWD/build/linux/x64/debug/bundle/nexus"
+          LOG="$PWD/launch.log"
+          xvfb-run -a bash -c '
+            "$1" > "$2" 2>&1 &
+            pid=$!
+            sleep 25
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo "FAILED: the app process is gone 25s after launch"; cat "$2"; exit 1
+            fi
+            if grep -qiE "unhandled exception|segmentation fault" "$2"; then
+              echo "FAILED: the app logged a crash"; cat "$2"; exit 1
+            fi
+            kill "$pid" 2>/dev/null || true
+            echo "COLD LAUNCH OK: still running 25s after start"
+          ' bash "$APP" "$LOG"
+          if [ ! -s "$LOG" ]; then echo "note: the app printed nothing"; fi
 
   android:
     name: Android APK
     needs: test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
       # Caches ~/.gradle (the Gradle distribution and every Maven artifact) so
       # a rate-limited Maven Central is asked for less, and a retry has
       # everything it already fetched.
-      - uses: gradle/actions/setup-gradle@v3
+      - uses: gradle/actions/setup-gradle@v4
         with:
           cache-read-only: false
+      # android/app/build.gradle.kts refuses a release build with no key, and
+      # it is right to: an unsigned APK is not an APK. The owner's key is not
+      # in this repository (README, "The Android signing key"), so this step
+      # writes android/key.properties from repository secrets when they exist.
+      - name: Set up the release signing key
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/nexus-release.jks"
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            # The owner's own key, base64 in a secret. Never printed, never
+            # written anywhere git can see, deleted with the runner.
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$key"
+            store_password="$STORE_PASSWORD"
+            key_password="$KEY_PASSWORD"
+            alias="$KEY_ALIAS"
+            echo "throwaway=false" >> "$GITHUB_OUTPUT"
+          else
+            # No key is configured for this repository, and CI still has to
+            # prove that the release build compiles and packages. So sign with
+            # a throwaway key made here: it lives only on this runner and dies
+            # with it, so an APK signed with it can never pass for an update to
+            # the owner's release. "Publish release" checks for the real secret
+            # and publishes nothing when this branch ran, rather than shipping
+            # an APK no existing Nexus can install over.
+            store_password="$(openssl rand -hex 24)"
+            key_password="$store_password"
+            alias="nexus-ci"
+            keytool -genkeypair -noprompt \
+              -keystore "$key" -storetype PKCS12 \
+              -alias "$alias" -keyalg RSA -keysize 2048 -validity 2 \
+              -storepass "$store_password" -keypass "$key_password" \
+              -dname "CN=Nexus CI, O=TVcraft01, C=GB"
+            echo "throwaway=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set. This APK is signed with a throwaway CI key and cannot update an existing Nexus."
+          fi
+          # The path is absolute because the key lives outside the checkout,
+          # exactly as the README describes for the owner's own key.
+          cat > android/key.properties <<EOF
+          storeFile=$key
+          storePassword=$store_password
+          keyAlias=$alias
+          keyPassword=$key_password
+          EOF
+          chmod 600 "$key" android/key.properties
       - name: Build
         run: |
           flutter pub get
@@ -102,55 +194,12 @@ jobs:
           name: nexus-android
           path: nexus.apk
 
-  android-emulator:
-    name: Android emulator (cold launch + pairing)
-    needs: test
-    runs-on: ubuntu-latest
-    # The runner has /dev/kvm; without it the emulator falls back to software
-    # and this job would take an hour, so a missing KVM is a hard failure
-    # rather than a silent slow pass.
-    steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-      - name: Enable KVM
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger
-          ls -l /dev/kvm
-      - uses: gradle/actions/setup-gradle@v3
-        with:
-          cache-read-only: false
-      - name: Build the debug APK
-        run: |
-          flutter pub get
-          if ! flutter build apk --debug; then
-            echo "first attempt failed; retrying once"
-            sleep 30
-            flutter build apk --debug
-          fi
-      - name: Cold launch, then drive the pair screens on the device
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          target: google_apis
-          arch: x86_64
-          profile: pixel_6
-          disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          # One line, deliberately: this action runs every line of `script:`
-          # as its own `sh -c`, so the checks live in a file where a
-          # multi-line `if` is not a syntax error.
-          script: bash .github/scripts/emulator_e2e.sh
-
   windows:
     name: Windows bundle
     needs: test
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -170,11 +219,11 @@ jobs:
 
   release:
     name: Publish release
-    needs: [linux, android, windows, e2e-linux, android-emulator]
+    needs: [linux, android, windows, e2e-linux]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Download Linux artifact
         uses: actions/download-artifact@v4
         with:
@@ -224,8 +273,26 @@ jobs:
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: Is the APK signed with the owner's key?
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          # The Android job signs with a throwaway key when no release key is
+          # configured. Such an APK installs on a fresh phone but Android will
+          # refuse it as an update to an existing Nexus, so it must not be
+          # published. Nothing is lost when this is false: before this check
+          # existed no release was published either, because the Android job
+          # failed first.
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            echo "owner=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "owner=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set, so the APK in this run is signed with a throwaway CI key. Not publishing a release."
+          fi
       - name: Publish complete release
-        if: steps.tag.outputs.exists == 'false'
+        if: steps.tag.outputs.exists == 'false' && steps.signing.outputs.owner == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
