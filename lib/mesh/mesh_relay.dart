@@ -309,6 +309,14 @@ mixin _MeshRelay on _MeshBase {
     String? provenId,
     String? sourceAddress,
   }) async {
+    // A revoked pairing is not a peer, whatever its frame says: the removal
+    // put the id in the store's revocation list, and nothing it sends — a
+    // presence claim, a clipboard push, an action — is handled again.
+    if (store.isRevoked(msg.from)) {
+      debugPrint('NEXUS mesh: dropped ${msg.type} from revoked ${msg.from}');
+      return;
+    }
+
     // The identity a frame may speak as is the one the channel proved, never
     // the one it claims. Decrypting with a peer's key proves which peer sent
     // the bytes, so a frame whose `from` is a different device is either a
@@ -659,7 +667,22 @@ mixin _MeshRelay on _MeshBase {
       case NexusMessage.agentProfile:
         if (!encrypted) return;
         await _handleSyncedProfile(msg);
+
+      case NexusMessage.keyRotate:
+        // Only a paired device, over a channel that proved it, may move the
+        // salt — an unauthenticated claim to a new group key would be a way to
+        // take the group away from the user rather than to keep it.
+        if (!encrypted) return;
+        final from = provenId ?? msg.from;
+        if (!_paired.containsKey(from) || store.isRevoked(from)) return;
+        final Object? salt = msg.payload['salt'];
+        final Object? generation = msg.payload['generation'];
+        if (salt is! String || salt.isEmpty || generation is! num) return;
+        await _adoptGroupSalt(
+          salt: salt,
+          generation: generation.toInt(),
+          from: from,
+        );
     }
   }
-
 }

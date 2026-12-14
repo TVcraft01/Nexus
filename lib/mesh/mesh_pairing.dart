@@ -116,7 +116,6 @@ mixin _MeshPairing on _MeshBase {
     }
   }
 
-
   // ---------------------------------------------------------------------
   // Pairing
   // ---------------------------------------------------------------------
@@ -277,12 +276,31 @@ mixin _MeshPairing on _MeshBase {
     notifyListeners();
   }
 
-  /// Either side revokes a pairing at any time. Clears keys/routes and
-  /// audit-logs. Revoking an unknown id is a no-op that still logs.
+  /// Either side revokes a pairing at any time, and the removal is real.
+  ///
+  /// Forgetting the row is not enough: the other device still holds the
+  /// pairing secret and the session key derived from it, so it could keep
+  /// reading what this device sends and keep sending frames that authenticate.
+  /// So the id is written to the revocation list first (every later frame from
+  /// it is dropped before decryption), and then the group salt is rotated and
+  /// handed only to the devices still paired. The removed device never receives
+  /// the new salt, so its old key decrypts nothing and its frames fail the
+  /// authentication tag.
+  ///
+  /// Revoking an unknown id is still a revocation: the id is refused from now
+  /// on and the salt moves, which is the safe answer to a request that names
+  /// something this device does not have.
   Future<void> revokePairing(String id) async {
+    final bool known = _paired.containsKey(id);
+    store.revokePeer(id);
     await forgetDevice(id);
+    await _rotateGroupKey(reason: 'revoked $id');
     store.logPairingEvent('revoked', 'id=$id');
     await store.save();
+    debugPrint(
+      'NEXUS mesh: revoked $id (${known ? 'was paired' : 'not paired'}), '
+      '${_paired.length} peer(s) kept',
+    );
   }
 
   void _audit(String event, [String detail = '']) {
@@ -425,6 +443,9 @@ mixin _MeshPairing on _MeshBase {
     );
     _paired[peer.id] = peer;
     _forgetSessionKey(peer.id);
+    // Pairing again is the user's own fresh consent, and it is the only thing
+    // that lifts a revocation made here.
+    store.clearRevoked(peer.id);
     store.upsertPaired(peer.toJson());
     await store.save();
     qrShown = null;
@@ -504,6 +525,9 @@ mixin _MeshPairing on _MeshBase {
     _spentCodeUntil = pendingCodeExpiry;
     pendingCode = null;
     pendingCodeExpiry = null;
+    // A fresh code the user showed is consent to pair again, including a
+    // device whose earlier pairing was revoked.
+    store.clearRevoked(peer.id);
     _noteSeen(peer.id, verified: true);
     _audit('paired', 'code peer=${peer.id}');
 
@@ -711,6 +735,7 @@ mixin _MeshPairing on _MeshBase {
                 lastVerified: DateTime.now(),
               );
               _forgetSessionKey(msg.from);
+              store.clearRevoked(msg.from);
               store.upsertPaired(_paired[msg.from]!.toJson());
               await store.save();
               _noteSeen(msg.from, verified: true);
@@ -874,6 +899,7 @@ mixin _MeshPairing on _MeshBase {
               // A re-pair mints a new secret; the key cached under the old one
               // would keep signing frames the peer can no longer read.
               _forgetSessionKey(msg.from);
+              store.clearRevoked(msg.from);
               store.upsertPaired(_paired[msg.from]!.toJson());
               await store.save();
               _noteSeen(msg.from, verified: true);
@@ -948,6 +974,17 @@ mixin _MeshPairing on _MeshBase {
   Future<void> forgetDevice(String id) async {
     _paired.remove(id);
     _sessionKeys.remove(id);
+    // A rotation still queued for this peer must not outlive the pairing: it
+    // would be a frame sealed for a device that is no longer in the group.
+    _rotatePending.remove(id);
+    // And its open connections go with it, so a socket it already holds cannot
+    // be reused to send one more frame before the revocation is read back.
+    for (final MapEntry<Socket, String> entry
+        in _inboundPeer.entries.toList()) {
+      if (entry.value == id) _dropSocket(entry.key);
+    }
+    final Socket? outbound = _outbound.remove(id);
+    if (outbound != null) _dropSocket(outbound);
     // A forgotten device must not keep a control key or a version in this
     // process: `controlKeyFor` already answers null without the pair, but a
     // cached secret outliving the pairing is exactly the kind of leftover the

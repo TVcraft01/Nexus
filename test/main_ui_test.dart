@@ -6238,13 +6238,32 @@ void main() {
     expect(chat.sessions.single.title, 'Project notes');
   });
 
-  testWidgets('seven taps on the version row unlock Developer Logs', (
+  testWidgets('the Logs tab is offered on a fresh launch', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    LogService.debugReset();
+    LogService.instance.log('TEST: the log is reachable without a trick');
+    await pumpShell(tester);
+
+    // No seven taps, no developer flag: the tab is simply there.
+    expect(tab('Logs'), findsOneWidget);
+    await openTab(tester, 'Logs', 4);
+    expect(
+      find.byKey(const ValueKey<String>('developer-logs-list')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('TEST: the log is reachable'), findsOneWidget);
+  });
+
+  testWidgets('seven taps on the version row still report the unlock', (
     tester,
   ) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     LogService.debugReset();
     LogService.instance.log('TEST: developer logs are visible');
     await pumpShell(tester);
+    expect(tab('Logs'), findsOneWidget);
     await openTab(tester, 'Settings', 3);
     await tester.scrollUntilVisible(
       find.byKey(const ValueKey<String>('app-version-row')),
@@ -6279,8 +6298,8 @@ void main() {
     expect(find.text('Copy to Clipboard'), findsOneWidget);
     expect(find.text('Clear Logs'), findsOneWidget);
 
-    // Seven taps the other way put it away again: the tab is hidden, and the
-    // shell lands back on Settings instead of an index that no longer exists.
+    // Seven taps the other way lock the notice again. The Logs tab stays:
+    // reading the app's own lines must not depend on a hidden gesture.
     await tester.tap(tab('Settings'));
     await tester.pumpAndSettle();
     // Settings opens at its first row, so the version row has to be scrolled
@@ -6298,9 +6317,90 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Developer Mode Locked'), findsOneWidget);
-    expect(tab('Logs'), findsNothing);
+    expect(tab('Logs'), findsOneWidget);
     expect(tester.widget<IndexedStack>(find.byType(IndexedStack)).index, 3);
     expect(LogService.instance.developerUnlocked, isFalse);
+  });
+
+  test('a light caption clears 4.5 to 1 on every light surface', () {
+    // The light theme's muted ink is what every caption, hint and section
+    // label is painted in, and it is the smallest type in the app.
+    double ratio(Color a, Color b) {
+      final double la = a.computeLuminance();
+      final double lb = b.computeLuminance();
+      final double hi = math.max(la, lb);
+      final double lo = math.min(la, lb);
+      return (hi + 0.05) / (lo + 0.05);
+    }
+
+    const NexusUiColors light = NexusUiColors.light;
+    for (final Color ground in <Color>[
+      light.background,
+      light.surface,
+      light.raised,
+    ]) {
+      expect(
+        ratio(light.textMuted, ground),
+        greaterThanOrEqualTo(4.5),
+        reason: 'caption ink on ${ground.toARGB32().toRadixString(16)}',
+      );
+    }
+    // And the change stayed in the light theme: the dark grey is untouched.
+    expect(NexusUiColors.dark.textMuted, const Color(0xFF9C9CA3));
+  });
+
+  test('this device calls itself a computer on desktop only', () {
+    addTearDown(() => debugThisDeviceIsComputer = null);
+    debugThisDeviceIsComputer = true;
+    expect(nexusThisDeviceLabel, 'This computer');
+    expect(nexusThisDeviceLabel, isNot(contains('phone')));
+    debugThisDeviceIsComputer = false;
+    expect(nexusThisDeviceLabel, 'This phone');
+  });
+
+  testWidgets('a computer is offered a paste field for pairing', (
+    tester,
+  ) async {
+    debugThisDeviceIsComputer = true;
+    addTearDown(() => debugThisDeviceIsComputer = null);
+    await pumpShell(tester);
+    await openTab(tester, 'Devices', 2);
+    // The device card names the machine it is running on.
+    expect(find.text('This computer'), findsWidgets);
+    expect(find.text('This phone'), findsNothing);
+
+    await tester.tap(find.byKey(kNexusAddDevice));
+    await tester.pumpAndSettle();
+    expect(find.text(kNexusPastePairLabel), findsOneWidget);
+
+    await tester.tap(find.byKey(kNexusPastePairRow));
+    await tester.pumpAndSettle();
+    expect(find.byKey(kNexusPairPasteField), findsOneWidget);
+
+    // A pasted code fills the code, the address and the port, so a desktop
+    // with no camera never types an address it cannot know.
+    const String pasted =
+        '{"type":"nexus_pair","device_name":"My phone",'
+        '"device_id":"abcdefgh12345678","public_key":"k",'
+        '"address":"10.0.0.5","port":"51821",'
+        '"mesh_code":"ABCD-2345","mesh_port":"51820"}';
+    await tester.enterText(find.byKey(kNexusPairPasteField), pasted);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(find.byKey(kNexusDevPairCodeField)).controller!.text,
+      'ABCD-2345',
+    );
+    expect(
+      tester
+          .widget<TextField>(find.byKey(kNexusDevPairAddressField))
+          .controller!
+          .text,
+      '10.0.0.5',
+    );
+    expect(
+      tester.widget<TextField>(find.byKey(kNexusDevPairPortField)).controller!.text,
+      '51820',
+    );
   });
 
   testWidgets('the accent preview is a small swatch that opens the wheel', (
