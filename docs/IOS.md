@@ -21,6 +21,7 @@ build happens on a GitHub macOS runner and the installing happens on the Linux P
 | Send this phone's clipboard to the PC | **works** | writing to the pasteboard needs no permission |
 | Receive the PC's clipboard here | **works, with a visible cost** | reading the pasteboard makes iOS show "Pasted from Nexus" on 15.x; there is no silent read |
 | Read text / name objects in a photo | **works** | Apple's Vision framework, on the device — see [Vision](#vision) |
+| Location reminders (arrive somewhere) | **built, not yet walked** | CoreLocation region monitoring; needs **Always** location and notifications; at most 20 regions at once — see [Location reminders](#location-reminders) |
 | Wake word ("Hey Nexus") | **not available** | this build bundles it for Android only (`supportsWakeWord`) |
 | On-device model (llama.cpp) | **not available** | `kOnDeviceAiPlatforms` is android and linux; a 2 GB phone could not hold the weights anyway |
 | Remote control of this iPhone | **impossible** | iOS forbids an app injecting input. The screen and input channels are Android-only |
@@ -58,7 +59,53 @@ Nothing in the pod graph now requires more than **iOS 15.0**. If a dependency ev
 
 ---
 
-## How to build
+## Location reminders
+
+A location reminder is a saved place plus a radius (150 m by default), or a task
+("buy milk") that Nexus turns into the nearest three shops of that kind. The phone
+watches each circle and shows a notification when you enter it. A place stays on the
+phone: it is typed in Nexus and never looked up. A task makes one request to
+OpenStreetMap's public Overpass API to find the shops, with no account and no key; the
+found shops are cached on the phone and searched again after 500 m of movement or a
+day.
+
+The iOS half is `ios/Runner/LocationReminders.swift`, a `CLCircularRegion` per reminder.
+Nothing needs downloading; CoreLocation is part of the system, so it keeps the 15.0
+floor.
+
+What the person must allow:
+
+1. **Location: Always.** "While Using the App" is not enough — iOS does not deliver an
+   arrival to an app that is not open. The app asks once, when the first reminder is
+   saved, and says why in one sentence before the system dialog.
+2. **Notifications.** Without them the reminder is still marked done, but nothing is
+   shown on the lock screen.
+
+What iOS adds on top:
+
+- **At most 20 monitored regions** for one app. Nexus arms the first 20 and logs the
+  rest.
+- **Arrival is not instant.** Region boundaries are judged from cell and Wi-Fi fixes as
+  well as GPS, so iOS may take seconds to a few minutes to notice, and a radius below
+  50 m is clamped because it would be unreliable.
+- **The app is relaunched in the background** to deliver an entry. That is why the
+  location manager is created at launch and the fence details are kept in
+  `UserDefaults` rather than in memory.
+- **No notification while Nexus is on screen.** iOS shows local notifications for a
+  background app; the in-app list carries the same arrival.
+
+A task's three shops use three of the 20 regions, so a phone with more than a few
+tasks reaches the limit sooner than one with places.
+
+Android is the phone that runs background proximity fences as a full feature; on iOS
+this is the platform's own region monitoring, with the limits above.
+
+**Not yet seen on an iPhone.** The Swift is written and added to the Xcode project, but
+no Mac was available to compile it and no walk to a saved place has been done. The first
+test is: save a reminder at a place across the street, close Nexus, walk there, and check
+for the notification and the "Done" row.
+
+---
 
 There is no Mac. `.github/workflows/ios-unsigned.yml` runs on a `macos-latest` runner,
 builds with `--no-codesign`, and uploads an unsigned `.ipa`.
@@ -202,11 +249,13 @@ Both are in `ios/Podfile`, with the same reasoning in comments.
 
 - **Nothing has been installed on an iPhone.** The build and the `.ipa` are verified; the
   install path is written down, not walked.
-- **No iOS implementation of the `dev.nexus.nexus/*` channels.** There are 14 of them and
-  they are answered by 5,096 lines of Kotlin. On iOS the Dart side either checks the
-  platform first or catches the failure, so nothing crashes — but features behind them
-  (torch, phone actions, reminders, USB serial, screen capture, the wake word, the local
-  model) do not exist here.
+- **No iOS implementation of the `dev.nexus.nexus/*` channels**, with one exception:
+  location reminders. There are 14 of them and they are answered by 5,096 lines of
+  Kotlin. On iOS the Dart side either checks the platform first or catches the failure,
+  so nothing crashes — but features behind them (torch, phone actions, time-alarm
+  reminders, USB serial, screen capture, the wake word, the local model) do not exist
+  here. `dev.nexus.nexus/location` and the two `dev.nexus.nexus/device` calls it needs
+  are answered by `ios/Runner/LocationReminders.swift`.
 - **Nearby discovery does not work on iOS**, for the entitlement reason in the table
   above. Pairing is by QR.
 - **The app icon is Flutter's default.** `flutter create` generated the icon set and
