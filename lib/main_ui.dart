@@ -624,9 +624,13 @@ class NexusUiColors extends ThemeExtension<NexusUiColors> {
     raised: Color(0xFFF1F1EE),
     hairline: Color(0xFFE6E6E1),
     textStrong: Color(0xFF1A1A1A),
-    // Darkened from #77776F: 4.32:1 on the page and 3.99:1 on a raised row were
-    // under the 4.5:1 the rules require. This is 4.92:1 and 4.54:1.
-    textMuted: Color(0xFF6E6E66),
+    // Captions, hints and section labels, darkened for the light page only.
+    // #6E6E66 measured 4.92:1 on the page but 4.54:1 on a raised row: the pass
+    // mark, not a comfortable one, on the smallest type the app has. This is
+    // 6.98:1 on the page, 6.45:1 on a raised row and 7.33:1 on a white card.
+    // The dark palette keeps its own grey — on a near-black page it is already
+    // comfortable, and point 1 asks for the light theme only.
+    textMuted: Color(0xFF57574F),
     bubbleMine: Color(0xFFF4F4F4),
     bubbleTheirs: Color(0xFFFFFFFF),
     online: Color(0xFF2F9E63),
@@ -731,6 +735,26 @@ bool get nexusIsDesktopApp {
   }
   return Platform.isLinux || Platform.isWindows;
 }
+
+/// Whether the screens should use the computer's layout and words.
+///
+/// [nexusIsDesktopApp] is the truth the platform tells. This is what the
+/// interface reads, so a widget test can put the desktop wording on screen
+/// without pretending to be Linux.
+bool get nexusIsComputerUi =>
+    debugThisDeviceIsComputer ?? nexusIsDesktopApp;
+
+/// Test seam for [nexusIsComputerUi]. The app never sets it.
+@visibleForTesting
+bool? debugThisDeviceIsComputer;
+
+/// What this device is called on its own screens.
+///
+/// A computer is not a phone with a bigger screen: "This phone" on a desktop
+/// card is a sentence the app cannot mean. An iPhone is still a phone, so the
+/// two words are the whole rule — no screen spells out its own platform name.
+String get nexusThisDeviceLabel =>
+    nexusIsComputerUi ? 'This computer' : 'This phone';
 
 abstract final class NexusLayout {
   /// Widest the content column ever gets. The phone layout is unaffected; a
@@ -2358,15 +2382,9 @@ class _NexusShellState extends State<NexusShell> {
     if (!mounted) return;
     final bool unlocked = LogService.instance.developerUnlocked;
     if (unlocked == _developerMode) return;
-    setState(() {
-      _developerMode = unlocked;
-      // Locking the tab while the user is looking at it would leave the
-      // IndexedStack on an index that no longer exists — Settings is the tab
-      // they came from, so that is where they land.
-      if (!unlocked && _tab >= _pageCount) {
-        _tab = _settingsIndex;
-      }
-    });
+    // The tab itself no longer depends on this: the unlock now only changes
+    // what Settings says after the seven taps, and the Logs tab stays.
+    setState(() => _developerMode = unlocked);
   }
 
   @override
@@ -2402,9 +2420,8 @@ class _NexusShellState extends State<NexusShell> {
   /// (Files only once Advanced says so), so the two are not the same number.
   static const int _settingsIndex = 3;
 
-  /// How many pages the stack holds right now: the Logs tab has to be able to
-  /// check that the tab it is locking still exists.
-  int get _pageCount => 4 + (_developerMode ? 1 : 0);
+  /// How many pages the stack holds: Home, Files, Devices, Settings and Logs.
+  int get _pageCount => 5;
 
   /// Where Home lives, for the same reason.
   static const int _homeIndex = 0;
@@ -2453,16 +2470,17 @@ class _NexusShellState extends State<NexusShell> {
         Icons.settings_rounded,
         pageIndex: 3,
       ),
-      if (_developerMode)
-        // Page 4, whatever position it holds in the bar: with Files hidden it
-        // is the fourth tab and the fifth page, and reading the position as the
-        // page would open Settings instead of the logs.
-        const NexusTabSpec(
-          'Logs',
-          Icons.terminal_outlined,
-          Icons.terminal_rounded,
-          pageIndex: 4,
-        ),
+      // Logs is always offered, not hidden behind a developer unlock: the one
+      // person who needs it has just watched something fail and should not have
+      // to tap a version row seven times to read why. Page 4, whatever position
+      // it holds in the bar: with Files hidden it is the fourth tab and the
+      // fifth page, and reading the position as the page would open Settings.
+      const NexusTabSpec(
+        'Logs',
+        Icons.terminal_outlined,
+        Icons.terminal_rounded,
+        pageIndex: 4,
+      ),
     ];
     // One breakpoint, measured once: above it the conversation list is a
     // column beside the thread (ChatGPT on the web), below it the same list is
@@ -2529,7 +2547,7 @@ class _NexusShellState extends State<NexusShell> {
           mesh: widget.mesh,
           services: widget.services,
         ),
-        if (_developerMode) const DeveloperLogsTab(),
+        const DeveloperLogsTab(),
       ],
     );
     // One tree at every width, and a fixed number of children in it: the row has
@@ -2647,9 +2665,15 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
       color: c.background,
       child: SafeArea(
         right: false,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
+        // One scroll view for the rail's whole column. A short window — a
+        // landscape phone at 390 points, where the rail appears as soon as the
+        // window is wide — cannot hold the header, five destinations, the chat
+        // list and the footer at once. Scrolling is the platform's answer to
+        // too little height; painting the overflow stripes is not.
+        child: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 18, 12, 14),
               child: Row(
@@ -2711,10 +2735,9 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
                 ],
               ),
             ),
-            Expanded(
-              child: ListenableBuilder(
-                listenable: ChatLog.instance,
-                builder: (BuildContext context, _) {
+            ListenableBuilder(
+              listenable: ChatLog.instance,
+              builder: (BuildContext context, _) {
                   final ChatLog chat = ChatLog.instance;
                   final List<ChatSession> sessions = chat.sessions.toList()
                     ..sort((ChatSession a, ChatSession b) {
@@ -2736,7 +2759,11 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
                       ),
                     );
                   }
+                  // The rail is one scroll view now, so this list is sized by
+                  // its rows rather than being a viewport of its own.
                   return ListView.builder(
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
                     padding: const EdgeInsets.only(bottom: 16),
                     itemCount: visible.length,
                     itemBuilder: (BuildContext context, int i) {
@@ -2802,7 +2829,6 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
                     },
                   );
                 },
-              ),
             ),
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 8, 20, 14),
@@ -2812,6 +2838,7 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
               ),
             ),
           ],
+          ),
         ),
       ),
     );
@@ -3025,12 +3052,12 @@ class _TabButton extends StatelessWidget {
   }
 }
 
-/// The hidden Developer Logs tab: the last [kLogLineLimit] lines the app wrote
-/// about itself, oldest first.
+/// The Logs tab: the last [kLogLineLimit] lines the app wrote about itself,
+/// newest last.
 ///
-/// Reached only after seven taps on the version row. It is hidden rather than
-/// buried because a log page is a diagnostic tool, not a setting; a user who
-/// needs it has just watched something fail and should not have to hunt.
+/// Offered like every other tab. A log page is a diagnostic tool, not a
+/// setting, and a user who needs it has just watched something fail — asking
+/// them to find a hidden unlock is asking them to stop looking.
 class DeveloperLogsTab extends StatelessWidget {
   const DeveloperLogsTab({super.key});
 
@@ -3042,7 +3069,7 @@ class DeveloperLogsTab extends StatelessWidget {
       builder: (BuildContext context, _) {
         final List<LogLine> lines = LogService.instance.lines;
         return NexusTabBody(
-          title: 'Developer Logs',
+          title: 'Logs',
           subtitle: lines.isEmpty
               ? 'Nothing logged yet.'
               : '${lines.length} of $kLogLineLimit lines — newest last',
@@ -5768,7 +5795,7 @@ class _ConnectedDeviceRow extends StatelessWidget {
           const SizedBox(width: 6),
           Text(
             device.isThisDevice
-                ? 'This phone'
+                ? nexusThisDeviceLabel
                 : (online ? 'Online' : 'Offline'),
             style: NexusType.rowMeta(c),
           ),
@@ -7432,7 +7459,13 @@ class _ConnectedDeviceCardState extends State<_ConnectedDeviceCard> {
     final NexusUiColors c = context.ui;
     final bool self = _device.isThisDevice;
     final TextStyle meta = NexusType.rowMeta(c).copyWith(fontSize: 12);
-    final String detail = _device.detail.isEmpty ? 'Device' : _device.detail;
+    // This device names itself by what it is: "This computer" on a desktop,
+    // "This phone" on a phone. The stored detail is "This device" for every
+    // build, and a card that already says the name needs the one distinction
+    // that matters rather than the one that fits nobody.
+    final String detail = self
+        ? nexusThisDeviceLabel
+        : (_device.detail.isEmpty ? 'Device' : _device.detail);
 
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -8069,9 +8102,28 @@ Future<void> showDevicePairingSheet(BuildContext context, {MeshService? mesh}) {
                   );
                 },
               ),
-              // Third row only when a developer asked for it: two desktops on
-              // one machine cannot point a camera at each other, and the typed
-              // flow already exists — this is the door, not a new lock.
+              // A computer has no camera pointed at the other screen, so a
+              // desktop gets a way in that does not need one: the other device
+              // copies its code, this one pastes it.
+              if (nexusIsComputerUi)
+                NexusRow(
+                  key: kNexusPastePairRow,
+                  title: kNexusPastePairLabel,
+                  subtitle: 'No camera? Paste the code from the other device',
+                  leading: const NexusIconTile(Icons.content_paste_rounded),
+                  trailing: const NexusChevron(),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    Navigator.of(context).push<void>(
+                      MaterialPageRoute<void>(
+                        builder: (routeContext) =>
+                            DevPairByCodePage(mesh: mesh),
+                      ),
+                    );
+                  },
+                ),
+              // The typed row stays as well when a developer asked for it: two
+              // desktops on one machine cannot point a camera at each other.
               if (nexusDevPairEnabled)
                 NexusRow(
                   key: kNexusDevPairRow,
@@ -8112,8 +8164,20 @@ const String kNexusShowQrLabel = 'Show my QR code';
 const Key kNexusDevPairRow = Key('nexus-dev-pair-row');
 const String kNexusDevPairLabel = 'Pair by code';
 const String kNexusDevPairHint =
-    'For two builds on one desktop: the other side shows its code, this one '
-    'types it. No camera, no scan.';
+    'No camera on this computer? Paste the code the other device copied — the '
+    'address and port come with it — or type all three fields yourself.';
+
+/// The paste field and its button on that page.
+const Key kNexusPairPasteField = Key('nexus-pair-paste');
+const Key kNexusPairPasteButton = Key('nexus-pair-paste-button');
+
+/// The desktop row that opens the paste page, and its words.
+const Key kNexusPastePairRow = Key('nexus-paste-pair-row');
+const String kNexusPastePairLabel = 'Paste a code';
+
+/// The button on the code this device shows, so a computer with no camera has
+/// something to paste.
+const Key kNexusCopyPairCode = Key('nexus-copy-pair-code');
 
 /// The page's fields and button, keyed for the widget tests and the desktop
 /// driver that types into them.
@@ -8168,6 +8232,7 @@ class DevPairByCodePage extends StatefulWidget {
 }
 
 class _DevPairByCodePageState extends State<DevPairByCodePage> {
+  final TextEditingController _paste = TextEditingController();
   final TextEditingController _code = TextEditingController();
   final TextEditingController _address = TextEditingController();
   final TextEditingController _port = TextEditingController();
@@ -8176,10 +8241,58 @@ class _DevPairByCodePageState extends State<DevPairByCodePage> {
 
   @override
   void dispose() {
+    _paste.dispose();
     _code.dispose();
     _address.dispose();
     _port.dispose();
     super.dispose();
+  }
+
+  /// Fills the form from a pasted code.
+  ///
+  /// The string the other device copies is the same one its QR carries, so
+  /// this reads it with the scanner's own parser ([PairInvite.parse]): one
+  /// wire format with two ways in, instead of a pasted format that could
+  /// drift from the scanned one. The address and port travel inside it, which
+  /// is why a desktop never has to type an address it cannot know.
+  void _applyPasted() {
+    final String raw = _paste.text.trim();
+    if (raw.isEmpty) return;
+    final PairInvite? invite = PairInvite.parse(raw);
+    if (invite != null && invite.meshCode.isNotEmpty && invite.meshPort > 0) {
+      setState(() {
+        _code.text = invite.meshCode;
+        _address.text = invite.address ?? '';
+        _port.text = '${invite.meshPort}';
+        _error = invite.address == null
+            ? 'That code carries no address. Type the address of the other '
+                  'device, then pair.'
+            : null;
+      });
+      return;
+    }
+    // A bare XXXX-XXXX code is still a code: fill it in and let the user add
+    // the address it cannot carry.
+    final String bare = raw.toUpperCase();
+    if (RegExp(r'^[A-Z0-9]{4}-[A-Z0-9]{4}$').hasMatch(bare)) {
+      setState(() {
+        _code.text = bare;
+        _error = null;
+      });
+      return;
+    }
+    setState(() => _error = kNexusNotAPairCodeText);
+  }
+
+  Future<void> _pasteFromClipboard() async {
+    final ClipboardData? data = await Clipboard.getData(Clipboard.kTextPlain);
+    final String? text = data?.text;
+    if (text == null || text.trim().isEmpty) {
+      setState(() => _error = 'The clipboard is empty.');
+      return;
+    }
+    _paste.text = text;
+    _applyPasted();
   }
 
   Future<void> _pair() async {
@@ -8239,6 +8352,27 @@ class _DevPairByCodePageState extends State<DevPairByCodePage> {
             style: NexusType.rowMeta(c).copyWith(height: 1.5),
           ),
           const SizedBox(height: 18),
+          TextField(
+            key: kNexusPairPasteField,
+            controller: _paste,
+            minLines: 1,
+            maxLines: 4,
+            onChanged: (_) => _applyPasted(),
+            decoration: const InputDecoration(
+              labelText: 'Paste code',
+              hintText: 'The code copied on the other device',
+            ),
+          ),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              key: kNexusPairPasteButton,
+              onPressed: _pasteFromClipboard,
+              icon: const Icon(Icons.content_paste_rounded, size: 18),
+              label: const Text('Paste from clipboard'),
+            ),
+          ),
+          const SizedBox(height: 6),
           TextField(
             key: kNexusDevPairCodeField,
             controller: _code,
@@ -8438,6 +8572,19 @@ class PairQrPageState extends State<PairQrPage> {
     setState(() => _token = token);
   }
 
+  /// Puts the code on the clipboard, in the same words the QR carries.
+  ///
+  /// A computer without a camera has no other way to receive it. The string is
+  /// the pairing secret either way — showing it as a QR already hands it to
+  /// anyone who can see this screen, and the code expires in five minutes.
+  Future<void> _copyCode(BuildContext context) async {
+    await Clipboard.setData(ClipboardData(text: currentPayload));
+    if (!context.mounted) return;
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(const SnackBar(content: Text('Code copied.')));
+  }
+
   /// Who this code says this device is, with the token it authenticates its
   /// transfers with.
   PairIdentity get _who =>
@@ -8521,6 +8668,21 @@ class PairQrPageState extends State<PairQrPage> {
                 style: NexusType.rowMeta(c),
               ),
             ],
+            const SizedBox(height: 12),
+            // A computer cannot point a camera at this screen. The same code,
+            // as text, is what it pastes.
+            OutlinedButton.icon(
+              key: kNexusCopyPairCode,
+              onPressed: () => unawaited(_copyCode(context)),
+              icon: const Icon(Icons.copy_rounded, size: 18),
+              label: const Text('Copy code'),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'On a computer: Pair a device → Paste a code.',
+              textAlign: TextAlign.center,
+              style: NexusType.rowMeta(c),
+            ),
           ],
           const SizedBox(height: 22),
           Row(
