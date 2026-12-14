@@ -691,7 +691,9 @@ class _SettingsTabState extends State<SettingsTab> {
           // is not shown), which is why this is a statement of what does work
           // and not an apology for what does not.
           if (DeviceCapabilities.current.isIOS) ...<Widget>[
-            const NexusSectionLabel('This phone'),
+            // The device names itself: "This phone" on any phone, "This
+            // computer" on a desktop. No screen spells out "iPhone".
+            NexusSectionLabel(nexusThisDeviceLabel),
             const NexusRow(
               title: 'Light device',
               subtitle:
@@ -909,7 +911,7 @@ class _SettingsTabState extends State<SettingsTab> {
           // The desktop half of pairing. A phone scans this; nobody types an
           // address, because the code already carries the one the PC found.
           if (nexusIsDesktopApp) ...<Widget>[
-            const NexusSectionLabel('This PC'),
+            NexusSectionLabel(nexusThisDeviceLabel),
             NexusRow(
               key: kNexusPairPhoneRow,
               title: 'Pair Phone',

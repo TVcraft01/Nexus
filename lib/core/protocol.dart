@@ -69,6 +69,11 @@ class NexusMessage {
   static const brainAnswer =
       'brain.answer'; // device → peer: the brain's reply to a brain.ask
 
+  /// Device A → every remaining paired device after a removal: the new group
+  /// salt and its generation. Sent over the pre-rotation key, so only a device
+  /// that was already paired can read it — the removed one cannot.
+  static const keyRotate = 'key-rotate';
+
   Map<String, dynamic> toJson() => {
     'type': type,
     'from': from,

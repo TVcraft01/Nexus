@@ -131,6 +131,35 @@ void main() {
     });
   });
 
+  testWidgets('the iPhone has the dark-mode switch and calls itself a phone',
+      (WidgetTester tester) async {
+    // Point 5 of the UI list: the appearance switch has to be on the iPhone
+    // screen too, and the words have to follow the same rule as the desktop
+    // card — a phone says "This phone", never "This iPhone".
+    await asPlatform(TargetPlatform.iOS, () async {
+      await openSettings(tester);
+
+      expect(
+        find.byKey(kNexusDarkModeRow),
+        findsOneWidget,
+        reason: 'the iPhone is offered the same dark-mode row as every device',
+      );
+      // Section labels are drawn in caps by [NexusSectionLabel], so the words
+      // on screen are "THIS PHONE" — never a platform name.
+      expect(find.text('This iPhone'), findsNothing);
+      expect(find.text('THIS IPHONE'), findsNothing);
+
+      // The section names this device the same way every other screen does.
+      await tester.scrollUntilVisible(
+        find.text('THIS PHONE'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('THIS PHONE'), findsOneWidget);
+    });
+  });
+
   testWidgets('and is not offered a vision model it cannot load',
       (WidgetTester tester) async {
     await asPlatform(TargetPlatform.iOS, () async {

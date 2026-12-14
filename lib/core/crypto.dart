@@ -48,20 +48,41 @@ Future<Uint8List> derivePairingKey(String code) async {
 
 /// The per-peer session key used after pairing. Salted with both device ids
 /// (sorted, so both sides agree) so each pair of devices uses a distinct key.
+///
+/// [groupSalt] is the device's rotation salt (see [generateGroupSalt]). It is
+/// null on a device that has never revoked a pairing, and then the derivation
+/// is byte-for-byte the one every earlier build used — an upgrade does not
+/// break an existing pairing. After a removal the salt changes, so every later
+/// key is one the removed device cannot compute.
 Future<Uint8List> deriveSessionKey({
   required String pairingSecret,
   required String myId,
   required String peerId,
+  String? groupSalt,
 }) async {
   final ids = [myId, peerId]..sort();
   final hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
   final key = await hkdf.deriveKey(
     secretKey: SecretKey(_bytes(pairingSecret)),
-    nonce: _bytes(ids.join('|')),
+    nonce: _groupNonce(ids, groupSalt),
     info: _bytes('nexus/session/v1'),
   );
   return Uint8List.fromList(await key.extractBytes());
 }
+
+/// The HKDF nonce for one pair in one key generation.
+///
+/// Without a salt this is exactly the string earlier builds derived from;
+/// with one the salt is appended, so the same pairing under a new generation
+/// produces a different key and the old one decrypts nothing.
+Uint8List _groupNonce(List<String> ids, String? groupSalt) =>
+    _bytes(groupSalt == null ? ids.join('|') : '${ids.join('|')}|$groupSalt');
+
+/// A fresh 32-byte group salt, base64. The material that makes a removal
+/// real: rotate it, give it only to the remaining paired devices, and the
+/// removed one can no longer derive a key that decrypts what this device
+/// sends. Never logged, never shown.
+String generateGroupSalt() => base64Encode(_randomBytes(32));
 
 /// The per-pair key that signs control requests — a ping, a trackpad
 /// movement.
@@ -81,12 +102,13 @@ Future<Uint8List> deriveControlKey({
   required String pairingSecret,
   required String myId,
   required String peerId,
+  String? groupSalt,
 }) async {
   final ids = [myId, peerId]..sort();
   final hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
   final key = await hkdf.deriveKey(
     secretKey: SecretKey(_bytes(pairingSecret)),
-    nonce: _bytes(ids.join('|')),
+    nonce: _groupNonce(ids, groupSalt),
     info: _bytes('nexus/control/v1'),
   );
   return Uint8List.fromList(await key.extractBytes());
@@ -101,11 +123,13 @@ Future<String> deriveControlKeyString({
   required String pairingSecret,
   required String myId,
   required String peerId,
+  String? groupSalt,
 }) async => base64UrlEncode(
   await deriveControlKey(
     pairingSecret: pairingSecret,
     myId: myId,
     peerId: peerId,
+    groupSalt: groupSalt,
   ),
 ).replaceAll('=', '');
 

@@ -565,6 +565,87 @@ class NexusStore {
     list?.removeWhere((e) => e['id'] == deviceId);
   }
 
+  // --- Revocation and the group key ----------------------------------------
+  //
+  // A pairing is a shared secret, so forgetting a device on this side alone
+  // left the other side holding material that still worked: it kept the
+  // session key derived from the secret and could read and send group traffic.
+  // Removal therefore does two things. The id is remembered as revoked, so a
+  // later frame from it is dropped before any decryption, and the salt every
+  // session and control key is derived with is rotated, so the removed device
+  // never holds what the next frames are sealed with.
+
+  Map<String, dynamic> _groupSection() =>
+      _data.putIfAbsent('group', () => <String, dynamic>{})
+          as Map<String, dynamic>;
+
+  /// The salt every session and control key is derived with, base64. Null on a
+  /// device that has never revoked anything — and then keys are derived the
+  /// way every earlier build derived them, so an upgrade breaks no pairing.
+  String? get groupSalt => _groupSection()['salt'] as String?;
+
+  set groupSalt(String? value) {
+    if (value == null) {
+      _groupSection().remove('salt');
+    } else {
+      _groupSection()['salt'] = value;
+    }
+  }
+
+  /// The salt in force before the last rotation. Kept because a peer that was
+  /// offline during a removal still holds the old key: the first frame it
+  /// sends proves that key, and answers with the new salt over it. Null when
+  /// there is nothing to rotate from.
+  String? get groupPreviousSalt => _groupSection()['previousSalt'] as String?;
+
+  set groupPreviousSalt(String? value) {
+    if (value == null) {
+      _groupSection().remove('previousSalt');
+    } else {
+      _groupSection()['previousSalt'] = value;
+    }
+  }
+
+  /// How many times the group salt has been rotated. A peer's generation older
+  /// than this is stale and ignored; equal with a different salt is settled by
+  /// the smaller salt, so two devices that revoke at the same moment converge
+  /// instead of trading rotations forever.
+  int get groupGeneration {
+    final raw = _groupSection()['generation'];
+    return raw is num ? raw.toInt() : 0;
+  }
+
+  set groupGeneration(int value) => _groupSection()['generation'] = value;
+
+  /// Peers whose pairing was revoked here: id -> when, as ISO-8601.
+  Map<String, String> get revokedPeers {
+    final raw = _data['revoked'] as Map?;
+    if (raw == null) return const <String, String>{};
+    return <String, String>{
+      for (final entry in raw.entries)
+        entry.key.toString(): entry.value.toString(),
+    };
+  }
+
+  /// Whether [id]'s pairing was revoked. Every frame is checked against this
+  /// before it is decrypted, and a stored row for a revoked id is never loaded.
+  bool isRevoked(String id) =>
+      ((_data['revoked'] as Map?)?.containsKey(id)) ?? false;
+
+  /// Remembers that [id]'s pairing was revoked, so it cannot come back by a
+  /// stale stored row, a replayed frame, or a late announcement.
+  void revokePeer(String id) {
+    final revoked =
+        _data.putIfAbsent('revoked', () => <String, dynamic>{}) as Map;
+    revoked[id] = DateTime.now().toIso8601String();
+  }
+
+  /// Forgets a revocation — only when the user pairs that device again, with a
+  /// fresh code that only someone holding the device could have seen.
+  void clearRevoked(String id) {
+    (_data['revoked'] as Map?)?.remove(id);
+  }
+
   /// Serial nodes (ESP32, …) the app has seen on the cable, kept so a board
   /// that is unplugged at startup still shows as Disconnected instead of
   /// never appearing until it is plugged back in.

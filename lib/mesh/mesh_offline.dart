@@ -93,6 +93,9 @@ mixin _MeshOffline on _MeshBase {
     _paired[peer.id] = peer;
     // A new secret replaces whatever key was cached under this id.
     _forgetSessionKey(peer.id);
+    // A pairing both people confirmed is fresh consent, and it lifts a
+    // revocation this device made earlier.
+    store.clearRevoked(peer.id);
     store.upsertPaired(peer.toJson());
     store.logPairingEvent(
       'offline-paired',

@@ -388,13 +388,19 @@ abstract class _MeshBase extends ChangeNotifier
   final Map<Socket, String> _inboundPeer = {}; // socket -> peerId
   final Map<String, Uint8List> _sessionKeys = {}; // peerId -> cached key
   final Map<String, String> _controlKeys = {}; // peerId -> cached control key
+
+  /// Peers that have not proved they hold the current group salt yet. They are
+  /// still reached with the pre-rotation key — that is the key they hold —
+  /// until a frame from them arrives under the new one, and the rotation frame
+  /// we send them is how they get there. A revoked peer is never in here: it
+  /// has no pairing left to derive anything from.
+  final Set<String> _rotatePending = <String>{};
   final Set<String> _recentMessageIds = {}; // dedupe across multi-hop relays
 
   /// The one pending clipboard slot: a peer's push waiting for the user's
   /// tap, or an auto-accepted OTP/URL the UI toasts about. Null when
   /// nothing is waiting.
   ClipEntry? lastIncomingClip;
-
 
   List<String>? _ipsCache;
   DateTime? _ipsCacheAt;
@@ -404,7 +410,6 @@ abstract class _MeshBase extends ChangeNotifier
   // server is deployed. Kept as a field so wiring it up has one owner.
   // ignore: unused_field
   late final RelayClient _relay;
-
 
   String? lastNotice; // honest operational notices ("port was busy, using X")
 
@@ -462,10 +467,6 @@ abstract class _MeshBase extends ChangeNotifier
   /// The last `up` payload relayed from a remote (or local) cable node:
   /// `{from, name, data}`. Read by the UI to show what a node reported.
   Map<String, dynamic>? lastSerialUp;
-
-
-
-
 
   List<SerialDevice> get remoteSerialDevices {
     final now = DateTime.now();
@@ -569,7 +570,6 @@ abstract class _MeshBase extends ChangeNotifier
     _queueSave();
   }
 
-
   /// Confirms a serial node as paired (persists its state on the node).
   Future<void> pairSerialDevice(String id) async {
     await _serial?.pair(id);
@@ -667,16 +667,6 @@ abstract class _MeshBase extends ChangeNotifier
     notifyListeners();
   }
 
-
-
-
-
-
-
-
-
-
-
   /// Records a session key for [id] without a handshake, for the tests that ask
   /// about [agentFrameProven] one condition at a time.
   @visibleForTesting
@@ -698,11 +688,6 @@ abstract class _MeshBase extends ChangeNotifier
       pairingSecret: 'debug-pair-ABCD-2345',
     );
   }
-
-
-
-
-
 
   int get port => store.port;
 
@@ -738,12 +723,14 @@ abstract class _MeshBase extends ChangeNotifier
   Future<String?> controlKeyFor(String peerId) async {
     final peer = _paired[peerId];
     if (peer == null || peer.pairingSecret.isEmpty) return null;
+    if (store.isRevoked(peerId)) return null;
     final cached = _controlKeys[peerId];
     if (cached != null) return cached;
     final key = await deriveControlKeyString(
       pairingSecret: peer.pairingSecret,
       myId: identity.id,
       peerId: peerId,
+      groupSalt: _saltForPeer(peerId),
     );
     _controlKeys[peerId] = key;
     return key;
@@ -919,6 +906,9 @@ abstract class _MeshBase extends ChangeNotifier
     for (final raw in store.pairedDevices) {
       try {
         final device = PairedDevice.fromJson(raw);
+        // A stored row for a revoked id is a leftover, not a pairing: the
+        // removal wrote the revocation and the row was saved before it.
+        if (store.isRevoked(device.id)) continue;
         _paired[device.id] = device;
       } catch (_) {}
     }
@@ -1353,6 +1343,13 @@ abstract class _MeshBase extends ChangeNotifier
     String? sourceAddress,
   }) async {
     var peerId = _peerIdForSocket(socket);
+    // A revoked id is dropped on sight: its pairing is gone, so no frame it
+    // sends can be part of the group any more, however well formed it looks.
+    if (peerId != null && store.isRevoked(peerId)) {
+      debugPrint('NEXUS mesh: dropped a frame from revoked $peerId');
+      _dropSocket(socket);
+      return;
+    }
     if (peerId == null || !_paired.containsKey(peerId)) {
       peerId = await _identifySender(socket, enc);
       if (peerId == null) {
@@ -1361,12 +1358,16 @@ abstract class _MeshBase extends ChangeNotifier
       }
     }
     final peer = _paired[peerId]!;
-    final key = await _sessionKeyFor(peer);
     Uint8List clear;
     try {
-      clear = await decryptFromB64(enc, key);
+      clear = await decryptFromB64(enc, await _sessionKeyFor(peer));
     } catch (_) {
-      return; // wrong key or tampered — drop, never trust it
+      // It may be a peer that was away when the salt rotated. That path is
+      // only open to a paired, non-revoked device whose old key actually
+      // authenticates the frame; anything else is dropped here.
+      final older = await _decryptWithPreviousSalt(peer, enc);
+      if (older == null) return;
+      clear = older;
     }
     NexusMessage msg;
     try {
@@ -1519,6 +1520,18 @@ abstract class _MeshBase extends ChangeNotifier
     _controlKeys.remove(peerId);
   }
 
+  /// Drops every cached key, because the salt they were derived from changed.
+  void _forgetAllSessionKeys() {
+    _sessionKeys.clear();
+    _controlKeys.clear();
+  }
+
+  /// The salt [peerId]'s keys are derived with right now: the current one,
+  /// unless the peer has not been told about the rotation yet.
+  String? _saltForPeer(String peerId) => _rotatePending.contains(peerId)
+      ? store.groupPreviousSalt
+      : store.groupSalt;
+
   Future<Uint8List> _sessionKeyFor(PairedDevice peer) async {
     final cached = _sessionKeys[peer.id];
     if (cached != null) return cached;
@@ -1526,16 +1539,143 @@ abstract class _MeshBase extends ChangeNotifier
       pairingSecret: peer.pairingSecret,
       myId: identity.id,
       peerId: peer.id,
+      groupSalt: _saltForPeer(peer.id),
     );
     _sessionKeys[peer.id] = key;
     return key;
   }
 
+  /// The key [peer] held before the last rotation. Used for one thing: reading
+  /// a frame from a peer that was offline when the removal happened, and
+  /// sending it the new salt over the key it still holds.
+  Future<Uint8List> _previousSessionKeyFor(PairedDevice peer) =>
+      deriveSessionKey(
+        pairingSecret: peer.pairingSecret,
+        myId: identity.id,
+        peerId: peer.id,
+        groupSalt: store.groupPreviousSalt,
+      );
+
+  /// Reads [enc] with the pre-rotation key, and if it works, marks [peer] as
+  /// still holding the old key and sends it the rotation.
+  ///
+  /// Only a paired, non-revoked peer reaches this: a revoked id has no row to
+  /// find a secret in, and a stranger's frame fails the AES-GCM tag.
+  Future<Uint8List?> _decryptWithPreviousSalt(
+    PairedDevice peer,
+    String enc,
+  ) async {
+    if (store.groupPreviousSalt == null) return null;
+    if (store.isRevoked(peer.id) || !_paired.containsKey(peer.id)) return null;
+    final Uint8List key;
+    final Uint8List clear;
+    try {
+      key = await _previousSessionKeyFor(peer);
+      clear = await decryptFromB64(enc, key);
+    } catch (_) {
+      return null;
+    }
+    _rotatePending.add(peer.id);
+    _forgetSessionKey(peer.id);
+    unawaited(_sendKeyRotate(peer));
+    return clear;
+  }
+
+  /// Rotates the salt every pairing derives from, and hands the new one to
+  /// every remaining paired device over the key it already holds.
+  ///
+  /// This is what makes a removal real. The removed device keeps its old
+  /// secret, but the key that secret derives under the new salt is never sent
+  /// to it and never used to talk to it again, so it can neither read what
+  /// this device sends nor produce a frame that authenticates.
+  Future<void> _rotateGroupKey({required String reason}) async {
+    store.groupPreviousSalt = store.groupSalt;
+    store.groupSalt = generateGroupSalt();
+    store.groupGeneration = store.groupGeneration + 1;
+    _forgetAllSessionKeys();
+    _rotatePending
+      ..clear()
+      ..addAll(_paired.keys);
+    debugPrint(
+      'NEXUS mesh: group key rotated ($reason, generation '
+      '${store.groupGeneration}, ${_paired.length} peer(s) to tell)',
+    );
+    for (final PairedDevice peer in _paired.values.toList()) {
+      unawaited(_sendKeyRotate(peer));
+    }
+    await store.save();
+  }
+
+  /// Tells one paired peer the current salt, sealed with the key it held
+  /// before the rotation. False when there is no pairing (or no salt) to send.
+  Future<bool> _sendKeyRotate(PairedDevice peer) async {
+    final salt = store.groupSalt;
+    if (salt == null) return false;
+    if (store.isRevoked(peer.id) || !_paired.containsKey(peer.id)) return false;
+    final Uint8List key;
+    try {
+      key = await _previousSessionKeyFor(peer);
+    } catch (_) {
+      return false;
+    }
+    return _sendEnc(
+      peer,
+      NexusMessage(
+        type: NexusMessage.keyRotate,
+        from: identity.id,
+        to: peer.id,
+        payload: <String, dynamic>{
+          'salt': salt,
+          'generation': store.groupGeneration,
+        },
+        id: _newId(),
+        ts: DateTime.now().millisecondsSinceEpoch,
+      ),
+      key: key,
+    );
+  }
+
+  /// Takes a peer's rotation, if it is newer than ours (or settles a tie the
+  /// same way on both sides). Everything after this derives from the new salt;
+  /// peers still on the old one are rotated on their next authenticated frame.
+  Future<void> _adoptGroupSalt({
+    required String salt,
+    required int generation,
+    required String from,
+  }) async {
+    final String? current = store.groupSalt;
+    final int currentGeneration = store.groupGeneration;
+    final bool newer = generation > currentGeneration;
+    final bool tie =
+        generation == currentGeneration &&
+        current != null &&
+        salt != current &&
+        salt.compareTo(current) < 0;
+    if (!newer && !tie) return;
+    store.groupPreviousSalt = current;
+    store.groupSalt = salt;
+    store.groupGeneration = generation;
+    _forgetAllSessionKeys();
+    _rotatePending
+      ..clear()
+      ..addAll(<String>[
+        for (final String id in _paired.keys)
+          if (id != from) id,
+      ]);
+    debugPrint(
+      'NEXUS mesh: adopted group key generation $generation from $from',
+    );
+    notifyListeners();
+    _queueSave();
+    for (final PairedDevice peer in _paired.values.toList()) {
+      if (peer.id == from) continue;
+      unawaited(_sendKeyRotate(peer));
+    }
+  }
+
   // ---------------------------------------------------------------------
   // Messaging
   // ---------------------------------------------------------------------
-
-
 
   void _notePeerVersion(String peerId, Object? rawVersion) {
     if (!_paired.containsKey(peerId) ||
@@ -1703,11 +1843,15 @@ abstract class _MeshBase extends ChangeNotifier
     }
   }
 
-  Future<bool> _sendEnc(PairedDevice peer, NexusMessage msg) async {
-    final key = await _sessionKeyFor(peer);
+  Future<bool> _sendEnc(
+    PairedDevice peer,
+    NexusMessage msg, {
+    Uint8List? key,
+  }) async {
+    final Uint8List sessionKey = key ?? await _sessionKeyFor(peer);
     final String enc;
     try {
-      enc = await encryptToB64(encodeJson(msg.toJson()), key);
+      enc = await encryptToB64(encodeJson(msg.toJson()), sessionKey);
     } catch (_) {
       return false;
     }
@@ -1820,7 +1964,6 @@ abstract class _MeshBase extends ChangeNotifier
       _heartbeatLatch.release();
     }
   }
-
 
   // ---------------------------------------------------------------------
   // Clipboard — smart delayed sync
