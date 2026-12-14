@@ -38,7 +38,8 @@ class LocationRemindersView extends StatefulWidget {
 
   final MeshService mesh;
 
-  /// The shop search, injected by tests. The product uses Overpass.
+  /// The shop search, injected by tests. The product uses the public
+  /// Overpass servers, then Nominatim.
   final ShopSearch? shopSearch;
 
   /// The fix reader, injected by tests. The product reads the platform.

@@ -64,10 +64,10 @@ Nothing in the pod graph now requires more than **iOS 15.0**. If a dependency ev
 A location reminder is a saved place plus a radius (150 m by default), or a task
 ("buy milk") that Nexus turns into the nearest three shops of that kind. The phone
 watches each circle and shows a notification when you enter it. A place stays on the
-phone: it is typed in Nexus and never looked up. A task makes one request to
-OpenStreetMap's public Overpass API to find the shops, with no account and no key; the
-found shops are cached on the phone and searched again after 500 m of movement or a
-day.
+phone: it is typed in Nexus and never looked up. A task asks OpenStreetMap's public
+services for the shops (Overpass, then Nominatim if it fails), with no account and no
+key; the found shops are cached on the phone and searched again after 500 m of
+movement or a day.
 
 The iOS half is `ios/Runner/LocationReminders.swift`, a `CLCircularRegion` per reminder.
 Nothing needs downloading; CoreLocation is part of the system, so it keeps the 15.0

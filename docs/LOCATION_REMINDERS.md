@@ -74,9 +74,28 @@ two, and it needs cell or Wi-Fi around the place.
 
 ## Shop search and cache
 
-A task is searched with Overpass around the phone's last known position, in a
-2 km circle. Up to forty answers come back; the nearest three are kept and
-fenced. The answer is cached on the phone and used again until:
+A task is searched around the phone's last known position, in a 2 km circle.
+Services are tried in this order, and the first real answer wins:
+
+1. **Overpass**, at four public servers: `maps.mail.ru` first, then
+   `overpass.kumi.systems`, `overpass.private.coffee` and `overpass-api.de`.
+2. **Nominatim**, `nominatim.openstreetmap.org/search`, when every Overpass
+   server fails. It searches by name (`q=supermarket`) inside a box around the
+   phone, then drops anything outside the 2 km circle.
+
+Every request sends a plain `User-Agent`, because both services ask for one.
+Every answer is parsed as JSON: an HTML error page, a timeout or any status but
+200 counts as a failure and moves to the next server. Only when all of them fail
+is the answer "no answer".
+
+This matters: on 2026-12-14 a live check near La Plagne (45.518, 6.690) found
+`overpass-api.de` refusing clients ("permanently banned"), `kumi` and
+`private.coffee` answering with an HTML page, `mail.ru` timing out with a 504,
+and Nominatim returning Spar at 45.51381, 6.69763. With the fallback list the
+search still returns shops; with a single server it returned nothing.
+
+Up to forty Overpass answers come back; the nearest three are kept and fenced.
+The answer is cached on the phone and used again until:
 
 - the phone has moved more than **500 m** from where the search was made, or
 - the answer is more than **a day** old.
@@ -123,7 +142,8 @@ the assistant gate, and the screen (add, list, delete, a refusal that keeps the
 form).
 
 `test/shop_reminders_test.dart` covers tasks: which word picks which kind, the
-Overpass query and answer, the nearest three, the 500 m and one-day cache rule,
+Overpass query and answer, an HTML page moving to the next server, the
+Nominatim fallback and its circle, the nearest three, the 500 m and one-day cache rule,
 three fences under one notification, the store, the assistant's task path
 (including "buy a lamp" and a failed search), and the screen adding a task.
 

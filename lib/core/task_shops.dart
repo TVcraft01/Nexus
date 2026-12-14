@@ -32,7 +32,7 @@ class TaskShopRefresh {
 
 class TaskShopRefresher {
   TaskShopRefresher({ShopSearch? search, CurrentFix? currentFix})
-    : _search = search ?? OverpassShopSearch(),
+    : _search = search ?? PublicShopSearch(),
       _currentFix = currentFix ?? deviceFix;
 
   final ShopSearch _search;
