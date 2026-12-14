@@ -96,7 +96,7 @@ void main() {
         lat: 51.5,
         lng: -0.1,
       );
-      expect(url.host, 'overpass-api.de');
+      expect(url.host, 'maps.mail.ru');
       final query = url.queryParameters['data']!;
       expect(query, contains('around:2000,51.500000,-0.100000'));
       expect(query, contains('node["shop"="supermarket"]'));
@@ -146,6 +146,162 @@ void main() {
     test('a failed request is null, not an empty list', () async {
       final offline = OverpassShopSearch(fetch: (url) async => '');
       expect(await offline.search(_supermarket, lat: 51.5, lng: -0.1), isNull);
+    });
+
+    test('an HTML error page counts as a failure, not as no shops', () async {
+      final busy = OverpassShopSearch(
+        fetch: (url) async => '<html><body>504 Gateway Time-out</body></html>',
+      );
+      expect(await busy.search(_supermarket, lat: 51.5, lng: -0.1), isNull);
+    });
+  });
+
+  group('falling back between services', () {
+    const answer = '''
+{"elements":[
+ {"type":"node","id":1,"lat":51.501,"lon":-0.1,
+  "tags":{"name":"Spar"}}
+]}''';
+
+    test('the first server that answers with JSON wins', () async {
+      final search = PublicShopSearch(
+        sources: [
+          OverpassShopSearch(
+            endpoint: Uri.parse('https://one.example/api/interpreter'),
+            fetch: (url) async => '<html>busy</html>',
+          ),
+          OverpassShopSearch(
+            endpoint: Uri.parse('https://two.example/api/interpreter'),
+            fetch: (url) async => answer,
+          ),
+          NominatimShopSearch(fetch: (url) async => '[]'),
+        ],
+      );
+      final shops = await search.search(_supermarket, lat: 51.5, lng: -0.1);
+      expect(shops, hasLength(1));
+      expect(shops!.single.name, 'Spar');
+      expect(search.lastSource, 'two.example');
+    });
+
+    test('when every Overpass server fails, Nominatim is asked', () async {
+      final asked = <Uri>[];
+      final search = PublicShopSearch(
+        sources: [
+          OverpassShopSearch(
+            fetch: (url) async {
+              asked.add(url);
+              return '<html>busy</html>';
+            },
+          ),
+          NominatimShopSearch(
+            fetch: (url) async {
+              asked.add(url);
+              return '[{"lat":"51.501","lon":"-0.1",'
+                  '"display_name":"Spar, La Plagne, France",'
+                  '"osm_type":"node","osm_id":"42"}]';
+            },
+          ),
+        ],
+      );
+      final shops = await search.search(_supermarket, lat: 51.5, lng: -0.1);
+      expect(shops, hasLength(1));
+      expect(shops!.single.name, 'Spar');
+      expect(search.lastSource, 'nominatim');
+      expect(asked.last.host, 'nominatim.openstreetmap.org');
+    });
+
+    test('the default list tries mail.ru first and keeps a JSON check', () {
+      expect(kOverpassEndpoints.first, contains('maps.mail.ru'));
+      expect(kOverpassEndpoints, contains(contains('kumi')));
+      expect(kOverpassEndpoints, contains(contains('private.coffee')));
+      expect(kOverpassEndpoints, contains(contains('overpass-api.de')));
+    });
+
+    test('a working server with no shops stops the fallback', () async {
+      var nominatimAsked = false;
+      final search = PublicShopSearch(
+        sources: [
+          OverpassShopSearch(fetch: (url) async => '{"elements":[]}'),
+          NominatimShopSearch(
+            fetch: (url) async {
+              nominatimAsked = true;
+              return '[]';
+            },
+          ),
+        ],
+      );
+      expect(await search.search(_supermarket, lat: 51.5, lng: -0.1), isEmpty);
+      expect(nominatimAsked, isFalse);
+    });
+
+    test('nothing answering is null, never an empty list', () async {
+      final search = PublicShopSearch(
+        sources: [
+          OverpassShopSearch(fetch: (url) async => 'oops'),
+          NominatimShopSearch(fetch: (url) async => '<html/>'),
+        ],
+      );
+      expect(await search.search(_supermarket, lat: 51.5, lng: -0.1), isNull);
+      expect(search.lastSource, isNull);
+    });
+  });
+
+  group('Nominatim fallback', () {
+    test('the query is the kind, inside a box around the phone', () {
+      final url = NominatimShopSearch.nominatimUrl(
+        _supermarket,
+        lat: 45.5138,
+        lng: 6.6976,
+      );
+      expect(url.host, 'nominatim.openstreetmap.org');
+      expect(url.queryParameters['q'], 'supermarket');
+      expect(url.queryParameters['bounded'], '1');
+      expect(url.queryParameters['format'], 'jsonv2');
+      expect(url.queryParameters['viewbox'], contains(','));
+      final box = url.queryParameters['viewbox']!
+          .split(',')
+          .map(double.parse)
+          .toList();
+      expect(box, hasLength(4));
+      // Longitude first, then latitude: the corners of a 2 km square.
+      expect(box[0], lessThan(6.6976));
+      expect(box[1], greaterThan(45.5138));
+      expect(box[2], greaterThan(6.6976));
+      expect(box[3], lessThan(45.5138));
+    });
+
+    test('results outside the circle are dropped, nearest first', () async {
+      final search = NominatimShopSearch(
+        fetch: (url) async => '''
+[
+ {"lat":"45.55","lon":"6.75","display_name":"Far Shop, La Plagne",
+  "osm_type":"node","osm_id":"1"},
+ {"lat":"45.5139","lon":"6.6977","display_name":"Spar, La Plagne",
+  "name":"Spar","osm_type":"node","osm_id":"2"}
+]''',
+      );
+      final shops = await search.search(
+        _supermarket,
+        lat: 45.5138,
+        lng: 6.6976,
+      );
+      expect(shops, hasLength(1));
+      expect(shops!.single.name, 'Spar');
+      expect(shops.single.id, 'node/2');
+    });
+
+    test('an unnamed place takes the first part of its address', () async {
+      final shops = NominatimShopSearch.parseNominatim(
+        '[{"lat":"45.5138","lon":"6.6976",'
+        '"display_name":"Spar, La Plagne, France",'
+        '"osm_type":"way","osm_id":"9"}]',
+      );
+      expect(shops!.single.name, 'Spar');
+      expect(shops.single.id, 'way/9');
+    });
+
+    test('a torn Nominatim answer is no answer', () {
+      expect(NominatimShopSearch.parseNominatim('<html/>'), isNull);
     });
   });
 

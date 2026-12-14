@@ -14,9 +14,9 @@
 // ([distanceMeters], [checkArrival], the cache rule) is what the tests drive.
 //
 // The only network use is the shop search, and only for a task reminder: the
-// query goes to OpenStreetMap's public Overpass API with no account and no key.
-// A place reminder never touches the network, and nothing about the user is
-// sent with either.
+// query goes to OpenStreetMap's public services (Overpass, then Nominatim) with
+// no account and no key. A place reminder never touches the network, and nothing
+// about the user is sent with either.
 import 'dart:async';
 
 import 'package:flutter/services.dart' show MethodChannel;
@@ -559,7 +559,7 @@ class LocationReminderSetup {
     ShopSearch? search,
     CurrentFix? currentFix,
   }) : _geofences = geofences ?? LocationGeofences(),
-       _search = search ?? OverpassShopSearch(),
+       _search = search ?? PublicShopSearch(),
        _currentFix = currentFix ?? deviceFix;
 
   final LocationGeofences _geofences;

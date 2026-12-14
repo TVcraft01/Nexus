@@ -17,6 +17,7 @@ class ShopKind {
     required this.label,
     required this.filters,
     required this.words,
+    this.query = '',
   });
 
   /// Stored in the reminder and in the tool call. Never shown.
@@ -31,6 +32,10 @@ class ShopKind {
   /// Words that mean this kind of shop. A word matches on a whole-word
   /// boundary, so "paint" does not fire on "painting".
   final List<String> words;
+
+  /// What to ask Nominatim when every Overpass server refuses. Empty means
+  /// the label in lower case, which is the plain name people search for.
+  final String query;
 }
 
 /// The kinds, in the order the picker shows them: everyday food first.
@@ -38,6 +43,7 @@ const List<ShopKind> kShopKinds = [
   ShopKind(
     id: 'supermarket',
     label: 'Supermarket',
+    query: 'supermarket',
     filters: ['["shop"="supermarket"]', '["shop"="grocery"]'],
     words: [
       'groceries',
@@ -52,6 +58,7 @@ const List<ShopKind> kShopKinds = [
   ShopKind(
     id: 'convenience',
     label: 'Convenience shop',
+    query: 'convenience store',
     filters: ['["shop"="convenience"]'],
     words: [
       'snack',
@@ -95,6 +102,7 @@ const List<ShopKind> kShopKinds = [
   ShopKind(
     id: 'hardware',
     label: 'Hardware shop',
+    query: 'hardware store',
     filters: ['["shop"="hardware"]', '["shop"="doityourself"]'],
     words: [
       'hardware',
@@ -117,6 +125,7 @@ const List<ShopKind> kShopKinds = [
   ShopKind(
     id: 'fuel',
     label: 'Fuel station',
+    query: 'petrol station',
     filters: ['["amenity"="fuel"]'],
     words: ['petrol', 'diesel', 'fuel', 'gas'],
   ),
@@ -149,6 +158,7 @@ const List<ShopKind> kShopKinds = [
   ShopKind(
     id: 'pet',
     label: 'Pet shop',
+    query: 'pet shop',
     filters: ['["shop"="pet"]'],
     words: ['dog food', 'cat food', 'pet food', 'pet', 'litter'],
   ),
