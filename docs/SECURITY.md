@@ -4,6 +4,30 @@ Status: fixed on the tip of `main` on 2026-12-10, and on `plan/reshape` since
 2026-12-09. History is **not** rewritten: the keystore stays in the history of
 `main` and of the other branches. Read "What is still exposed" first.
 
+## The new key (in use since 2026-12-15)
+
+The key that signed every build up to and including `v1.0.1` is public and
+**dead**. Nothing signs with it again.
+
+Builds from 2026-12-15 on use a new key. Nothing of it is in this repository:
+the keystore and its passwords live only in the four GitHub Actions secrets
+`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and
+`ANDROID_KEY_PASSWORD`, and the Android job writes `android/key.properties` on
+the runner only.
+
+- Type: RSA 4096, PKCS#12, alias `nexus`, made 2026-12-15, valid to 2054-05-02.
+- Subject: `C=FR, ST=Ile-de-France, L=Paris, O=Nexus, OU=Mesh, CN=Nexus`.
+- SHA-256 fingerprint:
+  `B1:DC:0B:1B:B5:D2:55:FE:B4:E2:FA:A8:81:41:D0:57:4D:26:B1:8C:17:08:E7:B6:1E:64:9C:E6:D9:DA:68:81`
+
+Android refuses an update whose signing certificate differs, so installing a
+build signed with the new key over one signed with the old key **needs one
+uninstall first**, and the uninstall erases the app's settings and mesh
+identity. After that, every later build signed with the new key installs over
+the previous one and keeps the data. A build signed with the old key still
+installs over an existing old-key app (and keeps its data), but it is the key
+that is burned, so it is not the one to publish.
+
 ## What was exposed
 
 | File | What was in it | Added | Removed from the branch | How long public |
@@ -56,8 +80,12 @@ newer version.
 
 ## Rotation: make a new key (the owner runs this, in his own terminal)
 
-Run it on his own machine. The passwords are typed at the prompt, **never** as
-arguments, so they do not land in shell history, in `ps`, or in a log.
+The key described above was made for CI on 2026-12-15 and its private half
+exists only as a GitHub Actions secret; the person who set it did not keep a
+copy, so it must be replaced from the owner's own machine if it is ever lost.
+The steps below make a key on his own machine. The passwords are typed at the
+prompt, **never** as arguments, so they do not land in shell history, in `ps`,
+or in a log.
 
 1. Make the folder that will hold the key, outside the repository:
 

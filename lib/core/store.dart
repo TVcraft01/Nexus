@@ -25,11 +25,7 @@ import 'memory.dart';
 ///
 /// The names are the storage keys, so they are part of the on-disk shape and
 /// renaming one is a migration.
-enum ControlPath {
-  unsigned,
-  token,
-  derived;
-}
+enum ControlPath { unsigned, token, derived }
 
 /// What this device will do with an action a paired peer asks for.
 ///
@@ -89,7 +85,8 @@ class NexusStore {
   /// bridge, and kept: an automation's configuration holds it, so a new token
   /// every launch would silently break the automation.
   String get bridgeToken =>
-      ((_data['settings'] as Map<String, dynamic>?)?['bridgeToken'] as String?) ??
+      ((_data['settings'] as Map<String, dynamic>?)?['bridgeToken']
+          as String?) ??
       '';
 
   set bridgeToken(String value) => _settings()['bridgeToken'] = value;
@@ -137,8 +134,7 @@ class NexusStore {
   /// Whether paired devices may browse files on this device. OFF on a fresh
   /// install; the Files UI and the mesh file handlers both gate on this.
   bool get fileShare =>
-      ((_data['settings'] as Map<String, dynamic>?)?['fileShare']
-          as bool?) ??
+      ((_data['settings'] as Map<String, dynamic>?)?['fileShare'] as bool?) ??
       false;
 
   set fileShare(bool value) => _settings()['fileShare'] = value;
@@ -150,8 +146,7 @@ class NexusStore {
           as bool?) ??
       false;
 
-  set notificationShare(bool value) =>
-      _settings()['notificationShare'] = value;
+  set notificationShare(bool value) => _settings()['notificationShare'] = value;
 
   /// Whether this device shares its location with paired devices.
   /// OFF on a fresh install. Distinct from [locationReminders] (which gates
@@ -169,7 +164,7 @@ class NexusStore {
   List<Map<String, dynamic>> get pairingAudit => [
     for (final raw
         in (_data['settings'] as Map<String, dynamic>?)?['pairingAudit']
-            as List? ??
+                as List? ??
             const [])
       if (raw is Map<String, dynamic>)
         raw
@@ -185,8 +180,9 @@ class NexusStore {
         'event': event,
         if (detail.isNotEmpty) 'detail': detail,
       });
-    _settings()['pairingAudit'] =
-        list.length > 100 ? list.sublist(list.length - 100) : list;
+    _settings()['pairingAudit'] = list.length > 100
+        ? list.sublist(list.length - 100)
+        : list;
   }
 
   /// Whether the app checks GitHub for a newer release on startup.
@@ -214,8 +210,7 @@ class NexusStore {
           as bool?) ??
       false;
 
-  set locationReminders(bool value) =>
-      _settings()['locationReminders'] = value;
+  set locationReminders(bool value) => _settings()['locationReminders'] = value;
 
   /// Place reminders ("milk at the store"), stored beside the switch that
   /// gates them. Raw maps — [LocationReminder] converts — under a key of
@@ -223,7 +218,7 @@ class NexusStore {
   List<Map<String, dynamic>> get placeReminders => [
     for (final raw
         in (_data['settings'] as Map<String, dynamic>?)?['placeReminders']
-            as List? ??
+                as List? ??
             const [])
       if (raw is Map<String, dynamic>)
         raw
@@ -234,6 +229,28 @@ class NexusStore {
   void addPlaceReminder(Map<String, dynamic> json) {
     final list = placeReminders..add(Map<String, dynamic>.from(json));
     _settings()['placeReminders'] = list;
+  }
+
+  /// Replaces one reminder in place, by id. True when the id was there.
+  bool updatePlaceReminder(Map<String, dynamic> json) {
+    final id = json['id']?.toString();
+    if (id == null) return false;
+    final list = placeReminders;
+    final index = list.indexWhere((raw) => raw['id']?.toString() == id);
+    if (index < 0) return false;
+    list[index] = Map<String, dynamic>.from(json);
+    _settings()['placeReminders'] = list;
+    return true;
+  }
+
+  /// Deletes one reminder by id. True when the id was there.
+  bool removePlaceReminder(String id) {
+    final list = placeReminders;
+    final before = list.length;
+    list.removeWhere((raw) => raw['id']?.toString() == id);
+    if (list.length == before) return false;
+    _settings()['placeReminders'] = list;
+    return true;
   }
 
   /// Marks the fired fence spent. True when the id was there: a fire the
@@ -248,11 +265,25 @@ class NexusStore {
     return true;
   }
 
+  /// Marks a repeat reminder's latest arrival. It stays armed, so the row
+  /// can say when it last rang. True when the id was there.
+  bool markPlaceReminderArrived(String id, DateTime at) {
+    final list = placeReminders;
+    final index = list.indexWhere((raw) => raw['id']?.toString() == id);
+    if (index < 0) return false;
+    list[index] = {
+      ...list[index],
+      'fired': false,
+      'lastFiredAt': at.toIso8601String(),
+    };
+    _settings()['placeReminders'] = list;
+    return true;
+  }
+
   /// Whether the microphone button listens. Off on a fresh install;
   /// enabling asks for the microphone the same way it always did.
   bool get voiceInput =>
-      ((_data['settings'] as Map<String, dynamic>?)?['voiceInput']
-          as bool?) ??
+      ((_data['settings'] as Map<String, dynamic>?)?['voiceInput'] as bool?) ??
       false;
 
   set voiceInput(bool value) => _settings()['voiceInput'] = value;
@@ -262,8 +293,7 @@ class NexusStore {
   /// do, so it starts disabled, shows a persistent notification while on,
   /// and processes everything on-device. A stored value always wins.
   bool get wakeWord =>
-      ((_data['settings'] as Map<String, dynamic>?)?['wakeWord']
-          as bool?) ??
+      ((_data['settings'] as Map<String, dynamic>?)?['wakeWord'] as bool?) ??
       false;
 
   set wakeWord(bool value) => _settings()['wakeWord'] = value;
@@ -271,8 +301,7 @@ class NexusStore {
   /// A saved place ("home", "work"): latitude and longitude cached
   /// on-device, set once by standing there. Null until saved.
   (double, double)? savedPlace(String name) {
-    final raw =
-        (_data['settings'] as Map<String, dynamic>?)?['place:$name'];
+    final raw = (_data['settings'] as Map<String, dynamic>?)?['place:$name'];
     if (raw is! Map) return null;
     final lat = (raw['lat'] as num?)?.toDouble();
     final lng = (raw['lng'] as num?)?.toDouble();
@@ -300,9 +329,7 @@ class NexusStore {
   /// 'grid'. Bounded the same way as [fileSort].
   String get fileLayout {
     final raw = (_data['settings'] as Map<String, dynamic>?)?['fileLayout'];
-    return raw is String && const {'list', 'grid'}.contains(raw)
-        ? raw
-        : 'list';
+    return raw is String && const {'list', 'grid'}.contains(raw) ? raw : 'list';
   }
 
   set fileLayout(String value) => _settings()['fileLayout'] = value;
@@ -647,9 +674,10 @@ class NexusStore {
   void recordFetchedFile(Map<String, dynamic> file) {
     final path = file['path']?.toString() ?? '';
     if (path.isEmpty) return;
-    final list =
-        _data.putIfAbsent('recentFetched', () => <Map<String, dynamic>>[])
-            as List;
+    final list = _data.putIfAbsent(
+      'recentFetched',
+      () => <Map<String, dynamic>>[],
+    ) as List;
     list.removeWhere((e) => e is Map && e['path'] == path);
     list.insert(0, {...file, 'fetchedAt': DateTime.now().toIso8601String()});
     if (list.length > 10) list.removeRange(10, list.length);

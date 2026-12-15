@@ -20,6 +20,8 @@ import '../core/device_actions.dart';
 import '../core/distributed_brain.dart';
 import '../core/dream.dart';
 import '../core/location_reminders.dart';
+import '../core/shop_kinds.dart';
+import '../core/task_shops.dart';
 import '../core/predictions.dart';
 import '../core/profile.dart';
 import '../core/query_log.dart';
@@ -213,23 +215,46 @@ class AssistantViewState extends State<AssistantView> {
     return 'Reminder set for ${reminderClockLabel(when)} — I\'ll tell you then.';
   }
 
-  /// The model's `set_location_reminder`: gated by the capability switch,
-  /// resolved once through OpenStreetMap, fenced on the platform. What
-  /// comes back is the observation handed to the model — the setup's own
-  /// sentence, refusal included.
-  Future<String> _remindAtPlaceForTool(String what, String where) async {
+  /// The model's `set_location_reminder`: a place when the user gave
+  /// coordinates, otherwise a task whose shops are found near the phone.
+  /// Gated by the capability switch and fenced on the platform. What comes
+  /// back is the observation handed to the model — the setup's own sentence,
+  /// refusal included.
+  Future<String> _remindAtPlaceForTool(
+    String what,
+    String where,
+    double? lat,
+    double? lng,
+    ShopKind? shop,
+  ) async {
     final setup = LocationReminderSetup(geofences: _geofences);
-    final answer = await setup.register(
-      allowed: widget.mesh.store.locationReminders,
-      what: what,
-      where: where,
-      known: _placeReminders,
-      onPersist: (reminder) {
-        _placeReminders.add(reminder);
-        widget.mesh.store.addPlaceReminder(reminder.toJson());
-        unawaited(widget.mesh.store.save());
-      },
-    );
+    void persist(LocationReminder reminder) {
+      // One line per reminder: a task is persisted once, with its shops or
+      // without them, so the list never holds two copies of the same id.
+      _placeReminders.removeWhere((other) => other.id == reminder.id);
+      _placeReminders.add(reminder);
+      widget.mesh.store.addPlaceReminder(reminder.toJson());
+      unawaited(widget.mesh.store.save());
+    }
+
+    final hasPlace = where.trim().isNotEmpty && lat != null && lng != null;
+    final answer = hasPlace
+        ? await setup.register(
+            allowed: widget.mesh.store.locationReminders,
+            title: what,
+            place: where,
+            lat: lat,
+            lng: lng,
+            known: _placeReminders,
+            onPersist: persist,
+          )
+        : await setup.registerTask(
+            allowed: widget.mesh.store.locationReminders,
+            title: what,
+            kind: shop,
+            known: _placeReminders,
+            onPersist: persist,
+          );
     if (mounted) setState(() {});
     return answer;
   }
@@ -245,25 +270,44 @@ class AssistantViewState extends State<AssistantView> {
     // Fires the store never held: a fence armed by a run whose reminders
     // are gone (deleted while closed, a replaced store). Retire them now
     // — an unknown id that is only cleared refires on every arrival.
+    // A task's fence id is `<reminder>#<shop>`, so a fire is traced back to
+    // its reminder before anything is compared.
     final unknown = ids
-        .where((id) => _placeReminders.every((r) => r.id != id))
+        .where(
+          (fenceId) => _placeReminders.every(
+            (r) => r.id != LocationReminder.reminderIdForFence(fenceId),
+          ),
+        )
         .toList();
     if (unknown.isNotEmpty) {
       await _geofences.removeIds(unknown);
     }
     var changed = false;
-    for (final id in ids) {
+    for (final fenceId in ids) {
+      final id = LocationReminder.reminderIdForFence(fenceId);
       final index = _placeReminders.indexWhere((r) => r.id == id);
       if (index < 0) continue;
       final reminder = _placeReminders[index];
-      if (reminder.fired) continue;
-      _placeReminders[index] = reminder.markFired();
-      if (widget.mesh.store.markPlaceReminderFired(id)) changed = true;
+      if (reminder.isDone) continue;
+      // One arrival, two marks: a one-shot reminder is spent and its fence
+      // leaves; a repeat one stays armed and remembers when it last rang.
+      final settled = reminder.settle(DateTime.now());
+      _placeReminders[index] = settled;
+      if (settled.repeat) {
+        if (widget.mesh.store.markPlaceReminderArrived(
+          id,
+          settled.lastFiredAt ?? DateTime.now(),
+        )) {
+          changed = true;
+        }
+      } else if (widget.mesh.store.markPlaceReminderFired(id)) {
+        changed = true;
+      }
       _conversation.appendResult(
         AgentDispatchResult(
           status: AgentResultStatus.succeeded,
           dispatch: AgentMessage(
-            'Reminder: ${reminder.what} — you arrived at '
+            'Reminder: ${reminder.title} — you arrived at '
             '${reminder.placeName}.',
           ),
         ),
@@ -292,8 +336,30 @@ class AssistantViewState extends State<AssistantView> {
 
   /// Collects platform fence fires, on the same cadence as the time
   /// engine's own tick — a fire while the app is open is said within
-  /// seconds, not whenever the user next opens the thread.
+  /// seconds, not whenever the user next opens the thread. Also keeps a
+  /// task's shop list fresh: the same rule the screen uses.
   Timer? _placePoll;
+
+  /// The shop search behind a task reminder, shared by the screen: the cache
+  /// is refreshed when the phone moves 500 m or the answer is a day old.
+  final TaskShopRefresher _taskShops = TaskShopRefresher();
+
+  /// Refreshes every task's shops that need it. A failed search leaves the
+  /// fences already armed alone; the screen is where that is said aloud.
+  Future<void> _refreshTaskShops() async {
+    if (_placeReminders.every((r) => !r.isTask || !r.isPending)) return;
+    final outcome = await _taskShops.refresh(_placeReminders);
+    if (!outcome.changed || !mounted) return;
+    _placeReminders
+      ..clear()
+      ..addAll(outcome.reminders);
+    for (final reminder in outcome.reminders) {
+      widget.mesh.store.updatePlaceReminder(reminder.toJson());
+    }
+    await widget.mesh.store.save();
+    await _geofences.sync(_placeReminders);
+    if (mounted) setState(() {});
+  }
 
   /// The model's `get_file`: resolve the peer the way a typed fetch does,
   /// then pull the file through the same executor. What comes back is the
@@ -513,10 +579,10 @@ class AssistantViewState extends State<AssistantView> {
     );
     unawaited(_collectFiredPlaces());
     unawaited(_geofences.sync(_placeReminders));
-    _placePoll ??= Timer.periodic(
-      const Duration(seconds: 15),
-      (_) => _collectFiredPlaces(),
-    );
+    _placePoll ??= Timer.periodic(const Duration(seconds: 15), (_) {
+      unawaited(_collectFiredPlaces());
+      unawaited(_refreshTaskShops());
+    });
     // Listen after seeding, so the engine's first notify can't setState
     // mid-initState.
     _reminderEngine.addListener(_onRemindersChanged);
