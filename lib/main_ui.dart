@@ -58,7 +58,7 @@ library;
 
 import 'dart:async';
 import 'dart:io';
-import 'dart:convert' show jsonDecode;
+import 'dart:convert' show jsonDecode, jsonEncode;
 import 'dart:io' show File, Platform, Process, ProcessResult;
 import 'dart:math' as math;
 
@@ -100,6 +100,11 @@ import 'core/attachments.dart';
 import 'core/capability.dart' show capabilityFor, defaultCapabilitiesFor;
 import 'core/chat_log.dart';
 import 'core/clock_context.dart' show isClockQuestion;
+import 'core/jev/jev_decider.dart';
+import 'core/jev/jev_router.dart';
+import 'core/location_reminders.dart';
+import 'core/reminder_alarms.dart';
+import 'core/reminders.dart';
 import 'core/command_interpreter.dart'
     show CommandInterpreter, InterpretOutcome, InterpretResult;
 import 'core/composer_settings.dart';
@@ -2505,6 +2510,7 @@ class _NexusShellState extends State<NexusShell> {
           wide: hasSidebar,
           cramped: crampedByKeyboard,
           onOpenSettings: () => _select(_settingsIndex),
+          mesh: widget.mesh,
         ),
         // The index in this stack is the design: 0 is Home, 1 is Files, and
         // only the page whose index matches the selected tab does work on

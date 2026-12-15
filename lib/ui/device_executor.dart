@@ -24,6 +24,8 @@ import '../core/device_actions.dart';
 import '../core/file_fetch.dart';
 import '../core/live.dart';
 import '../core/phone_actions.dart';
+import '../core/system_actions.dart'
+    show DeviceSystemActions, SystemActionCall, SystemActionOutcome;
 import '../core/timezones.dart';
 import '../core/weather.dart';
 import '../core/storage_roots.dart';
@@ -110,6 +112,28 @@ class DeviceExecutor {
   /// requests that were approved on this device.
   Future<ActionResult> run(AgentRequest request) async {
     final prepared = Map<String, dynamic>.of(request.arguments);
+    // A local command sent from a paired device ("set a timer on my phone"):
+    // run the same SystemActionCall path this device uses on its own, so the
+    // reply the sender gets is the sentence this device would have shown.
+    if (request.action == 'device.command') {
+      final Object? rawAction = prepared['call'];
+      final Object? rawArgs = prepared['args'];
+      final String actionName = rawAction?.toString() ?? '';
+      if (actionName.isEmpty) {
+        return const ActionResult(false, 'That command had no action.');
+      }
+      final Map<String, Object?> args = rawArgs is Map
+          ? <String, Object?>{
+              for (final MapEntry<dynamic, dynamic> e in rawArgs.entries)
+                e.key.toString(): e.value,
+            }
+          : const <String, Object?>{};
+      final SystemActionOutcome outcome = await DeviceSystemActions(
+        backend: _deviceBackend,
+      ).execute(SystemActionCall(actionName, args));
+      return ActionResult(outcome.ok, outcome.message,
+          needsDetail: !outcome.ok && outcome.message.endsWith('?'));
+    }
     if (request.action == AgentActions.timerSet &&
         prepared['seconds'] is! int) {
       final seconds = CommandInterpreter.parseDurationSeconds(
