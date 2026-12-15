@@ -96,6 +96,9 @@ class MainActivity : FlutterActivity() {
     private val torchUnavailable = mutableSetOf<String>()
     private var torchCameraId: String? = null
     private var torchCallback: CameraManager.TorchCallback? = null
+    private val torchPrefs by lazy {
+        getSharedPreferences("nexus_torch", Context.MODE_PRIVATE)
+    }
 
     /// A permission-free hardware/service check used when mesh capabilities
     /// are announced. Each check fails closed independently.
@@ -1221,6 +1224,16 @@ class MainActivity : FlutterActivity() {
                 "playMusic" -> playMusic()
                 // callNumber is intercepted in the channel handler: a name may
                 // need READ_CONTACTS, which holds the result across a dialog.
+                "openSettingsPage" -> openSettingsPage(
+                    args?.get("page")?.toString() ?: "",
+                )
+                // Airplane mode is never switchable by an ordinary app; the
+                // refusal offers the right page and waits for the user's yes.
+                "airplane" -> setAirplaneMode(
+                    args?.get("mode")?.toString()
+                        ?: args?.get("state")?.toString()
+                        ?: "toggle",
+                )
                 // Both radios take `mode` (on/off, as the action vocabulary
                 // spells it) and fall back to `state`, which is what the
                 // command executor passes for the same two actions.
@@ -1305,23 +1318,15 @@ class MainActivity : FlutterActivity() {
         val args = arguments as? Map<*, *>
         val scope = args?.get("scope")?.toString() ?: "all"
         if (!ClockTimerListener.hasAccess(this)) {
-            // Cancel Nexus's own fallback alarm now, then open the one switch
-            // that lets Nexus stop the Clock app's timer. No tick until the
-            // Clock timer really goes away.
+            // Cancel Nexus's own fallback alarm now as part of the stop, but do
+            // not open Android's settings unasked: offer the one switch that
+            // lets Nexus stop the Clock app's timer and wait for a yes.
             ReminderAlarms(this).cancelTimers()
-            try {
-                startActivity(
-                    Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
-            } catch (e: Exception) {
-                Log.w(TAG, "notification access settings failed", e)
-            }
             result.success(
-                mapOf(
-                    "ok" to false,
-                    "message" to "I need Notification access to stop the timer in your " +
-                        "Clock app. I opened the switch for Nexus; turn it on and ask again.",
+                offerSettings(
+                    "notification_access",
+                    "I need Notification access to stop the timer in your " +
+                        "Clock app. Want me to open Notification access settings?",
                 ),
             )
             return
@@ -1349,10 +1354,10 @@ class MainActivity : FlutterActivity() {
             return mapOf("ok" to true, "message" to message)
         }
         if (clock.error == "permission") {
-            return mapOf(
-                "ok" to false,
-                "message" to "I need Notification access to stop the timer in your " +
-                    "Clock app. Turn it on for Nexus, then ask again.",
+            return offerSettings(
+                "notification_access",
+                "I need Notification access to stop the timer in your " +
+                    "Clock app. Want me to open Notification access settings?",
             )
         }
         if (clock.error != null) {
@@ -1377,18 +1382,8 @@ class MainActivity : FlutterActivity() {
         if (ownStopped > 0) {
             return mapOf("ok" to true, "message" to "Timer stopped.")
         }
-        // No running timer was found. ACTION_DISMISS_TIMER with no URI only
-        // clears finished alerts, so it is never reported as stopping a timer.
-        try {
-            val intent = Intent(android.provider.AlarmClock.ACTION_DISMISS_TIMER).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (packageManager.queryIntentActivities(intent, 0).isNotEmpty()) {
-                startActivity(intent)
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "dismiss finished timers failed", e)
-        }
+        // No running timer was found. Never launch ACTION_DISMISS_TIMER or any
+        // other screen as a side effect: say plainly that nothing was stopped.
         return mapOf("ok" to false, "message" to "There is no running timer.")
     }
 
@@ -1568,50 +1563,78 @@ class MainActivity : FlutterActivity() {
         MimeTypeMap.getSingleton()
             .getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
 
-    /// The flash-capable cameras, with a back-facing one first. The camera id
-    /// list order is not guaranteed by Android, and Samsung phones expose more
-    /// than one back camera; only a camera with a flash can drive the torch.
-    private fun torchCameraIds(cm: CameraManager): List<String> {
-        return try {
-            cm.cameraIdList.filter { id ->
-                cm.getCameraCharacteristics(id)
-                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-            }.sortedBy { id ->
-                val facing = try {
-                    cm.getCameraCharacteristics(id)
-                        .get(CameraCharacteristics.LENS_FACING)
-                } catch (_: Exception) {
-                    null
-                }
-                if (facing == CameraCharacteristics.LENS_FACING_BACK) 0 else 1
-            }
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
-
-    /// The same camera id is used for on and off whenever it is still present
-    /// and has a flash. If it vanished, resolve a replacement once and keep it.
-    private fun resolveTorchCameraId(cm: CameraManager): String {
+    /// Camera ids worth trying for the torch, best first. A back-facing camera
+    /// with a reported flash unit comes first, then any flash camera, then the
+    /// remaining cameras as a fallback. Some Samsung builds hide flash metadata
+    /// without CAMERA permission, so an empty flash filter must not be treated
+    /// as "this phone has no flashlight": `setTorchMode` itself makes no camera
+    /// permission demand and the callback reports which id really lit.
+    private fun torchCameraCandidates(cm: CameraManager): List<String> {
         val ids = try {
             cm.cameraIdList.toList()
         } catch (_: Exception) {
-            emptyList()
+            return emptyList()
         }
-        val cached = synchronized(torchLock) { torchCameraId }
-        if (cached != null && ids.contains(cached)) {
+        val rows = ids.map { id ->
+            val chars = try {
+                cm.getCameraCharacteristics(id)
+            } catch (_: Exception) {
+                null
+            }
             val hasFlash = try {
-                cm.getCameraCharacteristics(cached)
-                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                chars?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             } catch (_: Exception) {
                 false
             }
-            if (hasFlash) return cached
+            val facing = try {
+                chars?.get(CameraCharacteristics.LENS_FACING)
+            } catch (_: Exception) {
+                null
+            }
+            Triple(id, hasFlash, facing)
         }
-        val chosen = torchCameraIds(cm).firstOrNull()
-            ?: throw IllegalStateException("no flashlight on this phone")
-        synchronized(torchLock) { torchCameraId = chosen }
-        return chosen
+        return rows.sortedWith(
+            compareBy<Triple<String, Boolean, Int?>>(
+                {
+                    when {
+                        it.second && it.third == CameraCharacteristics.LENS_FACING_BACK -> 0
+                        it.second -> 1
+                        it.third == CameraCharacteristics.LENS_FACING_BACK -> 2
+                        else -> 3
+                    }
+                },
+                { it.first.toIntOrNull() ?: Int.MAX_VALUE },
+                { it.first },
+            ),
+        ).map { it.first }
+    }
+
+    /// Remembers the camera id that actually drove the torch, including across
+    /// mode changes and process restarts. The same id is used for on and off.
+    private fun rememberTorchCamera(id: String) {
+        synchronized(torchLock) { torchCameraId = id }
+        try {
+            torchPrefs.edit().putString("camera_id", id).apply()
+        } catch (_: Exception) {
+            // Preference storage is a convenience, not a requirement.
+        }
+    }
+
+    private fun preferredTorchCamera(cm: CameraManager, candidates: List<String>): String {
+        val cached = synchronized(torchLock) {
+            val stored = torchCameraId
+            if (stored != null) return@synchronized stored
+            try {
+                torchPrefs.getString("camera_id", null)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        if (cached != null && candidates.contains(cached)) {
+            synchronized(torchLock) { torchCameraId = cached }
+            return cached
+        }
+        return candidates.first().also { rememberTorchCamera(it) }
     }
 
     private fun ensureTorchCallback(cm: CameraManager) {
@@ -1623,8 +1646,16 @@ class MainActivity : FlutterActivity() {
                     torchUnavailable.remove(cameraId)
                     // An enabled callback names the camera that is really lit,
                     // even if Quick Settings or another app switched it on.
+                    // Keep that id for the next off (mode changes included).
                     if (enabled) torchCameraId = cameraId
                     torchLock.notifyAll()
+                }
+                if (enabled) {
+                    try {
+                        torchPrefs.edit().putString("camera_id", cameraId).apply()
+                    } catch (_: Exception) {
+                        // Optional persistence only.
+                    }
                 }
             }
 
@@ -1732,13 +1763,54 @@ class MainActivity : FlutterActivity() {
         "message" to if (on) "Flashlight on." else "Flashlight off.",
     )
 
+    /// Waits for the platform to report at least one candidate off after an off
+    /// command that started from an unknown state. Returns true only on a real
+    /// callback, never on a timeout guess.
+    private fun waitForTorchOffReported(ids: List<String>, waitMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + waitMs
+        synchronized(torchLock) {
+            while (true) {
+                val known = ids.firstOrNull { torchStates.containsKey(it) }
+                if (known != null && torchStates[known] == false) return true
+                val left = deadline - System.currentTimeMillis()
+                if (left <= 0) return false
+                try {
+                    torchLock.wait(left)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+        }
+    }
+
     /// Turns the torch on, off, or toggles it from the real platform state.
-    /// Off always uses the remembered camera id first, tries the other
-    /// flash-capable ids on Samsung multi-camera phones, and handles the
-    /// camera being held by another app without claiming a false success.
+    ///
+    /// `CameraManager.setTorchMode` is the only API used; no camera device is
+    /// opened. The callback state must confirm the requested change before an
+    /// `ok` reply is sent, so a purple tick means the light really moved. If the
+    /// requested state is already current, the reply says so with ok=false and no
+    /// tick because nothing changed.
     private fun setTorch(cm: CameraManager, requested: Boolean?): Map<String, Any?> {
-        val preferred = resolveTorchCameraId(cm)
-        val current = readTorchState(preferred, 600)
+        val candidates = torchCameraCandidates(cm)
+        if (candidates.isEmpty()) {
+            return mapOf(
+                "ok" to false,
+                "message" to "This phone has no flashlight Nexus can switch.",
+            )
+        }
+        val preferred = preferredTorchCamera(cm, candidates)
+        // Let the TorchCallback deliver its first snapshot before a toggle reads
+        // the state. Every camera is checked so a torch lit by Quick Settings or
+        // another app is still known and can be turned off.
+        val preferredState = readTorchState(preferred, 700)
+        val litId = (listOf(preferred) + candidates.filter { it != preferred })
+            .firstOrNull { readTorchState(it, 0) == true }
+        val current: Boolean? = when {
+            litId != null -> true
+            preferredState != null -> preferredState
+            else -> null
+        }
         val target = when {
             requested != null -> requested
             current != null -> !current
@@ -1750,81 +1822,87 @@ class MainActivity : FlutterActivity() {
                     "Try saying \"flashlight on\" or \"flashlight off\".",
             )
         }
-
-        var activeId = preferred
-        var failure: CameraAccessException? = null
-        try {
-            cm.setTorchMode(activeId, target)
-        } catch (e: CameraAccessException) {
-            failure = e
-            val others = torchCameraIds(cm).filter { it != activeId }
-            if (target) {
-                // Another app may hold the preferred camera. Try the other
-                // flash cameras for on, and remember the one that worked.
-                for (other in others) {
-                    try {
-                        cm.setTorchMode(other, true)
-                        activeId = other
-                        synchronized(torchLock) { torchCameraId = other }
-                        failure = null
-                        break
-                    } catch (_: Exception) {
-                        // Try the remaining flash-capable cameras.
-                    }
-                }
-            } else {
-                // The torch may belong to another flash camera id (Samsung
-                // exposes several back cameras). Turn all of them off while
-                // still preferring the same id used for on.
-                var turnedOffOther = false
-                for (other in others) {
-                    try {
-                        cm.setTorchMode(other, false)
-                        turnedOffOther = true
-                    } catch (_: Exception) {
-                        // Keep trying to make sure no torch is left on.
-                    }
-                }
-                if (turnedOffOther) failure = null
-            }
-        } catch (e: Exception) {
-            return mapOf(
-                "ok" to false,
-                "message" to
-                    "Could not change the flashlight: ${e.message ?: "camera unavailable"}.",
-            )
-        }
-
-        val err = failure
-        if (err != null) {
-            val actual = readTorchState(activeId, 250)
-            if (actual == target) return torchReply(target)
-            if (!target && isTorchUnavailable(activeId)) return torchReply(false)
-            val busy = err.reason == CameraAccessException.CAMERA_IN_USE ||
-                err.reason == CameraAccessException.MAX_CAMERAS_IN_USE
-            val action = if (target) "on" else "off"
-            val message = if (busy) {
-                "Another app is using the camera, so I can't turn the " +
-                    "flashlight $action. Close the other app and try again."
-            } else {
-                "Could not turn the flashlight $action: " +
-                    "${err.message ?: "camera unavailable"}."
-            }
-            return mapOf("ok" to false, "message" to message)
-        }
-
-        val confirmed = waitForTorchState(activeId, target, 500)
-        if (confirmed != null && confirmed != target) {
+        if (current == target) {
             return mapOf(
                 "ok" to false,
                 "message" to if (target) {
-                    "The flashlight did not turn on."
+                    "The flashlight is already on."
                 } else {
-                    "The flashlight stayed on — another app may be using the camera."
+                    "The flashlight is already off."
                 },
             )
         }
-        return torchReply(confirmed ?: target)
+
+        if (target) {
+            val order = (listOfNotNull(litId, preferred) + candidates)
+                .distinct()
+            var busy = false
+            var lastMessage: String? = null
+            for (id in order) {
+                try {
+                    cm.setTorchMode(id, true)
+                } catch (e: CameraAccessException) {
+                    if (e.reason == CameraAccessException.CAMERA_IN_USE ||
+                        e.reason == CameraAccessException.MAX_CAMERAS_IN_USE
+                    ) {
+                        busy = true
+                    }
+                    lastMessage = e.message ?: lastMessage
+                    continue
+                } catch (e: Exception) {
+                    lastMessage = e.message ?: lastMessage
+                    continue
+                }
+                // A successful call is not enough: wait for the callback that
+                // says this camera is really on before ticking the bubble.
+                if (waitForTorchState(id, true, 800) == true) {
+                    rememberTorchCamera(id)
+                    return torchReply(true)
+                }
+                lastMessage = "The flashlight did not turn on."
+            }
+            return mapOf(
+                "ok" to false,
+                "message" to if (busy) {
+                    "Another app is using the camera, so I can't turn the " +
+                        "flashlight on. Close the other app and try again."
+                } else {
+                    "Could not turn the flashlight on" +
+                        (lastMessage?.let { ": $it." } ?: ".")
+                },
+            )
+        }
+
+        // Off goes to the remembered id first, then the id that was lit, then
+        // every remaining candidate, so a Samsung multi-camera torch cannot be
+        // left on under another id.
+        val order = (listOfNotNull(litId, preferred) + candidates).distinct()
+        var anyAccepted = false
+        var lastMessage: String? = null
+        for (id in order) {
+            try {
+                cm.setTorchMode(id, false)
+                anyAccepted = true
+            } catch (e: Exception) {
+                lastMessage = e.message ?: lastMessage
+            }
+        }
+        val onId = litId ?: if (preferredState == true) preferred else null
+        val confirmed = if (onId != null) {
+            waitForTorchState(onId, false, 800) == true
+        } else {
+            waitForTorchOffReported(order, 800)
+        }
+        if (confirmed) return torchReply(false)
+        return mapOf(
+            "ok" to false,
+            "message" to if (!anyAccepted) {
+                "Could not turn the flashlight off" +
+                    (lastMessage?.let { ": $it." } ?: ".")
+            } else {
+                "The flashlight stayed on — another app may be using the camera."
+            },
+        )
     }
 
     private fun batteryStatus(): Map<String, Any?> {
@@ -3437,11 +3515,10 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    /// Opens a system settings panel (Wi-Fi, Bluetooth, display…).
     /// "silent" / "ringer on": sets the phone's ringer mode and reads it back.
-    /// Some phones refuse while Do Not Disturb owns the sound mode, so a failed
-    /// change opens the sound settings with one plain sentence instead of
-    /// claiming the mode moved.
+    /// Some phones refuse while Do Not Disturb owns the sound mode; a failed
+    /// change refuses plainly and offers sound settings instead of claiming the
+    /// mode moved or opening a screen unasked.
     private fun setRinger(mode: String): Map<String, Any?> {
         val wantSilent = !mode.equals("normal", true)
         val am = getSystemService(AudioManager::class.java)
@@ -3468,18 +3545,18 @@ class MainActivity : FlutterActivity() {
                 )
             }
         }
-        return openSettingsPanel(
-            Settings.ACTION_SOUND_SETTINGS,
+        return offerSettings(
+            "sound_settings",
             if (wantSilent)
-                "Android won't let an app switch to silent right now — I opened the sound settings, pick Silent there."
+                "I can't switch to silent right now. Want me to open sound settings?"
             else
-                "Android didn't let Nexus switch the ringer on — I opened the sound settings, pick Ring there.",
+                "I can't switch the ringer on right now. Want me to open sound settings?",
         )
     }
 
     /// "do not disturb" / "turn off DND": Android only allows this with the
-    /// Do Not Disturb access grant. Without it Nexus opens that one switch and
-    /// says so; with it, the filter is set and read back.
+    /// Do Not Disturb access grant. Without it Nexus says so and offers the
+    /// access page; with it, the filter is set and read back.
     private fun setDnd(mode: String): Map<String, Any?> {
         val wantOn = !mode.equals("off", true)
         val nm = getSystemService(NotificationManager::class.java)
@@ -3490,9 +3567,10 @@ class MainActivity : FlutterActivity() {
             )
         }
         if (!nm.isNotificationPolicyAccessGranted) {
-            return openSettingsPanel(
-                Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS,
-                "Do Not Disturb needs Android's Do Not Disturb access for Nexus — I opened the switch, turn Nexus on and ask me again.",
+            return offerSettings(
+                "dnd_access",
+                "I can't change Do Not Disturb without Nexus's Do Not Disturb access. " +
+                    "Want me to open that setting?",
             )
         }
         return try {
@@ -3515,35 +3593,107 @@ class MainActivity : FlutterActivity() {
                     "message" to if (wantOn) "Do Not Disturb is on." else "Do Not Disturb is off.",
                 )
             } else {
-                mapOf(
-                    "ok" to false,
-                    "message" to "Android did not change Do Not Disturb — check the mode in quick settings.",
+                offerSettings(
+                    "sound_settings",
+                    "I can't change Do Not Disturb right now. Want me to open sound settings?",
                 )
             }
         } catch (e: SecurityException) {
             Log.i(TAG, "Do Not Disturb refused: ${e.message}")
-            mapOf(
-                "ok" to false,
-                "message" to "Android did not let Nexus change Do Not Disturb — check its access switch in Settings.",
+            offerSettings(
+                "sound_settings",
+                "I can't change Do Not Disturb right now. Want me to open sound settings?",
             )
         }
     }
 
-    /// Opens a settings panel when Nexus was not allowed to make the change.
-    ///
-    /// This is a refusal, not a success: the user still has to flip the switch
-    /// themselves, so `ok` is false and the thread gets an information mark,
-    /// never a purple tick.
-    private fun openSettingsPanel(action: String, done: String): Map<String, Any?> = try {
-        startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        mapOf("ok" to false, "message" to done)
-    } catch (e: Exception) {
-        Log.e(TAG, "$action unavailable", e)
-        mapOf("ok" to false, "message" to "That setting isn't available on this device.")
+    /// A refusal that offers the right settings page without opening it. `ok`
+    /// is false (nothing changed yet), and `offer` names the page the user can
+    /// say yes to on the next turn.
+    private fun offerSettings(page: String, message: String): Map<String, Any?> =
+        mapOf("ok" to false, "message" to message, "offer" to page)
+
+    /// Opens a system settings page only after the user agreed to the offer.
+    /// Normal system commands never call this on their own.
+    private fun openSettingsPage(page: String): Map<String, Any?> {
+        val action: String
+        val label: String
+        var data: Uri? = null
+        when (page) {
+            "wifi_settings" -> {
+                action = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    Settings.Panel.ACTION_WIFI
+                } else {
+                    Settings.ACTION_WIFI_SETTINGS
+                }
+                label = "Wi-Fi settings"
+            }
+            "bluetooth_settings" -> {
+                action = Settings.ACTION_BLUETOOTH_SETTINGS
+                label = "Bluetooth settings"
+            }
+            "airplane_settings" -> {
+                action = Settings.ACTION_AIRPLANE_MODE_SETTINGS
+                label = "airplane mode settings"
+            }
+            "display_settings" -> {
+                action = Settings.ACTION_DISPLAY_SETTINGS
+                label = "display settings"
+            }
+            "brightness_access" -> {
+                action = Settings.ACTION_MANAGE_WRITE_SETTINGS
+                label = "modify system settings"
+                data = Uri.parse("package:$packageName")
+            }
+            "sound_settings" -> {
+                action = Settings.ACTION_SOUND_SETTINGS
+                label = "sound settings"
+            }
+            "dnd_access" -> {
+                action = Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS
+                label = "Do Not Disturb access settings"
+            }
+            "notification_access" -> {
+                action = Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS
+                label = "Notification access settings"
+            }
+            else -> return mapOf(
+                "ok" to false,
+                "message" to "I don't have that settings page.",
+            )
+        }
+        return try {
+            val intent = Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (data != null) intent.data = data
+            startActivity(intent)
+            mapOf("ok" to true, "message" to "Opened $label.")
+        } catch (e: Exception) {
+            Log.e(TAG, "settings page $page unavailable", e)
+            mapOf(
+                "ok" to false,
+                "message" to "This phone doesn't have that settings page.",
+            )
+        }
     }
 
-    /// Turns Wi-Fi on or off when this build is allowed to, and opens the Wi-Fi
-    /// panel when it is not.
+    /// Airplane mode is not changeable by an ordinary app. Refuse plainly and
+    /// offer the page; no screen opens until the user says yes.
+    private fun setAirplaneMode(mode: String): Map<String, Any?> {
+        val word = when (mode.lowercase()) {
+            "on" -> "on"
+            "off" -> "off"
+            else -> null
+        }
+        val message = if (word != null) {
+            "I can't turn airplane mode $word. Want me to open airplane mode settings?"
+        } else {
+            "I can't change airplane mode. Want me to open airplane mode settings?"
+        }
+        return offerSettings("airplane_settings", message)
+    }
+
+    /// Turns Wi-Fi on or off when this build is allowed to; otherwise refuses
+    /// plainly and offers the Wi-Fi settings page without opening it.
     ///
     /// Android 10 (API 29) stopped letting ordinary apps call
     /// `WifiManager.setWifiEnabled`: the method still compiles, still runs, and
@@ -3573,15 +3723,14 @@ class MainActivity : FlutterActivity() {
                 )
             }
         }
-        val panel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            Settings.Panel.ACTION_WIFI
+        val message = if (want == false) {
+            "I can't turn Wi-Fi off. Want me to open Wi-Fi settings?"
+        } else if (want == true) {
+            "I can't turn Wi-Fi on. Want me to open Wi-Fi settings?"
         } else {
-            Settings.ACTION_WIFI_SETTINGS
+            "I can't change Wi-Fi. Want me to open Wi-Fi settings?"
         }
-        return openSettingsPanel(
-            panel,
-            "Android won't let an app switch Wi-Fi — I opened the Wi-Fi panel, flip it there.",
-        )
+        return offerSettings("wifi_settings", message)
     }
 
     /// The same shape as [setWifi], for the other radio.
@@ -3615,47 +3764,26 @@ class MainActivity : FlutterActivity() {
                 )
             }
         }
-        // There is no `Settings.Panel` entry for Bluetooth (ACTION_WIFI and
-        // friends exist, ACTION_BLUETOOTH does not), so the settings page is the
-        // only destination on every API level.
-        return openSettingsPanel(
-            Settings.ACTION_BLUETOOTH_SETTINGS,
-            "Android won't let an app switch Bluetooth — I opened the Bluetooth settings, flip it there.",
-        )
+        val message = if (want == false) {
+            "I can't turn Bluetooth off. Want me to open Bluetooth settings?"
+        } else if (want == true) {
+            "I can't turn Bluetooth on. Want me to open Bluetooth settings?"
+        } else {
+            "I can't change Bluetooth. Want me to open Bluetooth settings?"
+        }
+        return offerSettings("bluetooth_settings", message)
     }
 
     /// Writes the brightness only when Nexus has the "modify system settings"
-    /// access; otherwise it opens the display settings so the user can drag
-    /// the slider themselves.
+    /// access; otherwise refuses plainly and offers the right settings page,
+    /// opening it only after the user says yes.
     private fun setBrightness(mode: String, level: Int?): Map<String, Any?> {
         if (!Settings.System.canWrite(this)) {
-            // The one switch that makes this action work, rather than a page the
-            // user has to hunt through: Android's own "Modify system settings"
-            // screen, already scoped to this app. Brightness is the only one of
-            // the four the platform *does* let an ordinary app change — Wi-Fi and
-            // Bluetooth stopped at Android 10 and 12 — so sending the user to a
-            // slider they cannot use would be the wrong sentence as well as the
-            // wrong screen.
-            return try {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_MANAGE_WRITE_SETTINGS,
-                        Uri.parse("package:$packageName"),
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
-                mapOf(
-                    "ok" to false,
-                    "message" to "I need the \"modify system settings\" access to change " +
-                        "brightness — I opened the switch for Nexus. Turn it on and ask me again.",
-                )
-            } catch (e: Exception) {
-                Log.e(TAG, "write settings unavailable", e)
-                openSettingsPanel(
-                    Settings.ACTION_DISPLAY_SETTINGS,
-                    "I need the \"modify system settings\" access to set brightness — " +
-                        "I opened the display settings instead.",
-                )
-            }
+            return offerSettings(
+                "brightness_access",
+                "I can't change the brightness without the \"modify system settings\" " +
+                    "access. Want me to open that setting?",
+            )
         }
         val value = if (mode == "set" && level != null) {
             (level.coerceIn(0, 100) * 255) / 100
@@ -3684,10 +3812,9 @@ class MainActivity : FlutterActivity() {
             -1,
         )
         if (!wrote || landed != value) {
-            return openSettingsPanel(
-                Settings.ACTION_DISPLAY_SETTINGS,
-                "This phone will not let an app set the brightness — I opened " +
-                    "the display settings; drag the slider there.",
+            return offerSettings(
+                "display_settings",
+                "I can't set the brightness on this phone. Want me to open display settings?",
             )
         }
         val pct = (value * 100) / 255

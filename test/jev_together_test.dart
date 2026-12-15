@@ -267,24 +267,47 @@ void main() {
       expect(manifest, contains('android.intent.action.SHOW_TIMERS'));
     });
 
-    test('settings fallback and missing brightness access are not successes',
+    test('settings fallback and missing brightness access are offers, not successes',
         () {
-      final int panel = mainActivity.indexOf('private fun openSettingsPanel');
-      expect(panel, greaterThanOrEqualTo(0));
-      final String panelBody = mainActivity.substring(
-        panel,
-        panel + 520,
-      );
-      expect(panelBody, contains('"ok" to false'));
+      final int offer = mainActivity.indexOf('private fun offerSettings');
+      expect(offer, greaterThanOrEqualTo(0));
+      final String offerBody = mainActivity.substring(offer, offer + 420);
+      expect(offerBody, contains('"ok" to false'));
+      expect(offerBody, contains('"offer" to page'));
 
       final int brightness = mainActivity.indexOf('private fun setBrightness');
       expect(brightness, greaterThanOrEqualTo(0));
       final String brightnessBody = mainActivity.substring(
         brightness,
-        brightness + 1800,
+        brightness + 1600,
       );
-      expect(brightnessBody, contains('"ok" to false'));
+      expect(brightnessBody, contains('offerSettings('));
       expect(brightnessBody, contains('modify system settings'));
+      expect(brightnessBody, isNot(contains('startActivity(')));
+
+      // Every system toggle refuses and offers; none launches a screen by
+      // itself. Only openSettingsPage (called after an explicit yes) starts an
+      // activity for a settings page.
+      for (final String name in <String>[
+        'setWifi',
+        'setBluetooth',
+        'setBrightness',
+        'setRinger',
+        'setDnd',
+        'setAirplaneMode',
+        'stopTimerAction',
+        'dismissTimer',
+      ]) {
+        final int at = mainActivity.indexOf('private fun $name');
+        expect(at, greaterThanOrEqualTo(0), reason: name);
+        final String rest = mainActivity.substring(at);
+        final int next = rest.indexOf('\n    private fun ', 10);
+        final String body = next > 0 ? rest.substring(0, next) : rest;
+        expect(body, isNot(contains('startActivity(')), reason: name);
+        expect(body, isNot(contains('openSettingsPanel')), reason: name);
+      }
+      expect(mainActivity, isNot(contains('openSettingsPanel')));
+      expect(mainActivity, contains('private fun openSettingsPage'));
     });
   });
 }

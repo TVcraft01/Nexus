@@ -810,7 +810,10 @@ class CommandInterpreter {
     }
 
     // --- LED blink
-    final blink = RegExp(r'^(?:blink|flash) (?:the )?(.+)$').firstMatch(norm);
+    // "flash on"/"flash off" is the camera light below, not a board target.
+    final blink = RegExp(
+      r'^(?:blink|flash) (?:the )?(?!(?:on|off)\b)(.+)$',
+    ).firstMatch(norm);
     if (blink != null) {
       final String target = _contentWithoutConnective(blink.group(1)!);
       // "blink the" names no node. Blinking nothing is not a command.
@@ -1867,20 +1870,29 @@ class CommandInterpreter {
     if (_oneOf(norm, const [
       'flashlight on',
       'torch on',
+      'flash on',
       'turn on flashlight',
       'turn on torch',
+      'turn on flash',
       'turn on the flashlight',
       'turn on the torch',
+      'turn on the flash',
       'turn the flashlight on',
       'turn the torch on',
+      'turn the flash on',
       'switch on the flashlight',
       'switch on the torch',
+      'switch on flash',
+      'switch on the flash',
       'switch the flashlight on',
       'switch the torch on',
+      'switch the flash on',
       'enable flashlight',
       'enable torch',
+      'enable flash',
       'enable the flashlight',
       'enable the torch',
+      'enable the flash',
       'light on',
       'the flashlight on',
       'the torch on',
@@ -1899,20 +1911,29 @@ class CommandInterpreter {
     if (_oneOf(norm, const [
       'flashlight off',
       'torch off',
+      'flash off',
       'turn off flashlight',
       'turn off torch',
+      'turn off flash',
       'turn off the flashlight',
       'turn off the torch',
+      'turn off the flash',
       'turn the flashlight off',
       'turn the torch off',
+      'turn the flash off',
       'switch off the flashlight',
       'switch off the torch',
+      'switch off flash',
+      'switch off the flash',
       'switch the flashlight off',
       'switch the torch off',
+      'switch the flash off',
       'disable flashlight',
       'disable torch',
+      'disable flash',
       'disable the flashlight',
       'disable the torch',
+      'disable the flash',
       'light off',
       'the flashlight off',
       'the torch off',
@@ -1931,13 +1952,18 @@ class CommandInterpreter {
     if (_oneOf(norm, const [
       'flashlight',
       'torch',
+      'flash',
       'the flashlight',
       'the torch',
+      'the flash',
       'toggle flashlight',
       'toggle torch',
+      'toggle flash',
       'toggle the flashlight',
       'toggle the torch',
+      'toggle the flash',
       'flip flashlight',
+      'flip flash',
       'la torche',
       'la lampe',
     ])) {

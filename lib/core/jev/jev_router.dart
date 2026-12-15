@@ -172,6 +172,13 @@ class JevRouter {
             'state': decision.intent.endsWith('.off') ? 'off' : 'on',
           }),
         );
+      case 'airplane.on':
+      case 'airplane.off':
+        return JevActionRoute(
+          SystemActionCall('set_airplane_mode', <String, Object?>{
+            'state': decision.intent.endsWith('.off') ? 'off' : 'on',
+          }),
+        );
       case 'app.open':
         final String app = slots.appName ?? '';
         if (app.isEmpty) {

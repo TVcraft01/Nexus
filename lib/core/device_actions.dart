@@ -87,6 +87,10 @@ const _gapWords = <String, (String what, String where)>{
     'switch Bluetooth',
     'Linux and your phone',
   ),
+  AgentActions.airplaneModeSet: (
+    'change airplane mode',
+    'your phone',
+  ),
   AgentActions.lockScreen: (
     'lock the screen for you',
     'Windows, Linux and your phone',
@@ -223,6 +227,8 @@ class RealDeviceActionBackend implements DeviceActionBackend {
           AgentActions.lockScreen => 'lock',
           AgentActions.wifiToggle => 'wifi',
           AgentActions.bluetoothToggle => 'bluetooth',
+          AgentActions.airplaneModeSet => 'airplane',
+          AgentActions.openSettingsPage => 'openSettingsPage',
           AgentActions.alarmSet => 'setAlarm',
           AgentActions.brightnessSet => 'brightness',
           AgentActions.appOpen => 'openApp',
@@ -264,10 +270,13 @@ class RealDeviceActionBackend implements DeviceActionBackend {
         );
       }
       final Map<String, dynamic>? data =
-          raw['events'] is List || raw['state'] is String
+          raw['events'] is List ||
+              raw['state'] is String ||
+              raw['offer'] is String
           ? <String, dynamic>{
               if (raw['events'] is List) 'events': raw['events'],
               if (raw['state'] is String) 'state': raw['state'],
+              if (raw['offer'] is String) 'offer': raw['offer'],
             }
           : null;
       return ActionResult(

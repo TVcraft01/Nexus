@@ -17,6 +17,7 @@ class HomeTab extends StatefulWidget {
     this.wide = false,
     this.cramped = false,
     this.onOpenSettings,
+    this.onOpenModels,
     this.mesh,
   });
 
@@ -51,6 +52,11 @@ class HomeTab extends StatefulWidget {
   /// lock dialog a small model shows. Null in a widget test that pumps this tab
   /// on its own, and the dialog then offers only the way out.
   final VoidCallback? onOpenSettings;
+
+  /// Opens Settings at the model list (the Brain section). Used by the small
+  /// "choose a model" link under a no-model notice; falls back to
+  /// [onOpenSettings] when the host did not provide it.
+  final VoidCallback? onOpenModels;
 
   /// The running mesh, when the app started one. Used for reminders that ring
   /// in the background and for targeting a paired device; null in a widget
@@ -522,6 +528,16 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// Null until the first check lands; the note says something true either way.
   AiStatus? _brain;
 
+  /// The settings page last offered after a refused command. Cleared on every
+  /// new turn; opened only when the next turn is an explicit yes.
+  String? _pendingOfferPage;
+
+  /// The shared model selection; a change here means a model was chosen in
+  /// Settings, so the no-model link and the composer note must re-read.
+  late final ModelChoice _modelChoice = ModelChoice.instance;
+
+  double _lastKeyboardInset = 0;
+
   /// What the composer says the answer comes from: the same three states the
   /// Settings row reports, said in the second person. The line used to promise
   /// the PC — which was true when the PC was the only brain, and became a lie
@@ -623,6 +639,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     _initJevReminders();
     _hiveNotices = HiveRouter.notices.listen(_onHiveNotice);
     HiveRouter.compute.addListener(_onHiveCompute);
+    _modelChoice.addListener(_onModelChoiceChanged);
     final LocalAiService brain = LocalAiService.current;
     if (brain is HiveRouter) {
       _hiveWatch = Timer.periodic(const Duration(seconds: 15), (_) {
@@ -634,6 +651,102 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // recognizer running behind a backgrounded app as a violation, and this app
     // has no business listening to a room it was not asked about.
     WidgetsBinding.instance.addObserver(this);
+  }
+
+  /// The keyboard opened: bring the newest messages back above it.
+  ///
+  /// A Scaffold consumes the inset before the body sees it, so this reads the
+  /// raw view inset in logical pixels directly from the view. The scroll runs
+  /// after the frame that lays out the shorter body, which is what puts the
+  /// last bubble and the composer above the keys on phone and PC alike.
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    if (!mounted) return;
+    final view = View.maybeOf(context);
+    if (view == null) return;
+    final double ratio = view.devicePixelRatio;
+    final double inset = ratio > 0 ? view.viewInsets.bottom / ratio : 0;
+    final bool opened = inset > _lastKeyboardInset + 0.5;
+    _lastKeyboardInset = inset;
+    if (opened) _scrollToLatest();
+  }
+
+  void _onModelChoiceChanged() {
+    if (mounted) unawaited(_readBrain());
+  }
+
+  /// True for the notice that says no AI model is available right now. The
+  /// small link under it leads to the model list; once an on-device model is
+  /// loaded the notice and the link both go away.
+  bool _showsChooseModel(NexusMockMessage message) {
+    if (!message.failed) return false;
+    if (_brain?.source == AiSource.onDevice) return false;
+    final String text = message.text.toLowerCase();
+    return text.contains('no ai available') ||
+        text.contains('no on-device model') ||
+        text.contains('chat needs a model') ||
+        text.contains('download a model');
+  }
+
+  /// Runs one system action and remembers any settings page it offered. The
+  /// page is never opened here; the next yes does that explicitly.
+  Future<SystemActionOutcome> _executeSystemAction(
+    SystemActionCall call,
+  ) async {
+    final SystemActionOutcome outcome = await SystemActions.current.execute(
+      call,
+    );
+    if (!mounted) return outcome;
+    if (outcome.offer != null) {
+      _pendingOfferPage = outcome.offer;
+    } else if (outcome.ok) {
+      _pendingOfferPage = null;
+    }
+    return outcome;
+  }
+
+  static bool _isAffirmative(String input) {
+    final String s = input
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z\s]'), ' ')
+        .trim()
+        .replaceAll(RegExp(r'\s+'), ' ');
+    return RegExp(
+      r'^(?:yes|yeah|yep|yup|sure|ok|okay|please|go ahead|do it|open it|'
+      r'open settings|open the settings|yes please|yes go ahead|yes do it)$',
+    ).hasMatch(s);
+  }
+
+  static bool _isNegative(String input) {
+    final String s = input
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z\s]'), ' ')
+        .trim()
+        .replaceAll(RegExp(r'\s+'), ' ');
+    return RegExp(
+      r'^(?:no|nope|nah|not now|cancel|dont|don t|do not|leave it|no thanks|'
+      r'never mind|nevermind)$',
+    ).hasMatch(s);
+  }
+
+  /// Consumes the pending offer for this turn. On yes it returns the explicit
+  /// open-settings call; on no it says `declined`; any other sentence simply
+  /// clears the offer and is routed normally.
+  ({SystemActionCall? call, bool declined}) _takeOfferReply(String input) {
+    final String? page = _pendingOfferPage;
+    if (page == null) return (call: null, declined: false);
+    _pendingOfferPage = null;
+    if (_isAffirmative(input)) {
+      return (
+        call: SystemActionCall('open_settings_page', <String, Object?>{
+          'page': page,
+        }),
+        declined: false,
+      );
+    }
+    if (_isNegative(input)) return (call: null, declined: true);
+    return (call: null, declined: false);
   }
 
   /// The screen left the foreground, or came back to it.
@@ -721,7 +834,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       // mode backgrounded Nexus and the lifecycle handler closed the page — the
       // user came back to the text thread instead of the conversation they were
       // having. The 20-second guard keeps it open while the dialer is in front.
-      call.action == 'call_number';
+      call.action == 'call_number' ||
+      // Only after a yes to a refusal: opening the settings page is itself an
+      // explicit request, and it hands the screen to Android.
+      call.action == 'open_settings_page';
 
   /// Marks the background that follows a system action as temporary.
   void _holdLiveForAction() {
@@ -791,6 +907,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     unawaited(_hiveNotices?.cancel());
     _hiveNotices = null;
     HiveRouter.compute.removeListener(_onHiveCompute);
+    _modelChoice.removeListener(_onModelChoiceChanged);
     _hiveWatch?.cancel();
     _hiveWatch = null;
     _message
@@ -943,6 +1060,16 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     required _Clarification? asked,
     required String text,
   }) async {
+    final ({SystemActionCall? call, bool declined}) offerReply =
+        _takeOfferReply(read);
+    if (offerReply.call != null) {
+      unawaited(_runAction(offerReply.call!, index, spoken: spoken));
+      return;
+    }
+    if (offerReply.declined) {
+      _sayLocally('Okay.', index, spoken: spoken);
+      return;
+    }
     if (await _handleJev(read, index, spoken: spoken)) return;
     if (!mounted || index >= _thread.length) return;
     // A request the phone's own vocabulary already understands is run here,
@@ -2383,9 +2510,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // system line is.
     final List<(String, bool)> lines = <(String, bool)>[];
     for (final SystemActionCall call in intercept.calls) {
-      final SystemActionOutcome outcome = await SystemActions.current.execute(
-        call,
-      );
+      final SystemActionOutcome outcome = await _executeSystemAction(call);
       LogService.instance.log(
         'ACTION: ${call.action} ${outcome.ok ? 'ok' : 'failed'} — '
         '${outcome.message}',
@@ -3119,11 +3244,37 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// is information the user needs, not something to hide behind a state that
   /// looks like listening.
   Future<void> _liveAnswer(String prompt, int turn) async {
+    final ({SystemActionCall? call, bool declined}) offerReply =
+        _takeOfferReply(prompt);
+    if (offerReply.call != null) {
+      if (_leavesTheApp(offerReply.call!)) _holdLiveForAction();
+      final SystemActionOutcome outcome = await _executeSystemAction(
+        offerReply.call!,
+      );
+      if (!mounted || !_liveOpen || turn != _liveTurns) return;
+      setState(() {
+        _liveThinking = false;
+        _liveAnswering = false;
+        _liveIdle = _LivePhase.waiting;
+        _liveSaid = outcome.message;
+        _liveAnswerText = '';
+        _addLiveTurn(
+          NexusMockMessage(outcome.message, system: true, ok: outcome.ok),
+        );
+      });
+      _syncLive();
+      _speakThenListen(outcome.message);
+      return;
+    }
+    if (offerReply.declined) {
+      _answerLiveLocally('Okay.', turn);
+      return;
+    }
     // A spoken clock question gets the same treatment as a typed one: the shell
     // answers from the phone's clock, and the model — which would invent a time
     // — is never asked. It is shown and said exactly as an action result is.
     if (isClockQuestion(prompt)) {
-      final SystemActionOutcome outcome = await SystemActions.current.execute(
+      final SystemActionOutcome outcome = await _executeSystemAction(
         const SystemActionCall('get_time'),
       );
       if (!mounted || !_liveOpen || turn != _liveTurns) return;
@@ -3176,8 +3327,9 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
             ok = reply.ok;
           } else {
             if (_leavesTheApp(liveRoute.call)) _holdLiveForAction();
-            final SystemActionOutcome outcome = await SystemActions.current
-                .execute(liveRoute.call);
+            final SystemActionOutcome outcome = await _executeSystemAction(
+              liveRoute.call,
+            );
             message = outcome.message;
             ok = outcome.ok;
           }
@@ -3231,9 +3383,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     final SystemActionCall? known = fastPathAction(prompt);
     if (known != null) {
       if (_leavesTheApp(known)) _holdLiveForAction();
-      final SystemActionOutcome outcome = await SystemActions.current.execute(
-        known,
-      );
+      final SystemActionOutcome outcome = await _executeSystemAction(known);
       if (!mounted || !_liveOpen || turn != _liveTurns) return;
       setState(() {
         _liveThinking = false;
@@ -3377,7 +3527,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       if (intercept.calls.any(_leavesTheApp)) _holdLiveForAction();
       final List<SystemActionOutcome> outcomes = <SystemActionOutcome>[];
       for (final SystemActionCall call in intercept.calls) {
-        outcomes.add(await SystemActions.current.execute(call));
+        outcomes.add(await _executeSystemAction(call));
         if (!mounted || !_liveOpen || turn != _liveTurns) return;
       }
       final String prose = intercept.text.trim();
@@ -4072,9 +4222,56 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                                           maxWidth: bubbleWidth,
                                         )
                                       : message.failed
-                                      ? NexusErrorBubble(
-                                          text: message.text,
-                                          maxWidth: bubbleWidth,
+                                      ? Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: <Widget>[
+                                            NexusErrorBubble(
+                                              text: message.text,
+                                              maxWidth: bubbleWidth,
+                                            ),
+                                            if (_showsChooseModel(message))
+                                              Padding(
+                                                padding:
+                                                    const EdgeInsets.only(
+                                                      left: 4,
+                                                      top: 2,
+                                                    ),
+                                                child: InkWell(
+                                                  key: const Key(
+                                                    'nexus-choose-model-link',
+                                                  ),
+                                                  borderRadius:
+                                                      BorderRadius.circular(4),
+                                                  onTap: () =>
+                                                      (widget.onOpenModels ??
+                                                              widget
+                                                                  .onOpenSettings)
+                                                          ?.call(),
+                                                  child: Padding(
+                                                    padding:
+                                                        const EdgeInsets.symmetric(
+                                                          horizontal: 2,
+                                                          vertical: 3,
+                                                        ),
+                                                    child: Text(
+                                                      'choose a model',
+                                                      style: NexusType.rowMeta(
+                                                        context.ui,
+                                                      ).copyWith(
+                                                        fontSize: 11,
+                                                        decoration:
+                                                            TextDecoration
+                                                                .underline,
+                                                        color:
+                                                            context.ui.textMuted,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                          ],
                                         )
                                       // A captured photo or screenshot: a rounded
                                       // picture on the user's side, with the caption

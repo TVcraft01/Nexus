@@ -210,6 +210,10 @@ class JevRuleEngine {
         return JevSlots(state: 'on', device: device);
       case 'bluetooth.off':
         return JevSlots(state: 'off', device: device);
+      case 'airplane.on':
+        return JevSlots(state: 'on', device: device);
+      case 'airplane.off':
+        return JevSlots(state: 'off', device: device);
       case 'ringer.silent':
         return JevSlots(state: 'silent', device: device);
       case 'ringer.normal':

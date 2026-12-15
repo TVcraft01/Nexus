@@ -609,60 +609,6 @@ class DeviceExecutor {
     }
   }
 
-  /// Opens the OS settings page an app may not toggle directly (Wi-Fi,
-  /// Bluetooth…): Windows `ms-settings:` URIs; GNOME/KDE control panels on
-  /// Linux. Mirrors the Android rule — Nexus takes you to the switch.
-  Future<ActionResult> _openSettingsPanel({
-    String? windowsUri,
-    required String linuxGnome,
-    required String linuxKde,
-    required String noun,
-    required String why,
-  }) async {
-    final tp = defaultTargetPlatform;
-    if (tp == TargetPlatform.windows && windowsUri != null) {
-      try {
-        final r = await Process.run('cmd', ['/c', 'start', '', windowsUri]);
-        if (r.exitCode == 0) {
-          return ActionResult(
-            true,
-            '$why — I opened your $noun settings; flip the switch there.',
-          );
-        }
-      } catch (_) {}
-      return ActionResult(
-        false,
-        'I could not open the $noun settings on this PC.',
-      );
-    }
-    if (tp == TargetPlatform.linux) {
-      for (final entry in <(String, String)>[
-        ('gnome-control-center', linuxGnome),
-        ('systemsettings5', linuxKde),
-      ]) {
-        if (entry.$2.isEmpty) continue;
-        try {
-          // Fire-and-forget: control panels single-instance via D-Bus.
-          await Process.start(entry.$1, [entry.$2]);
-          return ActionResult(
-            true,
-            '$why — I opened your $noun settings; flip the switch there.',
-          );
-        } catch (_) {}
-      }
-      return ActionResult(
-        false,
-        'I could not open the $noun settings here — no GNOME/KDE control panel was found.',
-      );
-    }
-    // No settings app to hand the user off to: say which systems Nexus can do
-    // this on, rather than blaming "this platform".
-    return ActionResult(
-      false,
-      gapAnswer('open your system settings', 'Windows and Linux'),
-    );
-  }
-
   Future<ActionResult> _closeApp(String query) async {
     if (query.isEmpty)
       return const ActionResult(
@@ -890,7 +836,7 @@ class DeviceExecutor {
       }
       if (defaultTargetPlatform == TargetPlatform.linux) {
         // nmcli can toggle when the user may manage the session; otherwise
-        // fall back to the desktop's Wi-Fi panel (the same rule as Android).
+        // refuse and offer the settings page, never opening it unasked.
         final action = state == 'off' ? 'disable' : 'enable';
         try {
           final nm = await Process.run('nmcli', ['radio', 'wifi', action]);
@@ -898,21 +844,15 @@ class DeviceExecutor {
             return ActionResult(true, "WiFi ${state == 'off' ? 'off' : 'on'}.");
           }
         } catch (_) {}
-        return await _openSettingsPanel(
-          windowsUri: 'ms-settings:network-wifi',
-          linuxGnome: 'wifi',
-          linuxKde: 'network',
-          noun: 'Wi-Fi',
-          why: "Apps can't switch Wi-Fi for you on a desktop",
-        );
       }
-      if (defaultTargetPlatform == TargetPlatform.windows) {
-        return await _openSettingsPanel(
-          windowsUri: 'ms-settings:network-wifi',
-          linuxGnome: 'wifi',
-          linuxKde: 'network',
-          noun: 'Wi-Fi',
-          why: "Apps can't switch Wi-Fi for you on a desktop",
+      if (defaultTargetPlatform == TargetPlatform.linux ||
+          defaultTargetPlatform == TargetPlatform.windows) {
+        return ActionResult(
+          false,
+          state == 'off'
+              ? "I can't turn Wi-Fi off. Want me to open Wi-Fi settings?"
+              : "I can't turn Wi-Fi on. Want me to open Wi-Fi settings?",
+          data: const <String, dynamic>{'offer': 'wifi_settings'},
         );
       }
       return ActionResult(false, notOnThisSystem(AgentActions.wifiToggle));
@@ -932,13 +872,13 @@ class DeviceExecutor {
       }
       if (defaultTargetPlatform == TargetPlatform.linux ||
           defaultTargetPlatform == TargetPlatform.windows) {
-        // Same rule as Android: no toggle from an app — open the panel.
-        return await _openSettingsPanel(
-          windowsUri: 'ms-settings:bluetooth',
-          linuxGnome: 'bluetooth',
-          linuxKde: 'bluetooth',
-          noun: 'Bluetooth',
-          why: "Apps can't switch Bluetooth for you on a desktop",
+        // Refuse and offer the page; never open it as a side effect.
+        return ActionResult(
+          false,
+          state == 'off'
+              ? "I can't turn Bluetooth off. Want me to open Bluetooth settings?"
+              : "I can't turn Bluetooth on. Want me to open Bluetooth settings?",
+          data: const <String, dynamic>{'offer': 'bluetooth_settings'},
         );
       }
       return ActionResult(false, notOnThisSystem(AgentActions.bluetoothToggle));

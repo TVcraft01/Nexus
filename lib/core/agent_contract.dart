@@ -27,6 +27,8 @@ abstract final class AgentActions {
   static const brightnessSet = 'device.brightness';
   static const flashlightToggle = 'device.flashlight';
   static const airplaneModeSet = 'device.airplane';
+  /// Opens one named settings page only after the user agreed to the offer.
+  static const openSettingsPage = 'device.openSettings';
   static const wifiToggle = 'device.wifi';
   static const bluetoothToggle = 'device.bluetooth';
   static const lockScreen = 'device.lock';

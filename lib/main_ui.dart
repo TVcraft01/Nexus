@@ -2322,6 +2322,10 @@ class _NexusShellState extends State<NexusShell> {
   /// look again.
   int _settingsEpoch = 0;
 
+  /// The Brain section's place on the Settings list, used by the chat's
+  /// "choose a model" link to scroll straight to the model rows.
+  final GlobalKey _settingsBrainKey = GlobalKey();
+
   /// The same signal for Home, whose composer line says where the next answer
   /// comes from. Two counters rather than one because the two screens read at
   /// different moments and neither should refresh the other.
@@ -2384,7 +2388,9 @@ class _NexusShellState extends State<NexusShell> {
   }
 
   /// Shows tab [index], and puts Settings back at its first row on the way in.
-  void _select(int index) {
+  /// With [showBrain], Settings lands on its model list instead (the chat's
+  /// "choose a model" link), scrolling only after the tab has been painted.
+  void _select(int index, {bool showBrain = false}) {
     // A visit is also a fresh reading: the PC's Ollama coming up after the app
     // started is the case this catches, and the moment to ask is the moment the
     // user looks at the rows that answer it.
@@ -2397,7 +2403,41 @@ class _NexusShellState extends State<NexusShell> {
     // animate — this is where the screen starts, not a journey.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_settingsScroll.hasClients) return;
+      if (showBrain) {
+        _revealSettingsBrain();
+        return;
+      }
       _settingsScroll.jumpTo(0);
+    });
+  }
+
+  /// Scrolls Settings to the Brain section even though a lazy ListView has not
+  /// built that far yet: jump to the end once so the section mounts, then
+  /// bring the Brain row into view on the next frame.
+  void _revealSettingsBrain([int attempt = 0]) {
+    if (!mounted || !_settingsScroll.hasClients) return;
+    final BuildContext? brain = _settingsBrainKey.currentContext;
+    if (brain != null) {
+      unawaited(
+        Scrollable.ensureVisible(
+          brain,
+          alignment: 0.04,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOut,
+        ),
+      );
+      return;
+    }
+    if (attempt >= 4) {
+      _settingsScroll.jumpTo(0);
+      return;
+    }
+    final ScrollPosition position = _settingsScroll.position;
+    if (position.pixels != position.maxScrollExtent) {
+      _settingsScroll.jumpTo(position.maxScrollExtent);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _revealSettingsBrain(attempt + 1);
     });
   }
 
@@ -2511,6 +2551,7 @@ class _NexusShellState extends State<NexusShell> {
           wide: hasSidebar,
           cramped: crampedByKeyboard,
           onOpenSettings: () => _select(_settingsIndex),
+          onOpenModels: () => _select(_settingsIndex, showBrain: true),
           mesh: widget.mesh,
         ),
         // The index in this stack is the design: 0 is Home, 1 is Files, and
@@ -2535,6 +2576,7 @@ class _NexusShellState extends State<NexusShell> {
           refreshEpoch: _settingsEpoch,
           mesh: widget.mesh,
           services: widget.services,
+          brainKey: _settingsBrainKey,
         ),
         if (_developerMode) const DeveloperLogsTab(),
       ],

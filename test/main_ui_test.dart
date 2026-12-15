@@ -526,6 +526,35 @@ class _TempLibrary implements LocalLibrary {
   ];
 }
 
+/// A phone that refuses Bluetooth like Android 16 does (with an offer) and
+/// records every call so a test can prove no settings page was opened unasked.
+class _OfferTestBackend implements DeviceActionBackend {
+  final List<(String, Map<String, dynamic>)> calls =
+      <(String, Map<String, dynamic>)>[];
+
+  @override
+  Future<(double, double)?> currentLocation() async => null;
+
+  @override
+  Future<bool> openLinkChooser(String url, String title) async => false;
+
+  @override
+  Future<ActionResult> run(String action, Map<String, dynamic> args) async {
+    calls.add((action, Map<String, dynamic>.of(args)));
+    if (action == AgentActions.openSettingsPage) {
+      return ActionResult(true, 'Opened ${args['page']} settings.');
+    }
+    if (action == AgentActions.bluetoothToggle) {
+      return const ActionResult(
+        false,
+        "I can't turn Bluetooth off. Want me to open Bluetooth settings?",
+        data: <String, dynamic>{'offer': 'bluetooth_settings'},
+      );
+    }
+    return ActionResult(false, 'unexpected $action');
+  }
+}
+
 /// The UI shell is standalone, so it is tested standalone: pump [NexusUiApp],
 /// drive it like a thumb would, and check what is actually on screen.
 void main() {
@@ -1168,6 +1197,24 @@ void main() {
     expect(find.text('On-Device AI: Qwen 2.5 (Loaded)'), findsOneWidget);
     expect(find.text('Delete model'), findsOneWidget);
     expect(find.text('Download model'), findsNothing);
+  });
+
+  testWidgets('the model picker labels installed models Installed', (
+    tester,
+  ) async {
+    final Directory dir = Directory.systemTemp.createTempSync('nexus_installed');
+    addTearDown(() {
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    });
+    File('${dir.path}/$kOnDeviceModelFileName').writeAsBytesSync(<int>[7]);
+    final OnDeviceAiService onDevice = OnDeviceAiService(
+      model: OnDeviceModel(directory: () async => dir),
+    );
+
+    await pumpBrainSettings(tester, onDevice);
+
+    expect(find.textContaining('Installed ·'), findsOneWidget);
+    expect(find.textContaining('Not installed ·'), findsOneWidget);
   });
 
   testWidgets(
@@ -6870,6 +6917,128 @@ void main() {
     await tester.enterText(find.byType(TextField), 'draft above the keys');
     await tester.pump();
     expect(find.text('draft above the keys'), findsOneWidget);
+  });
+
+  testWidgets('bluetooth off refuses, and opens settings only after yes', (
+    tester,
+  ) async {
+    final _OfferTestBackend backend = _OfferTestBackend();
+    SystemActions.override = () => DeviceSystemActions(backend: backend);
+    addTearDown(() => SystemActions.override = null);
+    await pumpShell(tester);
+
+    Future<void> send(String text) async {
+      await tester.enterText(find.byType(TextField), text);
+      await tester.pump();
+      await tapTheButton(tester, sendButton());
+      await tester.pumpAndSettle();
+    }
+
+    await send('turn off bluetooth');
+    expect(find.textContaining("I can't turn Bluetooth off"), findsOneWidget);
+    expect(
+      find.textContaining('Want me to open Bluetooth settings?'),
+      findsOneWidget,
+    );
+    expect(
+      backend.calls.map((c) => c.$1).toList(),
+      <String>[AgentActions.bluetoothToggle],
+      reason: 'the refusal must not open settings',
+    );
+
+    // No clears the offer and still opens nothing.
+    await send('no');
+    expect(
+      backend.calls.map((c) => c.$1).toList(),
+      <String>[AgentActions.bluetoothToggle],
+    );
+
+    // Ask again, then yes: only the explicit yes opens the page.
+    await send('turn off bluetooth');
+    await send('yes');
+    expect(backend.calls.last.$1, AgentActions.openSettingsPage);
+    expect(backend.calls.last.$2['page'], 'bluetooth_settings');
+    expect(find.text('Opened bluetooth_settings settings.'), findsOneWidget);
+  });
+
+  testWidgets('no-model notice shows choose a model, opening the model list', (
+    tester,
+  ) async {
+    await modelChoice.select(OnDeviceModelChoice.llama);
+    ollama.unreachable = true;
+    AiStatus.debugProbeOverride = () async => modelChoice.choice ==
+            OnDeviceModelChoice.llama
+        ? const AiStatus(AiSource.none)
+        : const AiStatus(AiSource.onDevice, model: 'Qwen 2.5');
+    addTearDown(() => AiStatus.debugProbeOverride = null);
+    await pumpShell(tester);
+
+    await tester.enterText(find.byType(TextField), 'what is in my Downloads?');
+    await tester.pump();
+    await tapTheButton(tester, sendButton());
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(kNexusErrorBubble), findsOneWidget);
+    expect(find.byKey(const Key('nexus-choose-model-link')), findsOneWidget);
+    expect(find.text('choose a model'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('nexus-choose-model-link')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<IndexedStack>(find.byType(IndexedStack)).index, 3);
+    expect(find.text('Brain'), findsNothing); // section label is upper-case
+    expect(find.text('BRAIN'), findsOneWidget);
+    expect(find.text('Qwen 2.5 0.5B'), findsOneWidget);
+    expect(find.text('Llama 3.2 1B'), findsOneWidget);
+
+    // Choosing the installed model hides the link on the chat screen.
+    await tester.tap(find.text('Qwen 2.5 0.5B'));
+    await tester.pumpAndSettle();
+    expect(modelChoice.choice, OnDeviceModelChoice.qwen);
+    await openTab(tester, 'Home', 0);
+    expect(find.byKey(const Key('nexus-choose-model-link')), findsNothing);
+  });
+
+  testWidgets('raising the keyboard scrolls the newest messages into view', (
+    tester,
+  ) async {
+    await pumpShell(tester);
+    ollama.reply =
+        'A long reply line that fills several lines on a phone screen. '
+        'A long reply line that fills several lines on a phone screen.';
+    for (int i = 0; i < 8; i++) {
+      await tester.enterText(find.byType(TextField), 'question $i');
+      await tester.pump();
+      await tapTheButton(tester, sendButton());
+      await tester.pumpAndSettle();
+    }
+    final Finder replies = find.textContaining('A long reply line');
+    expect(replies, findsNWidgets(8));
+
+    // Phone: portrait 390x844dp with a 300dp keyboard.
+    tester.view.viewInsets = const FakeViewPadding(bottom: 900);
+    await tester.pumpAndSettle();
+    const double phoneKeyboardTop = 844 - 300;
+    expect(tester.getRect(replies.last).bottom, lessThanOrEqualTo(phoneKeyboardTop));
+    expect(
+      tester.getRect(find.byType(TextField)).bottom,
+      lessThanOrEqualTo(phoneKeyboardTop),
+    );
+
+    // PC: wide 1400x800 window with a 220dp keyboard. Close and reopen so the
+    // inset rises and the metrics observer runs for this window too.
+    tester.view.viewInsets = FakeViewPadding.zero;
+    await tester.pumpAndSettle();
+    tester.view.physicalSize = const Size(1400, 800);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpAndSettle();
+    tester.view.viewInsets = const FakeViewPadding(bottom: 220);
+    await tester.pumpAndSettle();
+    const double pcKeyboardTop = 800 - 220;
+    expect(tester.getRect(replies.last).bottom, lessThanOrEqualTo(pcKeyboardTop));
+    expect(
+      tester.getRect(find.byType(TextField)).bottom,
+      lessThanOrEqualTo(pcKeyboardTop),
+    );
   });
 
   // The two tests below pin kNexusShortHeight from both sides at one size, so
