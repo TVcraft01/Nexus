@@ -85,9 +85,9 @@ class ModelCapabilities {
     if (override != null) return override;
     final NexusBrain? observed = _observed;
     if (observed != null) return observed;
-    return ModelChoice.instance.choice == OnDeviceModelChoice.llama
-        ? NexusBrain.llama
-        : NexusBrain.qwen;
+    return ModelChoice.instance.choice == OnDeviceModelChoice.qwen
+        ? NexusBrain.qwen
+        : NexusBrain.llama;
   }
 
   /// Records where the answers are coming from, as `AiStatus.detect` found it.

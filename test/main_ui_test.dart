@@ -21,6 +21,7 @@ import 'package:nexus/core/chat_log.dart';
 import 'package:nexus/core/composer_settings.dart';
 import 'package:nexus/core/device_actions.dart';
 import 'package:nexus/core/device_capabilities.dart';
+import 'package:nexus/core/device_model_fit.dart';
 import 'package:nexus/core/fast_path.dart' show kNoWeatherText;
 import 'package:nexus/core/file_link.dart';
 import 'package:nexus/core/llm.dart';
@@ -555,6 +556,30 @@ class _OfferTestBackend implements DeviceActionBackend {
   }
 }
 
+const int _gb = 1024 * 1024 * 1024;
+
+/// The phone these tests start on: 6 GB RAM, ARM64, about 2 GB free. It can
+/// run the 0.6B model and nothing bigger, like the phone Nexus targets.
+const DeviceResources _testPhoneResources = DeviceResources(
+  platform: TargetPlatform.android,
+  totalRamBytes: 6 * _gb,
+  freeRamBytes: 2 * _gb,
+  cpuAbi: 'arm64-v8a',
+  cpuCores: 8,
+);
+
+/// A PC with memory and a GPU to spare: it can run every model.
+const DeviceResources _testPcResources = DeviceResources(
+  platform: TargetPlatform.linux,
+  totalRamBytes: 16 * _gb,
+  freeRamBytes: 8 * _gb,
+  cpuAbi: 'x86_64',
+  cpuCores: 16,
+  hasGpu: true,
+  gpuName: 'Test GPU',
+  gpuMemoryBytes: 8 * _gb,
+);
+
 /// The UI shell is standalone, so it is tested standalone: pump [NexusUiApp],
 /// drive it like a thumb would, and check what is actually on screen.
 void main() {
@@ -617,6 +642,18 @@ void main() {
     // the next one with a microphone it believes is permanently refused.
     MicrophoneAccess.debugReset();
     DeviceCapabilities.override = null;
+    DeviceResources.debugProbeOverride = () async {
+      if (DeviceCapabilities.current.platform == TargetPlatform.iOS) {
+        return const DeviceResources(
+          platform: TargetPlatform.iOS,
+          totalRamBytes: 8 * _gb,
+          freeRamBytes: 4 * _gb,
+          cpuAbi: 'arm64-v8a',
+        );
+      }
+      return _testPhoneResources;
+    };
+    ModelUpgradeOfferStore.debugReset();
     // Every test starts with a phone that has no hands. Only the tests about
     // actions give it a recorder, so an old test can never be the reason a new
     // one's torch came on.
@@ -644,6 +681,8 @@ void main() {
     AdvancedMode.instance.resetForTest();
     LocalAiService.override = null;
     DeviceCapabilities.override = null;
+    DeviceResources.debugProbeOverride = null;
+    ModelUpgradeOfferStore.debugReset();
     ChatLog.override = null;
     ChatLog.debugReset();
     SystemActions.override = null;
@@ -920,7 +959,10 @@ void main() {
       ollama.unreachable = true;
       await pumpShell(tester);
 
-      await tester.enterText(find.byType(TextField), 'what is in my Downloads?');
+      await tester.enterText(
+        find.byType(TextField),
+        'what is in my Downloads?',
+      );
       await tester.pump();
       await tapTheButton(tester, sendButton());
       await tester.pumpAndSettle();
@@ -1202,7 +1244,9 @@ void main() {
   testWidgets('the model picker labels installed models Installed', (
     tester,
   ) async {
-    final Directory dir = Directory.systemTemp.createTempSync('nexus_installed');
+    final Directory dir = Directory.systemTemp.createTempSync(
+      'nexus_installed',
+    );
     addTearDown(() {
       if (dir.existsSync()) dir.deleteSync(recursive: true);
     });
@@ -1214,7 +1258,8 @@ void main() {
     await pumpBrainSettings(tester, onDevice);
 
     expect(find.textContaining('Installed ·'), findsOneWidget);
-    expect(find.textContaining('Not installed ·'), findsOneWidget);
+    expect(find.textContaining('Not installed ·'), findsNWidgets(3));
+    expect(find.textContaining('needs more memory'), findsNWidgets(3));
   });
 
   testWidgets(
@@ -1228,10 +1273,11 @@ void main() {
       final OnDeviceAiService onDevice = OnDeviceAiService(
         model: OnDeviceModel(directory: () async => dir),
       );
+      DeviceResources.debugProbeOverride = () async => _testPcResources;
 
       await pumpBrainSettings(tester, onDevice);
 
-      // Both choices are listed, by the names the task names them.
+      // Every choice is listed, by the names the task names them.
       expect(find.text('Qwen 2.5 0.5B'), findsOneWidget);
       expect(find.text('Llama 3.2 1B'), findsOneWidget);
       expect(modelChoice.choice, OnDeviceModelChoice.qwen);
@@ -1347,6 +1393,7 @@ void main() {
         engine: () => _FakeDownloadLlm(model: kLlamaModel, dir: dir),
       ),
     );
+    DeviceResources.debugProbeOverride = () async => _testPcResources;
     await modelChoice.select(OnDeviceModelChoice.llama);
 
     await pumpBrainSettings(tester, onDevice);
@@ -1385,6 +1432,7 @@ void main() {
     final OnDeviceAiService onDevice = OnDeviceAiService(
       model: OnDeviceModel(directory: () async => dir),
     );
+    DeviceResources.debugProbeOverride = () async => _testPcResources;
     await modelChoice.select(OnDeviceModelChoice.llama);
 
     await pumpBrainSettings(tester, onDevice);
@@ -2182,8 +2230,14 @@ void main() {
 
     // The default is the phone's own answer — and a widget test's platform is
     // (by default) a light one, so the light frame is what "follow" means here.
-    expect(find.text('Use your device’s light or dark setting'), findsOneWidget);
-    expect(switchOn(tester, 'Use your device’s light or dark setting').value, isTrue);
+    expect(
+      find.text('Use your device’s light or dark setting'),
+      findsOneWidget,
+    );
+    expect(
+      switchOn(tester, 'Use your device’s light or dark setting').value,
+      isTrue,
+    );
     expect(
       tester.widget<Scaffold>(find.byType(Scaffold).first).backgroundColor,
       NexusUiColors.light.background,
@@ -2192,10 +2246,7 @@ void main() {
     // enabled switch that bounced straight back would look broken.
     expect(switchOn(tester, 'Dark mode').value, isFalse);
     expect(switchOn(tester, 'Dark mode').onChanged, isNull);
-    expect(
-      find.text('Turn off the row above to choose.'),
-      findsOneWidget,
-    );
+    expect(find.text('Turn off the row above to choose.'), findsOneWidget);
     // Disabled and visibly greyed, not merely inert: a Material switch with
     // `onChanged: null` still looks almost enabled, and a control that looks
     // live but ignores taps is the thing users report as broken.
@@ -2206,7 +2257,10 @@ void main() {
 
     // Taking appearance back in hand, then darkening it.
     await tapSwitchOn(tester, 'Use your device’s light or dark setting');
-    expect(switchOn(tester, 'Use your device’s light or dark setting').value, isFalse);
+    expect(
+      switchOn(tester, 'Use your device’s light or dark setting').value,
+      isFalse,
+    );
     expect(switchOn(tester, 'Dark mode').onChanged, isNotNull);
     expect(
       tester.widget<Opacity>(find.byKey(kNexusDarkModeLocked)).opacity,
@@ -2528,7 +2582,10 @@ void main() {
     await openTab(tester, 'Settings', 3);
 
     expect(controller.offset, 0);
-    expect(find.text('Use your device’s light or dark setting'), findsOneWidget);
+    expect(
+      find.text('Use your device’s light or dark setting'),
+      findsOneWidget,
+    );
   });
 
   testWidgets('the composer pill is the theme\'s surface in both themes', (
@@ -6919,6 +6976,116 @@ void main() {
     expect(find.text('draft above the keys'), findsOneWidget);
   });
 
+  testWidgets('greyed models show the reason and a tap says why', (
+    tester,
+  ) async {
+    final Directory dir = Directory.systemTemp.createTempSync('nexus_greyed');
+    addTearDown(() {
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    });
+    File('${dir.path}/$kOnDeviceModelFileName').writeAsBytesSync(<int>[7]);
+    final OnDeviceAiService onDevice = OnDeviceAiService(
+      model: OnDeviceModel(directory: () async => dir),
+    );
+
+    await pumpBrainSettings(tester, onDevice);
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('Gemma 2 2B'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+
+    expect(find.textContaining('needs more memory'), findsWidgets);
+    final Opacity gemmaRow = tester.widget<Opacity>(
+      find.byKey(const ValueKey<String>('nexus-model-row-gemma-2-2b')),
+    );
+    expect(gemmaRow.opacity, lessThan(1));
+
+    // The greyed row cannot be picked, and says why in one short line.
+    await tester.tap(find.text('Gemma 2 2B'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(modelChoice.choice, OnDeviceModelChoice.qwen);
+    expect(
+      find.text('Gemma 2 2B: needs more memory on this device.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets(
+    'PC with more memory offers the bigger model once, list best first',
+    (tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      DeviceResources.debugProbeOverride = () async => _testPcResources;
+      await pumpShell(tester);
+
+      expect(find.byKey(const Key('nexus-model-upgrade-link')), findsOneWidget);
+      expect(
+        find.text('this pc can run a bigger model, switch'),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byKey(const Key('nexus-model-upgrade-link')));
+      await tester.pumpAndSettle();
+      expect(tester.widget<IndexedStack>(find.byType(IndexedStack)).index, 3);
+      expect(find.text('BRAIN'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('Qwen 2.5 1.5B'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(
+        tester.getTopLeft(find.text('Gemma 2 2B')).dy,
+        lessThan(tester.getTopLeft(find.text('Qwen 2.5 1.5B')).dy),
+      );
+
+      await tester.tap(find.text('Qwen 2.5 1.5B'));
+      await tester.pumpAndSettle();
+      expect(modelChoice.choice, OnDeviceModelChoice.qwen15);
+
+      await openTab(tester, 'Home', 0);
+      expect(find.byKey(const Key('nexus-model-upgrade-link')), findsNothing);
+    },
+  );
+
+  testWidgets('the bigger-model offer is not shown again on the next launch', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    DeviceResources.debugProbeOverride = () async => _testPcResources;
+    await pumpShell(tester);
+    expect(find.byKey(const Key('nexus-model-upgrade-link')), findsOneWidget);
+
+    // A fresh shell over the same stored preferences is the next launch. The
+    // in-memory fallback is cleared so only the stored flag can hide the offer.
+    await tester.pumpWidget(const SizedBox());
+    ModelUpgradeOfferStore.debugReset();
+    await pumpShell(tester);
+    expect(find.byKey(const Key('nexus-model-upgrade-link')), findsNothing);
+  });
+
+  testWidgets('no bigger-model offer when the device cannot run one', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    // The 6 GB phone can only run the 0.6B model.
+    await pumpShell(tester);
+    expect(find.byKey(const Key('nexus-model-upgrade-link')), findsNothing);
+
+    // A PC with 800 MB free can run the small model but no bigger one.
+    await tester.pumpWidget(const SizedBox());
+    DeviceResources.debugProbeOverride = () async => const DeviceResources(
+      platform: TargetPlatform.linux,
+      totalRamBytes: 16 * _gb,
+      freeRamBytes: 800 * 1024 * 1024,
+      cpuAbi: 'x86_64',
+      cpuCores: 8,
+    );
+    await pumpShell(tester);
+    expect(find.byKey(const Key('nexus-model-upgrade-link')), findsNothing);
+  });
+
   testWidgets('bluetooth off refuses, and opens settings only after yes', (
     tester,
   ) async {
@@ -6940,18 +7107,15 @@ void main() {
       find.textContaining('Want me to open Bluetooth settings?'),
       findsOneWidget,
     );
-    expect(
-      backend.calls.map((c) => c.$1).toList(),
-      <String>[AgentActions.bluetoothToggle],
-      reason: 'the refusal must not open settings',
-    );
+    expect(backend.calls.map((c) => c.$1).toList(), <String>[
+      AgentActions.bluetoothToggle,
+    ], reason: 'the refusal must not open settings');
 
     // No clears the offer and still opens nothing.
     await send('no');
-    expect(
-      backend.calls.map((c) => c.$1).toList(),
-      <String>[AgentActions.bluetoothToggle],
-    );
+    expect(backend.calls.map((c) => c.$1).toList(), <String>[
+      AgentActions.bluetoothToggle,
+    ]);
 
     // Ask again, then yes: only the explicit yes opens the page.
     await send('turn off bluetooth');
@@ -6966,8 +7130,8 @@ void main() {
   ) async {
     await modelChoice.select(OnDeviceModelChoice.llama);
     ollama.unreachable = true;
-    AiStatus.debugProbeOverride = () async => modelChoice.choice ==
-            OnDeviceModelChoice.llama
+    AiStatus.debugProbeOverride = () async =>
+        modelChoice.choice == OnDeviceModelChoice.llama
         ? const AiStatus(AiSource.none)
         : const AiStatus(AiSource.onDevice, model: 'Qwen 2.5');
     addTearDown(() => AiStatus.debugProbeOverride = null);
@@ -7018,7 +7182,10 @@ void main() {
     tester.view.viewInsets = const FakeViewPadding(bottom: 900);
     await tester.pumpAndSettle();
     const double phoneKeyboardTop = 844 - 300;
-    expect(tester.getRect(replies.last).bottom, lessThanOrEqualTo(phoneKeyboardTop));
+    expect(
+      tester.getRect(replies.last).bottom,
+      lessThanOrEqualTo(phoneKeyboardTop),
+    );
     expect(
       tester.getRect(find.byType(TextField)).bottom,
       lessThanOrEqualTo(phoneKeyboardTop),
@@ -7034,7 +7201,10 @@ void main() {
     tester.view.viewInsets = const FakeViewPadding(bottom: 220);
     await tester.pumpAndSettle();
     const double pcKeyboardTop = 800 - 220;
-    expect(tester.getRect(replies.last).bottom, lessThanOrEqualTo(pcKeyboardTop));
+    expect(
+      tester.getRect(replies.last).bottom,
+      lessThanOrEqualTo(pcKeyboardTop),
+    );
     expect(
       tester.getRect(find.byType(TextField)).bottom,
       lessThanOrEqualTo(pcKeyboardTop),

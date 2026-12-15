@@ -64,7 +64,8 @@ class LlmModel {
 /// leave room for the rest of the phone. Published by Qwen, Apache-2.0.
 const kPhoneModel = LlmModel(
   name: 'qwen2.5-0.5b-instruct-q4_k_m',
-  url: 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/'
+  url:
+      'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/'
       '9217f5db79a29953eb74d5343926648285ec7e67/'
       'qwen2.5-0.5b-instruct-q4_k_m.gguf',
   sha256: '74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db',
@@ -82,7 +83,8 @@ const kPhoneModel = LlmModel(
 /// checked.
 const kLlamaModel = LlmModel(
   name: 'llama-3.2-1b-instruct-q4_k_m',
-  url: 'https://huggingface.co/unsloth/Llama-3.2-1B-Instruct-GGUF/resolve/'
+  url:
+      'https://huggingface.co/unsloth/Llama-3.2-1B-Instruct-GGUF/resolve/'
       'b69aef112e9f895e6f98d7ae0949f72ff09aa401/'
       'Llama-3.2-1B-Instruct-Q4_K_M.gguf',
   sha256: '3f5a22426976ab26cfe84dba63c1d08391717abb1af893e10f1b2968d862dcc1',
@@ -93,11 +95,29 @@ const kLlamaModel = LlmModel(
 /// machine has and a phone should not be asked for.
 const kDesktopModel = LlmModel(
   name: 'qwen2.5-1.5b-instruct-q4_k_m',
-  url: 'https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/'
+  url:
+      'https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/'
       '91cad51170dc346986eccefdc2dd33a9da36ead9/'
       'qwen2.5-1.5b-instruct-q4_k_m.gguf',
   sha256: '6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e',
   bytes: 1117320736,
+);
+
+/// The largest desktop model: Gemma 2 2B Instruct, Q4_K_M — 1.59 GiB.
+///
+/// A PC with memory to spare can answer better with this than with the 1.5B
+/// Qwen. It is never offered to a phone: [fitModelFor] blocks it when the
+/// device cannot hold its working set. Published by Google under the Gemma
+/// Terms of Use, mirrored as GGUF by Bartowski; the commit and hash are pinned
+/// so the file the app downloads is the file that was checked.
+const kGemmaModel = LlmModel(
+  name: 'gemma-2-2b-it-q4_k_m',
+  url:
+      'https://huggingface.co/bartowski/gemma-2-2b-it-GGUF/resolve/'
+      '855f67caed130e1befc571b52bd181be2e858883/'
+      'gemma-2-2b-it-Q4_K_M.gguf',
+  sha256: 'e0aee85060f168f0f2d8473d7ea41ce2f3230c1bc1374847505ea599288a7787',
+  bytes: 1708582752,
 );
 
 /// Below this much physical memory a machine gets the small model even if it
@@ -229,8 +249,10 @@ class LlamaCppRuntime implements LlmRuntime {
     _engine = engine;
     // Name the runtime that actually answered — reports should never guess
     // between llama.cpp and a delegate that quietly took over.
-    debugPrint('LLM: ${await engine.getBackendName()} ready, '
-        'ctx $contextSize, ${threads}t');
+    debugPrint(
+      'LLM: ${await engine.getBackendName()} ready, '
+      'ctx $contextSize, ${threads}t',
+    );
   }
 
   /// One answer, complete — the same stream [generateStream] hands out, joined.
@@ -244,12 +266,11 @@ class LlamaCppRuntime implements LlmRuntime {
     List<ChatTurn> messages, {
     required int maxTokens,
     required double temperature,
-  }) =>
-      generateStream(
-        messages,
-        maxTokens: maxTokens,
-        temperature: temperature,
-      ).join();
+  }) => generateStream(
+    messages,
+    maxTokens: maxTokens,
+    temperature: temperature,
+  ).join();
 
   @override
   Stream<String> generateStream(
@@ -260,16 +281,13 @@ class LlamaCppRuntime implements LlmRuntime {
     final engine = _engine;
     if (engine == null) throw StateError('generateStream() before load()');
     return engine
-        .create(
-          [
-            for (final turn in messages)
-              LlamaChatMessage.fromText(
-                role: _role(turn.role),
-                text: turn.content,
-              ),
-          ],
-          params: GenerationParams(maxTokens: maxTokens, temp: temperature),
-        )
+        .create([
+          for (final turn in messages)
+            LlamaChatMessage.fromText(
+              role: _role(turn.role),
+              text: turn.content,
+            ),
+        ], params: GenerationParams(maxTokens: maxTokens, temp: temperature))
         // The non-empty content deltas, in order — llama.cpp's raw pieces,
         // before any caller decides how to render them.
         .textDeltas();
@@ -592,9 +610,11 @@ class Llm {
       final work = _bringUp(waitForDownload: waitForDownload);
       _preparing = work;
       inFlight = work;
-      unawaited(work.whenComplete(() {
-        if (identical(_preparing, work)) _preparing = null;
-      }));
+      unawaited(
+        work.whenComplete(() {
+          if (identical(_preparing, work)) _preparing = null;
+        }),
+      );
     }
     if (waitForDownload) {
       await inFlight;
@@ -618,7 +638,11 @@ class Llm {
         if (!await _ensureFile(file)) return;
       }
       _status = LlmStatus.loading;
-      await _runtime.load(file.path, contextSize: contextSize, threads: _threads);
+      await _runtime.load(
+        file.path,
+        contextSize: contextSize,
+        threads: _threads,
+      );
       _status = LlmStatus.ready;
     } on Object catch (e) {
       debugPrint('LLM: no model ($e)');
@@ -638,9 +662,11 @@ class Llm {
     if (running != null) return running;
     final work = _download(target, onProgress: onProgress);
     _fetching = work;
-    unawaited(work.whenComplete(() {
-      if (identical(_fetching, work)) _fetching = null;
-    }));
+    unawaited(
+      work.whenComplete(() {
+        if (identical(_fetching, work)) _fetching = null;
+      }),
+    );
     return work;
   }
 
@@ -658,7 +684,8 @@ class Llm {
     if (_disposed) return false;
     final part = File('${target.path}.part');
     _status = LlmStatus.downloading;
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 20);
     try {
       debugPrint('LLM: fetching ${model.name} (${model.megabytes} MB)');
       final request = await client.getUrl(Uri.parse(model.url));
@@ -698,12 +725,16 @@ class Llm {
         await sink.close();
         digest.close();
       }
-      final actual = digest.hashSync().bytes
+      final actual = digest
+          .hashSync()
+          .bytes
           .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
           .join();
       if (actual != model.sha256) {
-        debugPrint('LLM: ${model.name} failed its hash '
-            '($actual != ${model.sha256}) — discarded');
+        debugPrint(
+          'LLM: ${model.name} failed its hash '
+          '($actual != ${model.sha256}) — discarded',
+        );
         if (part.existsSync()) part.deleteSync();
         _status = LlmStatus.unavailable;
         return false;
@@ -730,8 +761,10 @@ class Llm {
         if (_status != LlmStatus.ready) return;
         await _runtime.unload();
         _status = LlmStatus.idle;
-        debugPrint('LLM: ${model.name} unloaded after idle '
-            '(${idleTimeout.inSeconds}s)');
+        debugPrint(
+          'LLM: ${model.name} unloaded after idle '
+          '(${idleTimeout.inSeconds}s)',
+        );
       }());
     });
   }

@@ -61,11 +61,16 @@ class SettingsTab extends StatefulWidget {
     this.mesh,
     this.services,
     this.brainKey,
+    this.bestModelsFirst = false,
   });
 
   /// Marks the Brain section so the chat's "choose a model" link can scroll the
   /// model list into view.
   final GlobalKey? brainKey;
+
+  /// Orders the model list with the best runnable models on top. Used when the
+  /// chat's upgrade line opens the list; normal Settings keeps the plain order.
+  final bool bestModelsFirst;
 
   /// Everything the launch started, when there was a launch.
   ///
@@ -206,6 +211,13 @@ class _SettingsTabState extends State<SettingsTab> {
   /// taps one and waits for a download that is already there.
   Map<OnDeviceModelChoice, bool> _present = const <OnDeviceModelChoice, bool>{};
 
+  /// What this device can really run, decided before the list is drawn. Null
+  /// only while the probe is in flight.
+  Map<OnDeviceModelChoice, ModelFit>? _fits;
+
+  ModelFit get _selectedFit =>
+      _fits?[_choice.choice] ?? const ModelFit.runnable();
+
   /// The selection itself, shared with the brain — not a copy of it. A switch
   /// made here is what the next question loads.
   late final ModelChoice _choice = ModelChoice.instance;
@@ -290,7 +302,20 @@ class _SettingsTabState extends State<SettingsTab> {
   /// the picker is then about *that* file, which is what "select it, then
   /// download it" means.
   Future<void> _selectModel(OnDeviceModelChoice choice) async {
-    if (_downloading || choice == _choice.choice) return;
+    if (_downloading) return;
+    final ModelFit? fit = _fits?[choice];
+    if (fit != null && !fit.runnable) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(fit.tapMessage(choice.label)),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+      return;
+    }
+    if (choice == _choice.choice) return;
     await _choice.select(choice);
     if (!mounted) return;
     await _refreshBrain();
@@ -327,7 +352,8 @@ class _SettingsTabState extends State<SettingsTab> {
     // The tab was just opened again: re-read the brain, so the rows describe
     // the moment the user is looking at them rather than the moment the app
     // started. The number is a signal and never a value.
-    if (oldWidget.refreshEpoch != widget.refreshEpoch) {
+    if (oldWidget.refreshEpoch != widget.refreshEpoch ||
+        oldWidget.bestModelsFirst != widget.bestModelsFirst) {
       unawaited(_refreshBrain());
       unawaited(_refreshVision());
     }
@@ -417,6 +443,22 @@ class _SettingsTabState extends State<SettingsTab> {
     // the row would otherwise describe the default model for a frame and then
     // change under the user.
     await _choice.ensureLoaded();
+    DeviceResources resources;
+    try {
+      resources = await DeviceResources.probe();
+    } on Object catch (error) {
+      debugPrint('DEVICE: could not probe model fit ($error)');
+      resources = DeviceResources(
+        platform: DeviceCapabilities.current.platform,
+        totalRamBytes: DeviceCapabilities.current.ramBytes,
+      );
+    }
+    final Map<OnDeviceModelChoice, ModelFit> fits = modelFitsFor(resources);
+    // The fit is decided and painted before the file checks: the greyed list
+    // must not wait on a filesystem call that may be slow — or, on a test
+    // channel with no answer, never return.
+    if (!mounted) return;
+    setState(() => _fits = fits);
     final Map<OnDeviceModelChoice, bool> present =
         <OnDeviceModelChoice, bool>{};
     for (final OnDeviceModelChoice choice in OnDeviceModelChoice.values) {
@@ -812,8 +854,7 @@ class _SettingsTabState extends State<SettingsTab> {
                 ),
                 // The whole row is the control, as it is for every other
                 // switch on this screen.
-                onTap: () =>
-                    unawaited(AdvancedMode.instance.setEnabled(!on)),
+                onTap: () => unawaited(AdvancedMode.instance.setEnabled(!on)),
               );
             },
           ),
@@ -955,73 +996,88 @@ class _SettingsTabState extends State<SettingsTab> {
               title: 'On-device model',
               subtitle: kNoOnDeviceAiText,
               leading: NexusIconTile(Icons.memory_outlined),
+            ),
+          if (_fits == null)
+            const NexusRow(
+              title: 'On-device models',
+              subtitle: 'Checking what this device can run…',
+              leading: NexusIconTile(Icons.memory_outlined),
             )
           else ...<Widget>[
             // The picker: one row per model, the selected one ticked and the
-            // downloaded ones saying so. Two rather than one because the small
-            // model is not the right model for every job — it is quick, and it
-            // drops formatting rules like the action JSON, which is a trade the
-            // user is allowed to make either way.
-            //
-            // Selecting a model that is not on the disk is not an error and not
-            // a download: it makes the row below the picker a Download row for
-            // *that* model, which is the order the two decisions are made in.
-            for (final OnDeviceModelChoice choice in OnDeviceModelChoice.values)
+            // downloaded ones saying so. The fit was decided before this list
+            // was drawn; a model this device cannot hold is greyed with the
+            // reason under its name and a tap explains instead of picking it.
+            for (final OnDeviceModelChoice choice
+                in widget.bestModelsFirst
+                    ? modelsBestFirst(_fits!)
+                    : OnDeviceModelChoice.values)
               _ModelChoiceRow(
                 choice: choice,
                 selected: choice == _choice.choice,
                 present: _present[choice] ?? false,
+                fit: _fits![choice] ?? const ModelFit.runnable(),
                 onTap: () => unawaited(_selectModel(choice)),
               ),
-            if (_downloading)
-              _BrainProgress(
-                progress: _downloadProgress,
-                label: _selectedModel.label,
-                megabytes: _selectedModel.model.megabytes,
-              )
-            else if (_modelPresent)
-              NexusRow(
-                title: 'On-device model',
-                subtitle:
-                    '${_selectedModel.label} — ${_megabytes(_modelBytes)} MB '
-                    'on this device',
-                leading: const NexusIconTile(Icons.download_done_rounded),
-                trailing: Text('Downloaded', style: NexusType.rowMeta(c)),
-              )
-            else
-              NexusRow(
-                title: 'Download model',
-                subtitle:
-                    '${_selectedModel.label} — '
-                    '${_selectedModel.model.megabytes} MB. Runs here, no '
-                    'network, no account',
-                leading: const NexusIconTile(Icons.download_rounded),
-                trailing: const NexusChevron(),
-                onTap: _downloadModel,
-              ),
-            if (_modelPresent && !_downloading)
-              NexusRow(
-                title: 'Delete model',
-                subtitle:
-                    'Frees ${_megabytes(_modelBytes)} MB. Answers come from your '
-                    'PC instead',
-                leading: const NexusIconTile(Icons.delete_outline_rounded),
-                trailing: const NexusChevron(),
-                // Red, and it asks first: this is the one row on the screen
-                // that destroys something the user waited 470 MB for.
-                dangerTitle: true,
-                onTap: _confirmDeleteModel,
-              ),
-            if (_brainError != null)
-              NexusRow(
-                title: 'Download failed',
-                subtitle: _brainError,
-                leading: const NexusIconTile(Icons.warning_amber_rounded),
-                // The row that reports a failure is also the retry: there is
-                // nothing else to press, and making the user find the download
-                // row again after an error is a second failure.
-                onTap: _downloadModel,
-              ),
+            if (_onDeviceSupported) ...<Widget>[
+              if (_downloading)
+                _BrainProgress(
+                  progress: _downloadProgress,
+                  label: _selectedModel.label,
+                  megabytes: _selectedModel.model.megabytes,
+                )
+              else if (!_selectedFit.runnable)
+                NexusRow(
+                  title: 'On-device model',
+                  subtitle:
+                      '${_selectedModel.label} — '
+                      '${_selectedFit.reason ?? 'cannot run on this device'}',
+                  leading: const NexusIconTile(Icons.memory_outlined),
+                )
+              else if (_modelPresent)
+                NexusRow(
+                  title: 'On-device model',
+                  subtitle:
+                      '${_selectedModel.label} — ${_megabytes(_modelBytes)} MB '
+                      'on this device',
+                  leading: const NexusIconTile(Icons.download_done_rounded),
+                  trailing: Text('Downloaded', style: NexusType.rowMeta(c)),
+                )
+              else
+                NexusRow(
+                  title: 'Download model',
+                  subtitle:
+                      '${_selectedModel.label} — '
+                      '${_selectedModel.model.megabytes} MB. Runs here, no '
+                      'network, no account',
+                  leading: const NexusIconTile(Icons.download_rounded),
+                  trailing: const NexusChevron(),
+                  onTap: _downloadModel,
+                ),
+              if (_modelPresent && !_downloading)
+                NexusRow(
+                  title: 'Delete model',
+                  subtitle:
+                      'Frees ${_megabytes(_modelBytes)} MB. Answers come from '
+                      'your PC instead',
+                  leading: const NexusIconTile(Icons.delete_outline_rounded),
+                  trailing: const NexusChevron(),
+                  // Red, and it asks first: this is the one row on the screen
+                  // that destroys something the user waited 470 MB for.
+                  dangerTitle: true,
+                  onTap: _confirmDeleteModel,
+                ),
+              if (_brainError != null)
+                NexusRow(
+                  title: 'Download failed',
+                  subtitle: _brainError,
+                  leading: const NexusIconTile(Icons.warning_amber_rounded),
+                  // The row that reports a failure is also the retry: there is
+                  // nothing else to press, and making the user find the download
+                  // row again after an error is a second failure.
+                  onTap: _downloadModel,
+                ),
+            ],
           ],
           // The eyes. Two models, because one size did not fit: SmolVLM is
           // 545 MB and runs on this class of phone; Moondream2 describes better
@@ -1256,6 +1312,7 @@ class _ModelChoiceRow extends StatelessWidget {
     required this.choice,
     required this.selected,
     required this.present,
+    required this.fit,
     required this.onTap,
   });
 
@@ -1266,24 +1323,41 @@ class _ModelChoiceRow extends StatelessWidget {
   /// selection: a model that has not been downloaded yet can still be chosen.
   final bool present;
 
+  /// Whether this device can run the model. Blocked rows are greyed, carry the
+  /// reason under the name, and still answer a tap with one short line.
+  final ModelFit fit;
+
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
     final int megabytes = choice.weights.megabytes;
-    return NexusRow(
-      title: choice.label,
-      subtitle: present
-          ? 'Installed · $megabytes MB\n${choice.blurb}'
-          : 'Not installed · $megabytes MB\n${choice.blurb}',
-      leading: NexusIconTile(
-        selected ? Icons.memory_rounded : Icons.memory_outlined,
+    final bool blocked = !fit.runnable;
+    final String memoryLine =
+        '${present ? 'Installed' : 'Not installed'} · $megabytes MB';
+    final String subtitle = blocked
+        ? '${fit.reason ?? kModelNotSupportedReason}\n$memoryLine'
+        : '$memoryLine\n${choice.blurb}';
+    return Opacity(
+      key: ValueKey<String>('nexus-model-row-${choice.id}'),
+      opacity: blocked ? 0.45 : 1,
+      child: NexusRow(
+        title: choice.label,
+        subtitle: subtitle,
+        semanticLabel: blocked
+            ? '${choice.label}. ${fit.reason}. Cannot be picked.'
+            : null,
+        leading: NexusIconTile(
+          selected ? Icons.memory_rounded : Icons.memory_outlined,
+        ),
+        trailing: blocked
+            ? Icon(Icons.lock_outline_rounded, size: 18, color: c.textMuted)
+            : selected
+            ? Icon(Icons.check_circle, size: 20, color: c.accent)
+            : const NexusChevron(),
+        onTap: onTap,
       ),
-      trailing: selected
-          ? Icon(Icons.check_circle, size: 20, color: c.accent)
-          : const NexusChevron(),
-      onTap: onTap,
     );
   }
 }

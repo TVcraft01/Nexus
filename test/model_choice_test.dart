@@ -43,13 +43,16 @@ void main() {
     if (dir.existsSync()) dir.deleteSync(recursive: true);
   });
 
-  File fileFor(OnDeviceModelChoice choice) => File('${dir.path}/${choice.fileName}');
+  File fileFor(OnDeviceModelChoice choice) =>
+      File('${dir.path}/${choice.fileName}');
 
   group('the two choices', () {
-    test('are the two models the app offers, with their sizes and files', () {
+    test('are the models the app offers, with their sizes and files', () {
       expect(OnDeviceModelChoice.values, <OnDeviceModelChoice>[
         OnDeviceModelChoice.qwen,
         OnDeviceModelChoice.llama,
+        OnDeviceModelChoice.qwen15,
+        OnDeviceModelChoice.gemma,
       ]);
 
       // The first model keeps the file name every installed phone already has:
@@ -71,6 +74,17 @@ void main() {
       // 770 MiB of weights, against 469 MiB — the numbers the picker shows.
       expect(OnDeviceModelChoice.llama.megabytes, 771);
       expect(OnDeviceModelChoice.qwen.megabytes, 469);
+      expect(
+        OnDeviceModelChoice.qwen15.weights,
+        same(kDesktopModel),
+        reason: 'the desktop Qwen keeps its existing pinned file',
+      );
+      expect(OnDeviceModelChoice.gemma.weights, same(kGemmaModel));
+      expect(
+        OnDeviceModelChoice.gemma.megabytes,
+        greaterThan(OnDeviceModelChoice.qwen15.megabytes),
+      );
+      expect(OnDeviceModelChoice.gemma.fileName, 'gemma-2-2b-it-q4_k_m.gguf');
     });
 
     test('the llama weights are a pinned, hashed download', () {
@@ -84,6 +98,29 @@ void main() {
       );
       expect(llama.sha256, hasLength(64));
       expect(llama.bytes, 807694368);
+    });
+
+    test('the bigger Qwen and Gemma weights are pinned, hashed downloads', () {
+      for (final LlmModel model in <LlmModel>[kDesktopModel, kGemmaModel]) {
+        expect(model.url, startsWith('https://huggingface.co/'));
+        expect(model.url, contains('/resolve/'));
+        expect(model.url, endsWith('.gguf'));
+        expect(model.sha256, hasLength(64));
+        expect(model.bytes, greaterThan(kLlamaModel.bytes));
+      }
+      expect(
+        kDesktopModel.url,
+        contains('/resolve/91cad51170dc346986eccefdc2dd33a9da36ead9/'),
+      );
+      expect(
+        kGemmaModel.url,
+        contains('/resolve/855f67caed130e1befc571b52bd181be2e858883/'),
+      );
+      expect(kGemmaModel.bytes, 1708582752);
+      expect(
+        kGemmaModel.sha256,
+        'e0aee85060f168f0f2d8473d7ea41ce2f3230c1bc1374847505ea599288a7787',
+      );
     });
 
     test('a stored id reads back as its choice, and junk reads as none', () {
@@ -112,36 +149,42 @@ void main() {
       expect(
         second.choice,
         OnDeviceModelChoice.qwen,
-        reason: 'nothing is read until ensureLoaded, so the default is the '
+        reason:
+            'nothing is read until ensureLoaded, so the default is the '
             'answer before the preference has landed',
       );
       await second.ensureLoaded();
       expect(second.choice, OnDeviceModelChoice.llama);
     });
 
-    test('a preference this build does not know leaves the default alone', () async {
-      final ModelChoice choice = ModelChoice(
-        store: MemoryModelChoiceStore('some-other-model'),
-      );
-      await choice.ensureLoaded();
-      expect(choice.choice, OnDeviceModelChoice.qwen);
-    });
+    test(
+      'a preference this build does not know leaves the default alone',
+      () async {
+        final ModelChoice choice = ModelChoice(
+          store: MemoryModelChoiceStore('some-other-model'),
+        );
+        await choice.ensureLoaded();
+        expect(choice.choice, OnDeviceModelChoice.qwen);
+      },
+    );
 
-    test('tells its listeners once per real change, and not at all for a no-op',
-        () async {
-      final ModelChoice choice = ModelChoice(store: MemoryModelChoiceStore());
-      int notified = 0;
-      choice.addListener(() => notified++);
+    test(
+      'tells its listeners once per real change, and not at all for a no-op',
+      () async {
+        final ModelChoice choice = ModelChoice(store: MemoryModelChoiceStore());
+        int notified = 0;
+        choice.addListener(() => notified++);
 
-      await choice.select(OnDeviceModelChoice.qwen);
-      expect(notified, 0, reason: 'already selected');
+        await choice.select(OnDeviceModelChoice.qwen);
+        expect(notified, 0, reason: 'already selected');
 
-      await choice.select(OnDeviceModelChoice.llama);
-      expect(notified, 1);
+        await choice.select(OnDeviceModelChoice.llama);
+        expect(notified, 1);
 
-      await choice.select(OnDeviceModelChoice.llama);
-      expect(notified, 1);
-    });
+        await choice.select(OnDeviceModelChoice.llama);
+        expect(notified, 1);
+      },
+    );
   });
 
   group('the file each choice owns', () {
@@ -149,10 +192,8 @@ void main() {
       final OnDeviceModel llama = OnDeviceModel(
         choice: OnDeviceModelChoice.llama,
         directory: () async => dir,
-        engine: () => _FakeDownloader(
-          model: OnDeviceModelChoice.llama.weights,
-          dir: dir,
-        ),
+        engine: () =>
+            _FakeDownloader(model: OnDeviceModelChoice.llama.weights, dir: dir),
       );
 
       expect(await llama.isPresent(), isFalse);
@@ -187,52 +228,57 @@ void main() {
 
       final OnDeviceModel model = OnDeviceModel(directory: () async => dir);
       expect(model.choice, OnDeviceModelChoice.qwen);
-      expect(await model.file(), isA<File>().having(
-        (File f) => f.path,
-        'path',
-        endsWith('/model.gguf'),
-      ));
+      expect(
+        await model.file(),
+        isA<File>().having((File f) => f.path, 'path', endsWith('/model.gguf')),
+      );
 
       await choice.select(OnDeviceModelChoice.llama);
       expect(model.choice, OnDeviceModelChoice.llama);
-      expect(await model.file(), isA<File>().having(
-        (File f) => f.path,
-        'path',
-        endsWith('/llama-3.2-1b-instruct-q4_k_m.gguf'),
-      ));
+      expect(
+        await model.file(),
+        isA<File>().having(
+          (File f) => f.path,
+          'path',
+          endsWith('/llama-3.2-1b-instruct-q4_k_m.gguf'),
+        ),
+      );
       expect(model.label, 'Llama 3.2 1B');
     });
   });
 
   group('the brain follows the selection', () {
-    test('a service built for the default model looks for the selected file',
-        () async {
-      final ModelChoice choice = ModelChoice(store: MemoryModelChoiceStore());
-      ModelChoice.override = () => choice;
-      addTearDown(() {
-        ModelChoice.override = null;
-        ModelChoice.debugReset();
-      });
+    test(
+      'a service built for the default model looks for the selected file',
+      () async {
+        final ModelChoice choice = ModelChoice(store: MemoryModelChoiceStore());
+        ModelChoice.override = () => choice;
+        addTearDown(() {
+          ModelChoice.override = null;
+          ModelChoice.debugReset();
+        });
 
-      // Only the 1B is on the disk.
-      File('${dir.path}/llama-3.2-1b-instruct-q4_k_m.gguf')
-          .writeAsBytesSync(<int>[1, 2, 3]);
+        // Only the 1B is on the disk.
+        File('${dir.path}/llama-3.2-1b-instruct-q4_k_m.gguf')
+            .writeAsBytesSync(<int>[1, 2, 3]);
 
-      final OnDeviceAiService brain = OnDeviceAiService(
-        model: OnDeviceModel(directory: () async => dir),
-      );
+        final OnDeviceAiService brain = OnDeviceAiService(
+          model: OnDeviceModel(directory: () async => dir),
+        );
 
-      await choice.select(OnDeviceModelChoice.llama);
-      expect(
-        await brain.isModelPresent(),
-        isTrue,
-        reason: 'the service follows the picker, not the model it was built '
-            'with — otherwise a switch would need a restart',
-      );
+        await choice.select(OnDeviceModelChoice.llama);
+        expect(
+          await brain.isModelPresent(),
+          isTrue,
+          reason:
+              'the service follows the picker, not the model it was built '
+              'with — otherwise a switch would need a restart',
+        );
 
-      await choice.select(OnDeviceModelChoice.qwen);
-      expect(await brain.isModelPresent(), isFalse);
-    });
+        await choice.select(OnDeviceModelChoice.qwen);
+        expect(await brain.isModelPresent(), isFalse);
+      },
+    );
 
     test('an engine the caller supplied is the one that is released', () async {
       final ModelChoice choice = ModelChoice(store: MemoryModelChoiceStore());
