@@ -54,6 +54,12 @@ abstract final class AgentActions {
   static const alarmSet = 'alarm.set';
   static const alarmDismiss = 'alarm.dismiss';
 
+  /// The phone's sound mode (silent / normal) and Android's Do Not Disturb.
+  /// Kept as agent actions so the same native channel and gap sentences cover
+  /// them; neither exists on a desktop PC.
+  static const ringerSet = 'device.ringer';
+  static const dndSet = 'device.dnd';
+
   /// Opens the clock app on its alarms page — the companion to [alarmSet],
   /// for "show my alarms". Deliberately not [appOpen] with `clock`: opening
   /// the app is not opening the list the user asked to see.
