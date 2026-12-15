@@ -155,6 +155,15 @@ void main() {
       expect(fastPathAction('show my alarms')!.args['what'], 'alarms');
       expect(fastPathAction('open my timers')!.args['what'], 'timers');
       expect(fastPathAction('cancel the timer')!.action, 'cancel_timers');
+      for (final String phrase in <String>[
+        'cancel timer',
+        'stop the timer',
+        'stop my 5 min timer',
+        'stpo the timer',
+        'stop the 5 minute timer',
+      ]) {
+        expect(fastPathAction(phrase)?.action, 'cancel_timers', reason: phrase);
+      }
       expect(fastPathAction('stop my alarm')!.action, 'cancel_alarms');
     });
   });
@@ -234,8 +243,10 @@ void main() {
       expect(fastPathAction('open Spotify'), isNull);
       expect(fastPathAction('take a screenshot'), isNull);
       expect(fastPathAction('text mom'), isNull);
-      // …while the answers that need no phone still arrive.
+      // …while the answers that need no phone still arrive, and the PC's own
+      // in-app timer can be stopped by the fast path.
       expect(fastPathAction('tell me a joke')!.action, 'tell_joke');
+      expect(fastPathAction('stop the timer')!.action, 'cancel_timers');
       expect(fastPathReply("what's the weather?"), kNoWeatherText);
     });
 

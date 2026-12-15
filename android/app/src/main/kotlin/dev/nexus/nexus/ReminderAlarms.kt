@@ -103,15 +103,24 @@ class ReminderAlarms(private val activity: MainActivity) {
         }
     }
 
-    /// Cancels every timer alarm Nexus itself scheduled.
-    fun cancelTimers() {
-        try {
+    /// Cancels every timer alarm Nexus itself scheduled. Returns how many
+    /// alarms were really cancelled, so the caller can tell whether there was
+    /// a Nexus timer to stop.
+    fun cancelTimers(): Int {
+        return try {
             val prefs = activity.getSharedPreferences("nexus_timers", Context.MODE_PRIVATE)
             val ids = prefs.getStringSet("ids", emptySet()) ?: emptySet()
-            for (raw in ids) raw.toIntOrNull()?.let { cancel(it) }
+            var count = 0
+            for (raw in ids) {
+                val id = raw.toIntOrNull() ?: continue
+                cancel(id)
+                count++
+            }
             prefs.edit().remove("ids").apply()
+            count
         } catch (e: Exception) {
             Log.w(TAG, "timer cancel failed: ${e.message}")
+            0
         }
     }
 

@@ -74,6 +74,42 @@ void main() {
     });
   });
 
+  group('timer stop phrasings and typos', () {
+    const List<String> phrases = <String>[
+      'stop the timer',
+      'cancel timer',
+      'cancel the timer',
+      'stop my 5 min timer',
+      'stop the 5-minute timer',
+      'stpo the timer',
+      'turn off the timer',
+      'turn the timer off',
+      'clear all timers',
+    ];
+    for (final String phrase in phrases) {
+      test('"$phrase" -> timer.cancel', () {
+        final JevRuleMatch? match = engine.match(phrase, now: now);
+        expect(match, isNotNull, reason: phrase);
+        expect(match!.intent, 'timer.cancel', reason: phrase);
+      });
+    }
+
+    test('timer.cancel carries all vs next scope', () {
+      expect(
+        engine.match('stop the timer', now: now)!.slots.scope,
+        'next',
+      );
+      expect(
+        engine.match('stop my 5 min timer', now: now)!.slots.scope,
+        'next',
+      );
+      expect(
+        engine.match('cancel all timers', now: now)!.slots.scope,
+        'all',
+      );
+    });
+  });
+
   group('fault 1: alarm forms parse', () {
     const Map<String, (int, int)> clocks = <String, (int, int)>{
       'set an alarm for 7': (7, 0),
@@ -206,6 +242,29 @@ void main() {
       );
       expect(alarms, contains('fun scheduleTimer('));
       expect(alarms, contains('fun cancelTimers()'));
+    });
+
+    test('timer stop uses the Clock action and verifies removal before ok',
+        () {
+      final String manifest = File(
+        'android/app/src/main/AndroidManifest.xml',
+      ).readAsStringSync();
+      final String listener = File(
+        'android/app/src/main/kotlin/dev/nexus/nexus/ClockTimerListener.kt',
+      ).readAsStringSync();
+      expect(listener, contains('class ClockTimerListener : NotificationListenerService()'));
+      expect(listener, contains('action.actionIntent.send()'));
+      expect(listener, contains('activeNotifications?.any { it.key == key }'));
+      expect(listener, contains('if (!stillThere)'));
+      expect(mainActivity, contains('ClockTimerListener.stopClockTimers'));
+      expect(mainActivity, contains('ClockTimerListener.hasAccess'));
+      expect(mainActivity, contains('ACTION_NOTIFICATION_LISTENER_SETTINGS'));
+      expect(mainActivity, contains('I need Notification access to stop the timer'));
+      expect(mainActivity, contains('"ok" to true'));
+      expect(mainActivity, contains('"ok" to false'));
+      expect(manifest, contains('android.permission.BIND_NOTIFICATION_LISTENER_SERVICE'));
+      expect(manifest, contains('.ClockTimerListener'));
+      expect(manifest, contains('android.intent.action.SHOW_TIMERS'));
     });
 
     test('settings fallback and missing brightness access are not successes',

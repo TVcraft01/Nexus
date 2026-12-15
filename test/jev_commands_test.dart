@@ -16,11 +16,12 @@ import 'package:nexus/core/system_actions.dart';
 class _FakeBackend implements DeviceActionBackend {
   final List<(String, Map<String, dynamic>)> calls = [];
   String reply;
-  _FakeBackend({this.reply = 'Done.'});
+  bool ok;
+  _FakeBackend({this.reply = 'Done.', this.ok = true});
   @override
   Future<ActionResult> run(String action, Map<String, dynamic> args) async {
     calls.add((action, args));
-    return ActionResult(true, reply);
+    return ActionResult(ok, reply);
   }
 
   @override
@@ -171,6 +172,62 @@ void main() {
         clock: () => now,
       ).execute(SystemActionCall('timer_status'));
       expect(empty.message, 'No timer is running.');
+    });
+
+    test('timer stop phrasings route to cancel_timers with scope', () {
+      for (final String phrase in <String>[
+        'stop the timer',
+        'cancel timer',
+        'stop my 5 min timer',
+        'stpo the timer',
+      ]) {
+        expect(
+          actionFor(phrase).call.action,
+          'cancel_timers',
+          reason: phrase,
+        );
+      }
+      expect(actionFor('stop the timer').call.args['scope'], 'next');
+      expect(actionFor('cancel all timers').call.args['scope'], 'all');
+    });
+
+    test('a refused timer stop does not tick and keeps the timer listed',
+        () async {
+      final _FakeBackend backend = _FakeBackend(reply: 'Timer set.');
+      await runCall(actionFor('set a timer for 10 minutes').call, backend);
+      backend
+        ..ok = false
+        ..reply = 'The Clock timer is still running.';
+      final cancel = await runCall(
+        actionFor('stop the timer').call,
+        backend,
+      );
+      expect(cancel.ok, isFalse);
+      expect(cancel.message, 'The Clock timer is still running.');
+      expect(backend.calls.last.$1, AgentActions.timerCancel);
+      expect(backend.calls.last.$2['scope'], 'next');
+      final status = await DeviceSystemActions(
+        backend: backend,
+        clock: () => now,
+      ).execute(SystemActionCall('timer_status'));
+      expect(status.message, '10 minutes left.');
+    });
+
+    test('a verified timer stop ticks and clears the tracked timer', () async {
+      final _FakeBackend backend = _FakeBackend(reply: 'Timer set.');
+      await runCall(actionFor('set a timer for 10 minutes').call, backend);
+      backend.reply = 'Timer stopped.';
+      final cancel = await runCall(
+        actionFor('stop my 5 min timer').call,
+        backend,
+      );
+      expect(cancel.ok, isTrue);
+      expect(cancel.message, 'Timer stopped.');
+      final status = await DeviceSystemActions(
+        backend: backend,
+        clock: () => now,
+      ).execute(SystemActionCall('timer_status'));
+      expect(status.message, 'No timer is running.');
     });
 
     test('timer status reports seconds and multiple timers', () async {
@@ -423,6 +480,20 @@ void main() {
       expect(missing.ok, isFalse);
       expect(missing.message, contains('definitely-not-here'));
       expect(commands, isNotEmpty);
+
+      // In-app PC timer: stop the real Dart timer and tick only when one ran.
+      final timer = await backend.run(AgentActions.timerSet, {'seconds': 300});
+      expect(timer.ok, isTrue);
+      final stopped = await backend.run(AgentActions.timerCancel, {
+        'scope': 'all',
+      });
+      expect(stopped.ok, isTrue);
+      expect(stopped.message, 'Timer cancelled.');
+      final again = await backend.run(AgentActions.timerCancel, {
+        'scope': 'all',
+      });
+      expect(again.ok, isFalse);
+      expect(again.message, 'There is no timer running.');
     });
 
     test('ringer and DND answer with the shared gap sentence on Linux',

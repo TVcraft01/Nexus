@@ -1422,22 +1422,15 @@ class CommandInterpreter {
         const ParsedCommand(action: AgentActions.timerStatus, target: 'local'),
       );
     }
-    if (_oneOf(norm, const [
-      'cancel the timer',
-      'cancel timer',
-      'cancel my timer',
-      'stop the timer',
-      'stop timer',
-      'stop my timer',
-      'end the timer',
-      'end my timer',
-      'end timer',
-      'abort timer',
-      'delete the timer',
-      'arrete le minuteur',
-      'stop le minuteur',
-      'annule le minuteur',
-    ])) {
+    final stopTimer = RegExp(
+      r'^(?:stop|stpo|stp|sopp|cancel|canel|cancle|clear|end|delete|remove|dismiss|kill|turn off|switch off|shut off)\s+'
+      r'(?:(?:all|my|the|this|that|a)\s+)*'
+      r'(?:\d+\s*[- ]?\s*(?:hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\s+)?'
+      r'(?:timer|timers|countdown|countdowns|minuteur|minuteurs)'
+      r'(?:\s+(?:for\s+)?\d+\s*[- ]?\s*(?:hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s))?$'
+      r'|^(?:turn|switch|shut)\s+(?:the\s+|my\s+)?(?:timer|countdown|minuteur)\s+off$',
+    );
+    if (stopTimer.hasMatch(norm)) {
       return InterpretResult.matched(
         const ParsedCommand(action: AgentActions.timerCancel, target: 'local'),
       );

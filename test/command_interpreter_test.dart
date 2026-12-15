@@ -1161,8 +1161,21 @@ void main() {
       // …while real close/timer phrases stay untouched.
       expect(interpreter.interpret('close spotify').command!.action,
           AgentActions.appClose);
-      expect(interpreter.interpret('stop the timer').command!.action,
-          AgentActions.timerCancel);
+      for (final phrase in [
+        'stop the timer',
+        'cancel timer',
+        'cancel the timer',
+        'stop my 5 min timer',
+        'stop the 5-minute timer',
+        'stpo the timer',
+        'turn off the timer',
+        'turn the timer off',
+        'cancel all timers',
+        'stop the timer for 5 minutes',
+      ]) {
+        expect(interpreter.interpret(phrase).command?.action,
+            AgentActions.timerCancel, reason: phrase);
+      }
       expect(interpreter.interpret('stop the alarm').command!.action,
           AgentActions.alarmDismiss);
       // Volume asymmetry: "turn volume down" works like "volume up".

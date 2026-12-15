@@ -10,6 +10,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus/core/agent_contract.dart';
 import 'package:nexus/core/device_actions.dart';
+import 'package:nexus/core/jev/jev_timers.dart';
 import 'package:nexus/core/system_actions.dart';
 
 /// The phone, as these tests see it: what was asked of it, and what it answers.
@@ -504,6 +505,7 @@ void main() {
 
       await run(const SystemActionCall('cancel_timers'));
       expect(phone.calls.last.$1, AgentActions.timerCancel);
+      expect(phone.calls.last.$2, <String, dynamic>{'scope': 'all'});
 
       await run(
         const SystemActionCall('show_alarms', <String, Object?>{
@@ -512,6 +514,58 @@ void main() {
       );
       expect(phone.calls.last.$1, AgentActions.alarmShow);
       expect(phone.calls.last.$2, <String, dynamic>{'what': 'timers'});
+    });
+
+    test('a refused timer stop returns no tick and keeps the timer tracked',
+        () async {
+      final _Recorder phone = _Recorder();
+      final DateTime base = DateTime(2026, 12, 15, 10, 0);
+      JevTimers.instance.clear();
+      JevTimers.instance.start(300, now: base);
+      phone.reply = const ActionResult(
+        false,
+        'The Clock timer is still running.',
+      );
+      final DeviceSystemActions actions = DeviceSystemActions(
+        backend: phone,
+        clock: () => base,
+      );
+      final SystemActionOutcome outcome = await actions.execute(
+        const SystemActionCall('cancel_timers', <String, Object?>{
+          'scope': 'next',
+        }),
+      );
+      expect(outcome.ok, isFalse);
+      expect(outcome.message, 'The Clock timer is still running.');
+      expect(phone.calls.last.$2, <String, dynamic>{'scope': 'next'});
+      final SystemActionOutcome status = await actions.execute(
+        const SystemActionCall('timer_status'),
+      );
+      expect(status.message, '5 minutes left.');
+      JevTimers.instance.clear();
+    });
+
+    test('a verified timer stop ticks and clears the tracked timer', () async {
+      final _Recorder phone = _Recorder();
+      final DateTime base = DateTime(2026, 12, 15, 10, 0);
+      JevTimers.instance.clear();
+      JevTimers.instance.start(300, now: base);
+      phone.reply = const ActionResult(true, 'Timer stopped.');
+      final DeviceSystemActions actions = DeviceSystemActions(
+        backend: phone,
+        clock: () => base,
+      );
+      final SystemActionOutcome outcome = await actions.execute(
+        const SystemActionCall('cancel_timers', <String, Object?>{
+          'scope': 'all',
+        }),
+      );
+      expect(outcome.ok, isTrue);
+      expect(outcome.message, 'Timer stopped.');
+      final SystemActionOutcome status = await actions.execute(
+        const SystemActionCall('timer_status'),
+      );
+      expect(status.message, 'No timer is running.');
     });
 
     test('a joke is answered here, without troubling the phone', () async {

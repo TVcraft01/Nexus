@@ -58,6 +58,7 @@
              alongside its own alarm when a timer is set. -->
         <intent><action android:name="android.intent.action.SET_TIMER"/></intent>
         <intent><action android:name="android.intent.action.DISMISS_TIMER"/></intent>
+        <intent><action android:name="android.intent.action.SHOW_TIMERS"/></intent>
     </queries>
     <!-- The three android:icon lines in this file — this one and the two
          activity aliases below — are rewritten wholesale by
@@ -187,6 +188,18 @@
         <receiver
             android:name=".ReminderReceiver"
             android:exported="false"/>
+        <!-- Lets Nexus press the Clock app timer's own Cancel button and check
+             that its notification disappears. The user turns on Notification
+             access in Android settings; without it Nexus asks and never ticks. -->
+        <service
+            android:name=".ClockTimerListener"
+            android:label="Nexus timer control"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService"/>
+            </intent-filter>
+        </service>
         <receiver
             android:name=".LocationFenceReceiver"
             android:exported="false"/>

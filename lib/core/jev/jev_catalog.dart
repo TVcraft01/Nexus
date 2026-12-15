@@ -184,19 +184,21 @@ const List<JevCommand> kJevCommands = <JevCommand>[
     examples: <String>[
       'cancel my timers',
       'cancel the timer',
-      'stop my timer',
+      'stop my 5 min timer',
+      'stpo the timer',
       'clear all timers',
     ],
     patterns: <String>[
-      r'^(?:cancel|clear|stop|end|delete|remove|turn off)\s+(?:all\s+)?(?:my\s+|the\s+)?timers?$',
+      r'^(?:stop|stpo|stp|sopp|cancel|canel|cancle|clear|end|delete|remove|dismiss|kill|turn off|switch off|shut off)\s+(?:(?:all|my|the|this|that|a)\s+)*(?:\d+\s*(?:hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\s+)?(?:timer|timers|countdown|countdowns|minuteur|minuteurs)(?:\s+(?:for\s+)?\d+\s*(?:hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s))?$',
+      r'^(?:turn|switch|shut)\s+(?:the\s+|my\s+)?(?:timer|countdown|minuteur)\s+off$',
       r'^(?:cancel|stop|clear)\s+all\s+timers$',
     ],
     reply: 'Timers cancelled.',
     permission:
-        'None for timers Nexus tracks. Android does not let an app stop a timer running in the Clock app; Nexus says so in one sentence.',
+        'Android Notification access, so Nexus can use the Clock app timer notification\'s own Cancel button and confirm the timer disappeared. On a Linux PC, none.',
     platforms: <JevPlatform>{JevPlatform.android, JevPlatform.linux},
     limits:
-        'A timer that is still running in the Android Clock app can only be stopped there.',
+        'On Android, stopping a running Clock timer needs Notification access for Nexus. Without it Nexus opens the switch and does not claim a stop.',
   ),
   JevCommand(
     id: 'timer.status',
