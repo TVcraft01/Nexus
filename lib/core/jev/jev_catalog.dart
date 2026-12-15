@@ -333,17 +333,18 @@ const List<JevCommand> kJevCommands = <JevCommand>[
     id: 'flashlight.on',
     title: 'Flashlight on',
     patternGroup:
-        '"turn on the flashlight", "turn the torch on", "flashlight on"',
+        '"turn on the flashlight", "turn the torch on", "flash on"',
     examples: <String>[
       'turn on the flashlight',
       'torch on',
+      'flash on',
       'switch the flashlight on',
     ],
     patterns: <String>[
-      r'^(?:turn|switch|put)\s+on\s+(?:the\s+|my\s+)?(?:flashlight|torch|light)$',
-      r'^(?:turn|switch)\s+(?:the\s+|my\s+)?(?:flashlight|torch|light)\s+on$',
-      r'^(?:flashlight|torch)\s+on$',
-      r'^(?:enable|start)\s+(?:the\s+|my\s+)?(?:flashlight|torch)$',
+      r'^(?:turn|switch|put)\s+on\s+(?:the\s+|my\s+)?(?:flashlight|torch|flash|light)$',
+      r'^(?:turn|switch)\s+(?:the\s+|my\s+)?(?:flashlight|torch|flash|light)\s+on$',
+      r'^(?:flashlight|torch|flash)\s+on$',
+      r'^(?:enable|start)\s+(?:the\s+|my\s+)?(?:flashlight|torch|flash)$',
     ],
     reply: 'Flashlight on.',
     permission: 'Android camera flash (no runtime prompt on most phones).',
@@ -354,17 +355,18 @@ const List<JevCommand> kJevCommands = <JevCommand>[
     id: 'flashlight.off',
     title: 'Flashlight off',
     patternGroup:
-        '"turn off the flashlight", "turn the torch off", "flashlight off"',
+        '"turn off the flashlight", "turn the torch off", "flash off"',
     examples: <String>[
       'turn off the flashlight',
       'torch off',
+      'flash off',
       'switch the flashlight off',
     ],
     patterns: <String>[
-      r'^(?:turn|switch|put)\s+off\s+(?:the\s+|my\s+)?(?:flashlight|torch|light)$',
-      r'^(?:turn|switch)\s+(?:the\s+|my\s+)?(?:flashlight|torch|light)\s+off$',
-      r'^(?:flashlight|torch)\s+off$',
-      r'^(?:disable|stop)\s+(?:the\s+|my\s+)?(?:flashlight|torch)$',
+      r'^(?:turn|switch|put)\s+off\s+(?:the\s+|my\s+)?(?:flashlight|torch|flash|light)$',
+      r'^(?:turn|switch)\s+(?:the\s+|my\s+)?(?:flashlight|torch|flash|light)\s+off$',
+      r'^(?:flashlight|torch|flash)\s+off$',
+      r'^(?:disable|stop)\s+(?:the\s+|my\s+)?(?:flashlight|torch|flash)$',
     ],
     reply: 'Flashlight off.',
     permission: 'Android camera flash.',
@@ -493,10 +495,10 @@ const List<JevCommand> kJevCommands = <JevCommand>[
     ],
     reply: 'Wi-Fi on.',
     permission:
-        'None on Android 9 and older; newer Android does not let apps switch Wi-Fi, so Nexus opens the Wi-Fi panel and says so. Linux uses NetworkManager (nmcli).',
+        'None on Android 9 and older; newer Android does not let apps switch Wi-Fi, so Nexus says it cannot and offers the Wi-Fi settings page. Linux uses NetworkManager (nmcli).',
     platforms: <JevPlatform>{JevPlatform.android, JevPlatform.linux},
     limits:
-        'Android 10 and newer block apps from switching Wi-Fi directly; Nexus says so in one sentence and opens the Wi-Fi panel.',
+        'Android 10 and newer block apps from switching Wi-Fi directly; Nexus says so and offers to open Wi-Fi settings, only opening it if you say yes.',
   ),
   JevCommand(
     id: 'wifi.off',
@@ -510,10 +512,10 @@ const List<JevCommand> kJevCommands = <JevCommand>[
     ],
     reply: 'Wi-Fi off.',
     permission:
-        'Newer Android does not let apps switch Wi-Fi, so Nexus opens the Wi-Fi panel and says so. Linux uses NetworkManager (nmcli).',
+        'Newer Android does not let apps switch Wi-Fi, so Nexus says it cannot and offers the Wi-Fi settings page. Linux uses NetworkManager (nmcli).',
     platforms: <JevPlatform>{JevPlatform.android, JevPlatform.linux},
     limits:
-        'Android 10 and newer block apps from switching Wi-Fi directly; Nexus says so in one sentence and opens the Wi-Fi panel.',
+        'Android 10 and newer block apps from switching Wi-Fi directly; Nexus says so and offers to open Wi-Fi settings, only opening it if you say yes.',
   ),
 
   // --- Bluetooth ---
@@ -534,10 +536,10 @@ const List<JevCommand> kJevCommands = <JevCommand>[
     ],
     reply: 'Bluetooth on.',
     permission:
-        'Android 11 and older Bluetooth permission; Android 12 and newer block apps from switching Bluetooth, so Nexus opens the settings panel and says so. Linux uses bluetoothctl.',
+        'Android 11 and older Bluetooth permission; Android 12 and newer block apps from switching Bluetooth, so Nexus says it cannot and offers Bluetooth settings. Linux uses bluetoothctl.',
     platforms: <JevPlatform>{JevPlatform.android, JevPlatform.linux},
     limits:
-        'Android 12 and newer block apps from switching Bluetooth directly; Nexus says so in one sentence and opens Bluetooth settings.',
+        'Android 12 and newer block apps from switching Bluetooth directly; Nexus says so and offers to open Bluetooth settings, only opening it if you say yes.',
   ),
   JevCommand(
     id: 'bluetooth.off',
@@ -556,10 +558,56 @@ const List<JevCommand> kJevCommands = <JevCommand>[
     ],
     reply: 'Bluetooth off.',
     permission:
-        'Newer Android does not let apps switch Bluetooth, so Nexus opens the settings panel and says so. Linux uses bluetoothctl.',
+        'Newer Android does not let apps switch Bluetooth, so Nexus says it cannot and offers Bluetooth settings. Linux uses bluetoothctl.',
     platforms: <JevPlatform>{JevPlatform.android, JevPlatform.linux},
     limits:
-        'Android 12 and newer block apps from switching Bluetooth directly; Nexus says so in one sentence and opens Bluetooth settings.',
+        'Android 12 and newer block apps from switching Bluetooth directly; Nexus says so and offers to open Bluetooth settings, only opening it if you say yes.',
+  ),
+
+  // --- Airplane mode ---
+  JevCommand(
+    id: 'airplane.on',
+    title: 'Airplane mode on',
+    patternGroup:
+        '"turn on airplane mode", "airplane mode on", "enable airplane mode"',
+    examples: <String>[
+      'turn on airplane mode',
+      'airplane mode on',
+      'enable airplane mode',
+    ],
+    patterns: <String>[
+      r'^(?:turn|switch|put|power)\s+(?:on\s+(?:the\s+|my\s+)?(?:airplane|flight)\s+mode|(?:the\s+|my\s+)?(?:airplane|flight)\s+mode\s+on|on\s+(?:airplane|flight)\s+mode)$',
+      r'^(?:airplane|flight)\s+mode\s+on$',
+      r'^(?:enable|start)\s+(?:the\s+|my\s+)?(?:airplane|flight)\s+mode$',
+    ],
+    reply: 'Airplane mode on.',
+    permission:
+        'Android 4.2 and newer block ordinary apps from switching airplane mode; Nexus says it cannot and offers the airplane mode settings page.',
+    platforms: <JevPlatform>{JevPlatform.android},
+    limits:
+        'Airplane mode is Android only; Nexus says it cannot change it and offers to open airplane mode settings, only opening it if you say yes.',
+  ),
+  JevCommand(
+    id: 'airplane.off',
+    title: 'Airplane mode off',
+    patternGroup:
+        '"turn off airplane mode", "airplane mode off", "disable airplane mode"',
+    examples: <String>[
+      'turn off airplane mode',
+      'airplane mode off',
+      'disable airplane mode',
+    ],
+    patterns: <String>[
+      r'^(?:turn|switch|put|power)\s+(?:off\s+(?:the\s+|my\s+)?(?:airplane|flight)\s+mode|(?:the\s+|my\s+)?(?:airplane|flight)\s+mode\s+off|off\s+(?:airplane|flight)\s+mode)$',
+      r'^(?:airplane|flight)\s+mode\s+off$',
+      r'^(?:disable|stop)\s+(?:the\s+|my\s+)?(?:airplane|flight)\s+mode$',
+    ],
+    reply: 'Airplane mode off.',
+    permission:
+        'Android 4.2 and newer block ordinary apps from switching airplane mode; Nexus says it cannot and offers the airplane mode settings page.',
+    platforms: <JevPlatform>{JevPlatform.android},
+    limits:
+        'Airplane mode is Android only; Nexus says it cannot change it and offers to open airplane mode settings, only opening it if you say yes.',
   ),
 
   // --- Ringer / silent ---
@@ -582,7 +630,7 @@ const List<JevCommand> kJevCommands = <JevCommand>[
     ],
     reply: 'Phone is silent.',
     permission:
-        'Android sound settings. Some phones block silent mode while Do Not Disturb is in charge; Nexus then says so and opens the sound settings.',
+        'Android sound settings. Some phones block silent mode while Do Not Disturb is in charge; Nexus then says so and offers sound settings, opening them only after a yes.',
     platforms: <JevPlatform>{JevPlatform.android},
     limits:
         'Desktop PCs have no phone ringer for Nexus to switch; Android only.',
@@ -605,7 +653,7 @@ const List<JevCommand> kJevCommands = <JevCommand>[
     ],
     reply: 'Ringer is on.',
     permission:
-        'Android sound settings. Some phones block the change through Do Not Disturb; Nexus then says so and opens the sound settings.',
+        'Android sound settings. Some phones block the change through Do Not Disturb; Nexus then says so and offers sound settings, opening them only after a yes.',
     platforms: <JevPlatform>{JevPlatform.android},
     limits:
         'Desktop PCs have no phone ringer for Nexus to switch; Android only.',
@@ -630,10 +678,10 @@ const List<JevCommand> kJevCommands = <JevCommand>[
     ],
     reply: 'Do Not Disturb is on.',
     permission:
-        'Android Do Not Disturb access (Settings › Notifications › Do Not Disturb access). Without it Nexus opens the access switch and says so.',
+        'Android Do Not Disturb access (Settings › Notifications › Do Not Disturb access). Without it Nexus says so and offers the access page, opening it only after a yes.',
     platforms: <JevPlatform>{JevPlatform.android},
     limits:
-        'Do Not Disturb access is Android only; without the grant Nexus opens the access switch and says so in one sentence.',
+        'Do Not Disturb access is Android only; without the grant Nexus says so and offers the access page, opening it only after a yes.',
   ),
   JevCommand(
     id: 'dnd.off',
@@ -653,10 +701,10 @@ const List<JevCommand> kJevCommands = <JevCommand>[
     ],
     reply: 'Do Not Disturb is off.',
     permission:
-        'Android Do Not Disturb access (Settings › Notifications › Do Not Disturb access). Without it Nexus opens the access switch and says so.',
+        'Android Do Not Disturb access (Settings › Notifications › Do Not Disturb access). Without it Nexus says so and offers the access page, opening it only after a yes.',
     platforms: <JevPlatform>{JevPlatform.android},
     limits:
-        'Do Not Disturb access is Android only; without the grant Nexus opens the access switch and says so in one sentence.',
+        'Do Not Disturb access is Android only; without the grant Nexus says so and offers the access page, opening it only after a yes.',
   ),
 
   // --- Brightness ---

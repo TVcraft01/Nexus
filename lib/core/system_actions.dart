@@ -141,6 +141,10 @@ SystemActionCall? _translate(String phrase) {
       return SystemActionCall('set_bluetooth', <String, Object?>{
         'state': state,
       });
+    case AgentActions.airplaneModeSet:
+      return SystemActionCall('set_airplane_mode', <String, Object?>{
+        'state': state == 'on' || state == 'off' ? state : 'toggle',
+      });
     case AgentActions.flashlightToggle:
       if (state == 'on' || state == 'off') {
         return SystemActionCall('set_flashlight', <String, Object?>{
@@ -791,6 +795,7 @@ class SystemActionOutcome {
     required this.ok,
     required this.message,
     required this.call,
+    this.offer,
   });
 
   /// True when the phone actually did it. A refusal — no flashlight on this
@@ -803,6 +808,10 @@ class SystemActionOutcome {
 
   /// The request this answers, so the bubble knows which action it was.
   final SystemActionCall call;
+
+  /// A settings page the phone can open if the user says yes next. Null when
+  /// no screen was offered; the shell never opens one without that yes.
+  final String? offer;
 
   @override
   String toString() => 'SystemActionOutcome($ok, $message)';
@@ -922,6 +931,7 @@ class DeviceSystemActions implements SystemActions {
         ok: result.ok,
         message: result.message,
         call: call,
+        offer: result.ok ? null : result.data?['offer']?.toString(),
       );
     }
     // A joke is the shell's as well, and for the reason the clock is: there is
@@ -964,6 +974,7 @@ class DeviceSystemActions implements SystemActions {
       }
       return SystemActionOutcome(
         ok: result.ok,
+        offer: result.ok ? null : result.data?['offer']?.toString(),
         // A success gets the shell's wording, because it is a fact the shell
         // knows — "Alarm set for 07:30" — while a failure keeps the phone's,
         // because only the phone knows why ("What app should I open?").
@@ -1096,6 +1107,16 @@ class DeviceSystemActions implements SystemActions {
         return (
           AgentActions.bluetoothToggle,
           <String, dynamic>{'mode': call.args['state']},
+        );
+      case 'set_airplane_mode':
+        return (
+          AgentActions.airplaneModeSet,
+          <String, dynamic>{'mode': call.args['state']},
+        );
+      case 'open_settings_page':
+        return (
+          AgentActions.openSettingsPage,
+          <String, dynamic>{'page': call.args['page']},
         );
       case 'set_volume':
         return (

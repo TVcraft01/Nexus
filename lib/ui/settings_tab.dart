@@ -60,7 +60,12 @@ class SettingsTab extends StatefulWidget {
     this.refreshEpoch = 0,
     this.mesh,
     this.services,
+    this.brainKey,
   });
+
+  /// Marks the Brain section so the chat's "choose a model" link can scroll the
+  /// model list into view.
+  final GlobalKey? brainKey;
 
   /// Everything the launch started, when there was a launch.
   ///
@@ -927,7 +932,7 @@ class _SettingsTabState extends State<SettingsTab> {
           // status is a value, not a switch: there is nothing to turn on — the
           // app asks the device and then the PC on its own — and the only
           // choice the user has is whether the 470 MB lives on this phone.
-          const NexusSectionLabel('Brain'),
+          NexusSectionLabel('Brain', key: widget.brainKey),
           NexusRow(
             title: 'AI status',
             subtitle: _aiLabel,
@@ -1270,8 +1275,8 @@ class _ModelChoiceRow extends StatelessWidget {
     return NexusRow(
       title: choice.label,
       subtitle: present
-          ? '$megabytes MB · on this device\n${choice.blurb}'
-          : '$megabytes MB · not downloaded\n${choice.blurb}',
+          ? 'Installed · $megabytes MB\n${choice.blurb}'
+          : 'Not installed · $megabytes MB\n${choice.blurb}',
       leading: NexusIconTile(
         selected ? Icons.memory_rounded : Icons.memory_outlined,
       ),
