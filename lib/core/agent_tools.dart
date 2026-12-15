@@ -28,6 +28,7 @@ import 'package:path_provider/path_provider.dart'
     show getApplicationDocumentsDirectory;
 
 import 'reminders.dart';
+import 'shop_kinds.dart';
 import 'storage_roots.dart';
 
 /// The three folders a person names by name, in the words they use.
@@ -122,11 +123,13 @@ class ToolCall {
   /// placeholder would have carried, made specific.
   String get runningLabel => switch (tool) {
     NexusTool.listLocalFiles => 'Looking in ${folder ?? 'your files'}…',
-    NexusTool.getFile => file.isEmpty ? 'Fetching your file…' : 'Fetching $file…',
+    NexusTool.getFile =>
+      file.isEmpty ? 'Fetching your file…' : 'Fetching $file…',
     NexusTool.setReminder => 'Setting your reminder…',
-    NexusTool.setLocationReminder => where.isEmpty
-        ? 'Setting your place reminder…'
-        : 'Setting a reminder for $where…',
+    NexusTool.setLocationReminder =>
+      where.isEmpty
+          ? 'Setting your place reminder…'
+          : 'Setting a reminder for $where…',
   };
 
   /// What to be reminded about: "take milk".
@@ -140,10 +143,28 @@ class ToolCall {
       (arguments['when'] ?? arguments['at'] ?? '').toString().trim();
 
   /// Where the place reminder should fire, in the model's own words:
-  /// "grocery store", "home", "Main St station". Resolved once
-  /// through OpenStreetMap; empty when the model named none.
+  /// "grocery store", "home", "Main St station"; empty when the model
+  /// named none.
   String get reminderWhere =>
       (arguments['where'] ?? arguments['place'] ?? '').toString().trim();
+
+  /// The place's own coordinates, when the model supplied them. Null when it
+  /// named only a place: location reminders never look anything up, so a name
+  /// alone cannot be fenced.
+  double? get reminderLat => _number(arguments['lat'] ?? arguments['latitude']);
+
+  double? get reminderLng =>
+      _number(arguments['lng'] ?? arguments['lon'] ?? arguments['longitude']);
+
+  static double? _number(Object? raw) {
+    if (raw is num) return raw.toDouble();
+    return double.tryParse(raw?.toString().trim() ?? '');
+  }
+
+  /// The kind of shop the model chose for a task, or null when it named none
+  /// (the reminder then picks one from the words).
+  ShopKind? get reminderShop =>
+      shopKindById((arguments['shop'] ?? arguments['kind'])?.toString());
 
   /// The place name, for the running card.
   String get where => reminderWhere;
@@ -216,7 +237,10 @@ ToolCall? _callIn(String rest) {
 /// a small model would copy verbatim — and with zero paired devices the
 /// get_file tool is not offered at all: a tool for a capability the user
 /// doesn't have is a lie the model hallucinates around.
-String toolSystemPrompt(String system, {List<String> pairedDevices = const []}) {
+String toolSystemPrompt(
+  String system, {
+  List<String> pairedDevices = const [],
+}) {
   final names = <String>[
     for (final raw in pairedDevices)
       if (raw.trim().isNotEmpty) raw.trim(),
@@ -224,14 +248,16 @@ String toolSystemPrompt(String system, {List<String> pairedDevices = const []}) 
   final getFileLine = names.isEmpty
       ? ''
       : '\n- get_file {"name": "report.pdf", "from": "${names.first}"} — fetches a file the user named from one of their paired devices. Your paired devices: ${names.join(', ')}. "from" may be left out.';
-  final fileCount = names.isEmpty ? 'one read-only tool' : 'two read-only tools';
+  final fileCount = names.isEmpty
+      ? 'one read-only tool'
+      : 'two read-only tools';
   return '''
 $system
 
 You can also run $fileCount on this device when the user asks, plus two reminder tools:
 - list_local_files {"dir": "Downloads"} — lists what is in one of the user's folders. "dir" is exactly one of: Downloads, Documents, Pictures.$getFileLine
 - set_reminder {"what": "take milk", "when": "18:00"} — sets a reminder that fires a notification at that time. "when" is a time today like "18:00" or "6pm", a relative time like "in 20 minutes" or "in 2 hours", or "tomorrow at 9".
-- set_location_reminder {"what": "take milk", "where": "grocery store"} — sets a reminder that fires a notification when the user arrives at that place. "where" is a place name, a landmark, or "home" or "work". Only call this when the ask names a PLACE; a time ("at 6pm") is set_reminder. If location reminders are off, do not call it — say they are off and where to turn them on.
+- set_location_reminder {"what": "buy milk", "shop": "supermarket"} — sets a reminder that rings when the user walks into a nearby shop of that kind. Use this for "remind me to buy milk" when no place is named: choose the kind of shop that sells it from supermarket, convenience, pharmacy, bakery, hardware, fuel, butcher, greengrocer, clothes, pet, florist, books, and say which kind you picked. Add "where", "lat" and "lng" only when the user names a place and gives its coordinates. A time ("at 6pm") is set_reminder, not this. If location reminders are off, do not call it — say they are off and where to turn them on.
 
 To run one, reply with exactly one line and nothing else:
 TOOL:<name> {"arg": "value"}
@@ -242,8 +268,11 @@ TOOL:list_local_files {"dir": "Downloads"}
 For example, the user asks "remind me to take milk at 6pm" — reply exactly:
 TOOL:set_reminder {"what": "take milk", "when": "18:00"}
 
-For example, the user asks "remind me to buy milk when I get to the grocery store" — reply exactly:
-TOOL:set_location_reminder {"what": "buy milk", "where": "grocery store"}
+For example, the user asks "remind me to buy milk" — reply exactly:
+TOOL:set_location_reminder {"what": "buy milk", "shop": "supermarket"}
+
+For example, the user asks "remind me to buy milk when I get to the shop at 51.5074, -0.1278" — reply exactly:
+TOOL:set_location_reminder {"what": "buy milk", "where": "the shop", "lat": 51.5074, "lng": -0.1278}
 
 Call a tool only when the user's message asks for it. If no tool is needed, just answer normally. After a tool runs you will be told what it found; then answer the user in one or two short sentences from that result. Never invent file names. You cannot delete, move or change anything — say so if asked.''';
 }
@@ -263,9 +292,8 @@ DateTime? parseReminderWhen(String raw, DateTime now) {
   text = text.replaceFirst(RegExp(r'^at\s+'), '');
 
   // "in 20 minutes" / "in 2 hours" — relative to now.
-  final rel = RegExp(
-    r'^in\s+(\d+)\s*(minutes?|mins?|hours?|hrs?)$',
-  ).firstMatch(text);
+  final rel = RegExp(r'^in\s+(\d+)\s*(minutes?|mins?|hours?|hrs?)$')
+      .firstMatch(text);
   if (rel != null) {
     final n = int.tryParse(rel.group(1)!) ?? 0;
     if (n <= 0) return null;
@@ -309,7 +337,11 @@ DateTime? parseReminderWhen(String raw, DateTime now) {
 /// clock time. 12-hour words need their meridiem ("6" alone is 06:00 only
 /// when the model wrote no am/pm — bare "13" is 13:00); out-of-range is
 /// out, never wrapped.
-(int, int)? _clockParts(String hourRaw, String? minuteRaw, String? meridiemRaw) {
+(int, int)? _clockParts(
+  String hourRaw,
+  String? minuteRaw,
+  String? meridiemRaw,
+) {
   final hourIn = int.tryParse(hourRaw) ?? -1;
   final minute = minuteRaw == null ? 0 : (int.tryParse(minuteRaw) ?? -1);
   if (minute < 0 || minute > 59) return null;
@@ -366,6 +398,13 @@ final RegExp _placeCue = RegExp(
   r'station|pharmacy|bank|post office)\b',
 );
 
+/// A time in the ask: "at 6", "18:00", "6pm", "tomorrow". A time ask is the
+/// time reminder's job, unless the ask also names a place.
+final RegExp _clockCue = RegExp(
+  r'\b(\d{1,2}:\d{2}|\d{1,2}\s*(am|pm)|tonight|tomorrow|noon|midnight|'
+  r'in \d+ (minute|minutes|hour|hours))\b',
+);
+
 String? toolRefusal(ToolCall call, String ask) {
   final text = ask.toLowerCase();
   switch (call.tool) {
@@ -386,8 +425,10 @@ String? toolRefusal(ToolCall call, String ask) {
       if (!_remindWords.hasMatch(text)) {
         return 'the ask does not ask for a reminder';
       }
-      if (!_placeCue.hasMatch(text)) {
-        return 'the ask names no place to remind at';
+      // A task ("remind me to buy milk") needs no place: the shops are found.
+      // A time with no place is the time tool's job, not this one.
+      if (_clockCue.hasMatch(text) && !_placeCue.hasMatch(text)) {
+        return 'the ask names a time, not a place or a shop';
       }
   }
   return null;
@@ -436,11 +477,18 @@ class LocalToolRunner implements ToolRunner {
   /// capability switch; a test answers directly.
   final bool Function()? locationRemindersAllowed;
 
-  /// Registers a reminder for [what] at [where] and answers what the
-  /// setup said. Null in tests that never fence places — a
-  /// set_location_reminder call then refuses honestly, so the prompt and
-  /// the gate stay testable without a map.
-  final Future<String> Function(String what, String where)? remindAtPlace;
+  /// Registers a reminder for [what] at [where] with the coordinates the
+  /// user gave, and answers what the setup said. Null in tests that never
+  /// fence places — a set_location_reminder call then refuses honestly, so
+  /// the prompt and the gate stay testable without a fence.
+  final Future<String> Function(
+    String what,
+    String where,
+    double? lat,
+    double? lng,
+    ShopKind? shop,
+  )?
+  remindAtPlace;
 
   final Future<Map<String, String>> Function() _roots;
 
@@ -479,21 +527,26 @@ class LocalToolRunner implements ToolRunner {
       case NexusTool.setLocationReminder:
         final what = call.reminderWhat;
         if (what.isEmpty) return 'What should I remind you about?';
+        // No place is not a mistake: a task names only what to do, and the
+        // shops are found near the phone. A named place still needs its
+        // coordinates, which the setup checks.
         final where = call.reminderWhere;
-        if (where.isEmpty) {
-          return 'Which place should remind you to $what? Name somewhere '
-              '— a store, a street, home or work.';
-        }
         // The gate: an off switch answers, never fences. The model is
         // told the user has not turned it on — not a failure, a choice.
         final registerAt = remindAtPlace;
         if (registerAt == null ||
             !(locationRemindersAllowed?.call() ?? false)) {
           return 'Location reminders are off — the user has not turned '
-              'them on in Settings › Capabilities. Ask them to flip the '
-              'switch first; I looked nothing up.';
+              'them on in Settings › Location reminders. Ask them to turn '
+              'them on first; I looked nothing up.';
         }
-        return registerAt(what, where);
+        return registerAt(
+          what,
+          where,
+          call.reminderLat,
+          call.reminderLng,
+          call.reminderShop,
+        );
     }
   }
 

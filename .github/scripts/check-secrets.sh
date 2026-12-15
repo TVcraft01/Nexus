@@ -61,9 +61,12 @@ trap 'rm -f "$pattern_file"' EXIT
 # one is assigned to nothing secret, the other is a 9- or 26-character run.
 cat >"$pattern_file" <<'PATTERNS'
 -----BEGIN [A-Z ]*PRIVATE KEY-----
-(storePassword|keyPassword)[[:space:]]*[:=][[:space:]]*["'][^"']{6,}["']
-(password|passwd)[[:space:]]*[:=][[:space:]]*["'][^"']{6,}["']
-(secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|private[_-]?key)[[:space:]]*[:=][[:space:]]*["'][^"']{16,}["']
+# A quoted value that starts with `$` is a shell reference ("$STORE_PASSWORD",
+# "$(openssl rand -hex 24)"), not a literal secret: those lines are how the
+# workflow moves a secret from one variable to another.
+(storePassword|keyPassword)[[:space:]]*[:=][[:space:]]*["'][^"$][^"']{5,}["']
+(password|passwd)[[:space:]]*[:=][[:space:]]*["'][^"$][^"']{5,}["']
+(secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|private[_-]?key)[[:space:]]*[:=][[:space:]]*["'][^"$][^"']{15,}["']
 (token|secret|password|passwd|api[_-]?key|auth)[[:space:]]*[:=][[:space:]]*["']?[A-Za-z0-9+/=_-]{32,}["']?
 AIza[0-9A-Za-z_-]{35}
 gh[pousr]_[0-9A-Za-z]{36,}

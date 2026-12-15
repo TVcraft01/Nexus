@@ -16,6 +16,7 @@ import '../mesh/mesh_service.dart';
 import '../mesh/updater.dart';
 import 'about_view.dart';
 import 'components/nexus_ui.dart';
+import 'location_reminders_view.dart';
 import 'privacy_policy_view.dart';
 import 'theme.dart';
 
@@ -142,10 +143,7 @@ class _SettingsViewState extends State<SettingsView> {
               // The house rule for a gap: say what could not happen and where
               // it does work. A bare verdict is the dead end
               // `test/platform_gap_test.dart` exists to stop.
-              : gapAnswer(
-                  'listen for the wake word',
-                  'your Android phone',
-                ),
+              : gapAnswer('listen for the wake word', 'your Android phone'),
         ),
       ),
     );
@@ -209,9 +207,8 @@ class _SettingsViewState extends State<SettingsView> {
     if (!mounted) return;
     final String? failure = IconService.instance.failure;
     if (failure != null) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Icon not switched: $failure')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Icon not switched: $failure')));
     } else if (!IconService.instance.switchingSupported) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -223,17 +220,16 @@ class _SettingsViewState extends State<SettingsView> {
 
   /// The promises, on their own screen, the same way About holds the facts.
   void _openPrivacy() {
-    Navigator.of(context).push<void>(
-      CupertinoPageRoute(builder: (_) => const PrivacyPolicyView()),
-    );
+    Navigator.of(
+      context,
+    ).push<void>(CupertinoPageRoute(builder: (_) => const PrivacyPolicyView()));
   }
 
   /// The facts this list used to explain in place, on their own screen.
   void _openAbout() {
     // The iOS push: horizontal, with the edge-swipe back the platform has.
-    Navigator.of(context).push<void>(
-      CupertinoPageRoute(builder: (_) => const AboutView()),
-    );
+    Navigator.of(context)
+        .push<void>(CupertinoPageRoute(builder: (_) => const AboutView()));
   }
 
   @override
@@ -352,7 +348,18 @@ class _SettingsViewState extends State<SettingsView> {
               title: 'Broadcast discovery',
               subtitle: 'Lets nearby devices find this one.',
               value: mesh.store.broadcastDiscovery,
-              onChanged: (v) => _setBool(() => mesh.store.broadcastDiscovery = v),
+              onChanged: (v) =>
+                  _setBool(() => mesh.store.broadcastDiscovery = v),
+            ),
+            // The reminders themselves live on their own screen: this row is
+            // the way in, and its subtitle is the count, because a list the
+            // user cannot see yet is the one thing this row can say about it.
+            NexusRow(
+              title: 'Place reminders',
+              subtitle: _placeRemindersSubtitle(),
+              leading: Icon(Icons.place_outlined, size: 20, color: icon),
+              chevron: true,
+              onTap: () => LocationRemindersView.open(context, mesh),
             ),
           ],
         ),
@@ -383,11 +390,7 @@ class _SettingsViewState extends State<SettingsView> {
             NexusRow(
               title: 'Privacy Policy',
               subtitle: 'Local-first, no accounts, no telemetry.',
-              leading: Icon(
-                Icons.privacy_tip_outlined,
-                size: 20,
-                color: icon,
-              ),
+              leading: Icon(Icons.privacy_tip_outlined, size: 20, color: icon),
               chevron: true,
               onTap: _openPrivacy,
             ),
@@ -475,6 +478,15 @@ class _SettingsViewState extends State<SettingsView> {
         ),
       ],
     );
+  }
+
+  /// What the way-in row says: how many reminders are stored, or that there
+  /// are none yet. Empty is a state, not an error.
+  String _placeRemindersSubtitle() {
+    final count = mesh.store.placeReminders.length;
+    if (count == 0) return 'Add a place and get told when you arrive.';
+    if (count == 1) return '1 reminder, kept on this phone.';
+    return '$count reminders, kept on this phone.';
   }
 
   String _platformName() {
@@ -608,13 +620,13 @@ class _CapabilityRow extends StatelessWidget {
         ),
         if (_showsNeeds)
           GestureDetector(
-            onTap: needsTap == null ? null : () => needsTap!(),              child: Padding(
+            onTap: needsTap == null ? null : () => needsTap!(),
+            child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
               child: Text(
                 '${info.needs} - tap to open system settings.',
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: palette.accent,
-                ),
+                style: Theme.of(context).textTheme.bodySmall
+                    ?.copyWith(color: palette.accent),
               ),
             ),
           ),

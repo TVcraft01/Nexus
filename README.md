@@ -27,6 +27,17 @@ Speech recognition and spoken replies run on the device. Push to talk, dictate
 into the composer, or start live conversation — a hands-free loop that listens,
 answers, and reads the answer back.
 
+### Location reminders
+Say "remind me to buy milk". Nexus finds the nearest supermarkets with
+OpenStreetMap, fences the closest three, and says "you need to buy milk" when
+you walk into one. Or pick a place yourself: a title, an optional note, and a
+circle around it (150 m by default). Either kind rings once or every time you
+arrive, and the phone checks your position itself, so it works with Nexus
+closed. Reminders stay on the phone; the shop search needs no account and no
+key. Add and manage them in **Settings → Place reminders**. See
+[docs/LOCATION_REMINDERS.md](docs/LOCATION_REMINDERS.md) for the permission and
+battery settings each phone needs, and for how the shop search works offline.
+
 ### Mesh
 Phone and PC find each other on your own network, pair by scanning a QR code,
 and stay connected over a direct socket. Files move between them without an
@@ -126,8 +137,18 @@ only the owner has, and `android/key.properties` (gitignored) tells Gradle where
 it is. A release build without that file stops with one sentence saying so;
 debug builds need nothing.
 
+In GitHub Actions the key arrives as four repository secrets, never as a file in
+the tree: `ANDROID_KEYSTORE_BASE64` (the keystore, base64), 
+`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. The
+Android job writes `android/key.properties` on the runner and deletes it with the
+runner. Without them, CI still builds, but signs with a throwaway key, which
+Android will not install over an existing Nexus — the job log says so.
+
 The old key was committed here with its password and stayed public for about
-108 days. Treat it as burned and never sign with it again. `docs/SECURITY.md`
+108 days. Treat it as burned and never sign with it again. A new key has been
+in use since 2026-12-15: it lives only in the four CI secrets, its SHA-256
+fingerprint is in `docs/SECURITY.md`, and installing its build over an app
+signed with the old key needs one uninstall first. `docs/SECURITY.md`
 has the incident, the dates, the keytool command that makes a new key and its
 four-line `android/key.properties`, what to do if Nexus is on a store (the Play
 Console upload-key reset), and what history cleanup would cost.

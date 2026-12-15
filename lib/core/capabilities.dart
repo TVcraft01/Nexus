@@ -68,8 +68,8 @@ class CapabilityInfo {
       CapabilityInfo(
         title: 'Location reminders',
         description:
-            'Remind you when you arrive somewhere. A new place costs one '
-            'online lookup of its name; after that everything is on-device.',
+            'Remind you when you arrive somewhere. Places and reminders stay '
+            'on this phone; nothing is looked up or sent.',
         needs: 'Needs: Always location',
         alwaysOn: false,
         read: (s) => s.locationReminders,
