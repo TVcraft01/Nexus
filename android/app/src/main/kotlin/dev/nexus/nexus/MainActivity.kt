@@ -100,6 +100,25 @@ class MainActivity : FlutterActivity() {
         getSharedPreferences("nexus_torch", Context.MODE_PRIVATE)
     }
 
+    /// What this phone can really run a model with: physical RAM, memory free
+    /// right now, processor ABI and core count. No permission is needed; the
+    /// Settings model list and the chat's upgrade offer read this before they
+    /// decide which models to grey out.
+    private fun deviceResources(): Map<String, Any?> {
+        val memory = ActivityManager.MemoryInfo()
+        val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        if (activityManager != null) activityManager.getMemoryInfo(memory)
+        val abis = Build.SUPPORTED_ABIS
+        return mapOf(
+            "totalMemBytes" to if (activityManager != null) memory.totalMem else 0L,
+            "availableMemBytes" to if (activityManager != null) memory.availMem else 0L,
+            "cpuAbi" to abis.firstOrNull(),
+            "cpuAbis" to abis.toList(),
+            "cpuCores" to Runtime.getRuntime().availableProcessors(),
+            "lowRamDevice" to (activityManager?.isLowRamDevice ?: false),
+        )
+    }
+
     /// A permission-free hardware/service check used when mesh capabilities
     /// are announced. Each check fails closed independently.
     private fun probeCapabilities(): List<String> {
@@ -698,6 +717,8 @@ class MainActivity : FlutterActivity() {
                     )
                 } else if (call.method == "probeCapabilities") {
                     result.success(probeCapabilities())
+                } else if (call.method == "deviceResources") {
+                    result.success(deviceResources())
                 } else if (call.method == "location") {
                     requestLocation(result)
                 } else if (call.method == "openAppSettings") {

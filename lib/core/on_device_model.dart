@@ -81,6 +81,18 @@ enum OnDeviceModelChoice {
     label: 'Llama 3.2 1B',
     blurb: 'Smarter. Unlocks Artifacts & Reasoning.',
     fileName: 'llama-3.2-1b-instruct-q4_k_m.gguf',
+  ),
+  qwen15(
+    id: 'qwen2.5-1.5b',
+    label: 'Qwen 2.5 1.5B',
+    blurb: 'Bigger and better. Needs more memory.',
+    fileName: 'qwen2.5-1.5b-instruct-q4_k_m.gguf',
+  ),
+  gemma(
+    id: 'gemma-2-2b',
+    label: 'Gemma 2 2B',
+    blurb: 'Biggest. Best answers. Needs more memory.',
+    fileName: 'gemma-2-2b-it-q4_k_m.gguf',
   );
 
   const OnDeviceModelChoice({
@@ -114,6 +126,8 @@ enum OnDeviceModelChoice {
   LlmModel get weights => switch (this) {
     OnDeviceModelChoice.qwen => kOnDeviceLlmModel,
     OnDeviceModelChoice.llama => kLlamaModel,
+    OnDeviceModelChoice.qwen15 => kDesktopModel,
+    OnDeviceModelChoice.gemma => kGemmaModel,
   };
 
   /// The download's size in bytes — what the picker and the progress row quote.

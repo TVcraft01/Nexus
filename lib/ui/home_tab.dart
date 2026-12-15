@@ -18,6 +18,7 @@ class HomeTab extends StatefulWidget {
     this.cramped = false,
     this.onOpenSettings,
     this.onOpenModels,
+    this.onOpenBetterModels,
     this.mesh,
   });
 
@@ -57,6 +58,10 @@ class HomeTab extends StatefulWidget {
   /// "choose a model" link under a no-model notice; falls back to
   /// [onOpenSettings] when the host did not provide it.
   final VoidCallback? onOpenModels;
+
+  /// Opens the model list with the better runnable models on top. Used by the
+  /// small one-time upgrade line under the chat.
+  final VoidCallback? onOpenBetterModels;
 
   /// The running mesh, when the app started one. Used for reminders that ring
   /// in the background and for targeting a paired device; null in a widget
@@ -532,6 +537,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// new turn; opened only when the next turn is an explicit yes.
   String? _pendingOfferPage;
 
+  /// The device facts and the one-time bigger-model offer under the chat.
+  DeviceResources? _deviceResources;
+  OnDeviceModelChoice? _upgradeModel;
+
   /// The shared model selection; a change here means a model was chosen in
   /// Settings, so the no-model link and the composer note must re-read.
   late final ModelChoice _modelChoice = ModelChoice.instance;
@@ -611,7 +620,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // The user came back to this screen: re-read where answers come from, so
     // the line under the composer describes this moment rather than the moment
     // the app started.
-    if (oldWidget.refreshEpoch != widget.refreshEpoch) unawaited(_readBrain());
+    if (oldWidget.refreshEpoch != widget.refreshEpoch) {
+      unawaited(_readBrain());
+      unawaited(_refreshModelOffer());
+    }
   }
 
   @override
@@ -624,6 +636,8 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // Where the answers come from: one file check and one HTTP probe, read once
     // when the screen opens rather than per message.
     unawaited(_readBrain());
+    // What this device can really run, for the one-time bigger-model offer.
+    unawaited(_refreshModelOffer());
     // The conversation the app was having last time. Read once, when the screen
     // opens, rather than per message: the point of it is what is on screen when
     // the app comes back, and there is no second moment that matters.
@@ -673,7 +687,52 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   }
 
   void _onModelChoiceChanged() {
-    if (mounted) unawaited(_readBrain());
+    if (!mounted) return;
+    unawaited(_readBrain());
+    unawaited(_refreshModelOffer());
+  }
+
+  /// Decides whether this device can run a better model than the selected one.
+  ///
+  /// The device is probed first and the fits are computed from its real free
+  /// memory, processor and GPU. The offer is shown once per device: the first
+  /// time it would appear it is recorded, so a later launch does not nag.
+  Future<void> _refreshModelOffer() async {
+    DeviceResources resources;
+    try {
+      resources = await DeviceResources.probe();
+    } on Object catch (error) {
+      debugPrint('DEVICE: could not probe model offer ($error)');
+      return;
+    }
+    if (!mounted) return;
+    final Map<OnDeviceModelChoice, ModelFit> fits = modelFitsFor(resources);
+    final OnDeviceModelChoice? better = bestBiggerRunnableModel(
+      selected: _modelChoice.choice,
+      fits: fits,
+    );
+    if (better == null) {
+      setState(() {
+        _deviceResources = resources;
+        _upgradeModel = null;
+      });
+      return;
+    }
+    final bool seen = await ModelUpgradeOfferStore.hasSeen();
+    if (!mounted) return;
+    if (seen) {
+      setState(() {
+        _deviceResources = resources;
+        _upgradeModel = null;
+      });
+      return;
+    }
+    await ModelUpgradeOfferStore.markSeen();
+    if (!mounted) return;
+    setState(() {
+      _deviceResources = resources;
+      _upgradeModel = better;
+    });
   }
 
   /// True for the notice that says no AI model is available right now. The
@@ -1083,7 +1142,9 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // question about the time is answered here, and the model is not asked at
     // all — the same rule as the phrase bridge below, for the same reason.
     if (isClockQuestion(read)) {
-      unawaited(_runAction(const SystemActionCall('get_time'), index, spoken: spoken));
+      unawaited(
+        _runAction(const SystemActionCall('get_time'), index, spoken: spoken),
+      );
       return;
     }
     // Questions with a fixed true answer are the shell's as well, and the
@@ -1110,9 +1171,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // answered "I don't know that yet" while the vault held it. Only when the
     // vault really has the fact: a question with no note behind it still goes
     // to the model, so this can add an answer and never take one away.
-    final MemoryNote? remembered = MemoryService.instance.noteForQuestion(
-      read,
-    );
+    final MemoryNote? remembered = MemoryService.instance.noteForQuestion(read);
     if (remembered != null) {
       _sayLocally(memoryAnswerSentence(remembered), index, spoken: spoken);
       return;
@@ -1123,7 +1182,9 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // is no vision module installed yet, so the shell says so.
     final String? picture = _pictureAttached(index - 1);
     if (picture != null && isVisionQuestion(text)) {
-      unawaited(_describePictures(<String>[picture], text, index, spoken: spoken));
+      unawaited(
+        _describePictures(<String>[picture], text, index, spoken: spoken),
+      );
       return;
     }
     // Strict commands — call, timer, flashlight — are the shell's, not the
@@ -1179,9 +1240,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // handed to the assistant: a phone with no model would answer it with
     // "Chat needs a model to answer", which is not an answer to the command.
     if (jevLooksLikeCommand(read)) {
-      LogService.instance.log(
-        'JEV: command not understood — answered locally',
-      );
+      LogService.instance.log('JEV: command not understood — answered locally');
       _jevFastMicrosBeforeAssistant = null;
       _sayLocally(kJevUnknownCommandReply, index, spoken: spoken);
       return;
@@ -1560,7 +1619,8 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   ) async {
     final String requestId = 'jev-${DateTime.now().microsecondsSinceEpoch}';
     final Map<String, dynamic> args = <String, dynamic>{
-      for (final MapEntry<String, Object?> e in call.args.entries) e.key: e.value,
+      for (final MapEntry<String, Object?> e in call.args.entries)
+        e.key: e.value,
     };
     AgentDispatchResult? reply;
     try {
@@ -1612,7 +1672,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
           store.jevTasks = _jevTasks;
           unawaited(store.save());
         }
-        return JevRouter.replyFor('reminder.task', vars: <String, String>{'item': item});
+        return JevRouter.replyFor(
+          'reminder.task',
+          vars: <String, String>{'item': item},
+        );
       case 'time':
         final DateTime? due = route.dueAt;
         if (due == null) return 'When should I remind you?';
@@ -2327,7 +2390,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       'AI: answer in ${clock.elapsedMilliseconds}ms '
       '(${prompt.length} chars${failed ? ', failed' : ''})'
       '${fastMicros == null ? '' : ' — old path after JEV took '
-          '${(fastMicros / 1000).toStringAsFixed(1)} ms'}',
+                '${(fastMicros / 1000).toStringAsFixed(1)} ms'}',
     );
     if (!mounted || index >= _thread.length) return;
     final NexusThoughtSplit thought = splitNexusThought(buffer.toString());
@@ -3296,11 +3359,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // typed turn, so "what's on my list" or "set a timer on my phone" is just
     // as fast said out loud as typed.
     final JevDecision liveDecision = await _jevDecider.decide(prompt);
-    final JevRoute liveRoute = _jevRouter.route(
-      liveDecision,
-      sentence: prompt,
+    final JevRoute liveRoute = _jevRouter.route(liveDecision, sentence: prompt);
+    final String liveMs = (liveDecision.elapsedMicros / 1000).toStringAsFixed(
+      1,
     );
-    final String liveMs = (liveDecision.elapsedMicros / 1000).toStringAsFixed(1);
     LogService.instance.log(
       'JEV(live): ${liveDecision.source.label} decider in $liveMs ms — '
       'intent=${liveDecision.intent} '
@@ -4233,11 +4295,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                                             ),
                                             if (_showsChooseModel(message))
                                               Padding(
-                                                padding:
-                                                    const EdgeInsets.only(
-                                                      left: 4,
-                                                      top: 2,
-                                                    ),
+                                                padding: const EdgeInsets.only(
+                                                  left: 4,
+                                                  top: 2,
+                                                ),
                                                 child: InkWell(
                                                   key: const Key(
                                                     'nexus-choose-model-link',
@@ -4257,16 +4318,18 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                                                         ),
                                                     child: Text(
                                                       'choose a model',
-                                                      style: NexusType.rowMeta(
-                                                        context.ui,
-                                                      ).copyWith(
-                                                        fontSize: 11,
-                                                        decoration:
-                                                            TextDecoration
-                                                                .underline,
-                                                        color:
-                                                            context.ui.textMuted,
-                                                      ),
+                                                      style:
+                                                          NexusType.rowMeta(
+                                                            context.ui,
+                                                          ).copyWith(
+                                                            fontSize: 11,
+                                                            decoration:
+                                                                TextDecoration
+                                                                    .underline,
+                                                            color: context
+                                                                .ui
+                                                                .textMuted,
+                                                          ),
                                                     ),
                                                   ),
                                                 ),
@@ -4334,6 +4397,17 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                   ),
                 ),
               ),
+              if (!cramped && _upgradeModel != null)
+                _ModelUpgradeLink(
+                  text: (_deviceResources?.isDesktop ?? false)
+                      ? 'this pc can run a bigger model, switch'
+                      : 'this device can run a bigger model, switch',
+                  onTap: () =>
+                      (widget.onOpenBetterModels ??
+                              widget.onOpenModels ??
+                              widget.onOpenSettings)
+                          ?.call(),
+                ),
               _Composer(
                 controller: _message,
                 focusNode: _focus,
@@ -4667,6 +4741,47 @@ class _PcConnectedBanner extends StatelessWidget {
                     ),
                   ),
                 ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The small one-time line under the chat when this device can run a bigger
+/// model than the one selected. Plain and muted, like "choose a model".
+class _ModelUpgradeLink extends StatelessWidget {
+  const _ModelUpgradeLink({required this.text, required this.onTap});
+
+  final String text;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.ui;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        NexusLayout.gutter,
+        2,
+        NexusLayout.gutter,
+        0,
+      ),
+      child: Center(
+        child: InkWell(
+          key: const Key('nexus-model-upgrade-link'),
+          borderRadius: BorderRadius.circular(4),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 3),
+            child: Text(
+              text,
+              textAlign: TextAlign.center,
+              style: NexusType.rowMeta(c).copyWith(
+                fontSize: 11,
+                decoration: TextDecoration.underline,
+                color: c.textMuted,
               ),
             ),
           ),

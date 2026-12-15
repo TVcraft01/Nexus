@@ -112,6 +112,7 @@ import 'core/composer_settings.dart';
 import 'core/interaction_mode.dart';
 import 'core/device_capabilities.dart';
 import 'core/device_memory.dart';
+import 'core/device_model_fit.dart';
 import 'core/fast_path.dart';
 import 'core/file_link.dart';
 import 'core/llama_cpp_backend.dart';
@@ -2326,6 +2327,10 @@ class _NexusShellState extends State<NexusShell> {
   /// "choose a model" link to scroll straight to the model rows.
   final GlobalKey _settingsBrainKey = GlobalKey();
 
+  /// Whether the model list puts the best runnable models on top. Set by the
+  /// chat's upgrade line; normal Settings visits reset it to the plain order.
+  bool _settingsBestFirst = false;
+
   /// The same signal for Home, whose composer line says where the next answer
   /// comes from. Two counters rather than one because the two screens read at
   /// different moments and neither should refresh the other.
@@ -2390,11 +2395,15 @@ class _NexusShellState extends State<NexusShell> {
   /// Shows tab [index], and puts Settings back at its first row on the way in.
   /// With [showBrain], Settings lands on its model list instead (the chat's
   /// "choose a model" link), scrolling only after the tab has been painted.
-  void _select(int index, {bool showBrain = false}) {
+  /// With [bestFirst], the better runnable models are listed on top.
+  void _select(int index, {bool showBrain = false, bool bestFirst = false}) {
     // A visit is also a fresh reading: the PC's Ollama coming up after the app
     // started is the case this catches, and the moment to ask is the moment the
     // user looks at the rows that answer it.
-    if (index == _settingsIndex) _settingsEpoch++;
+    if (index == _settingsIndex) {
+      _settingsEpoch++;
+      _settingsBestFirst = bestFirst;
+    }
     if (index == _homeIndex) _homeEpoch++;
     setState(() => _tab = index);
     if (index != _settingsIndex) return;
@@ -2552,6 +2561,8 @@ class _NexusShellState extends State<NexusShell> {
           cramped: crampedByKeyboard,
           onOpenSettings: () => _select(_settingsIndex),
           onOpenModels: () => _select(_settingsIndex, showBrain: true),
+          onOpenBetterModels: () =>
+              _select(_settingsIndex, showBrain: true, bestFirst: true),
           mesh: widget.mesh,
         ),
         // The index in this stack is the design: 0 is Home, 1 is Files, and
@@ -2577,6 +2588,7 @@ class _NexusShellState extends State<NexusShell> {
           mesh: widget.mesh,
           services: widget.services,
           brainKey: _settingsBrainKey,
+          bestModelsFirst: _settingsBestFirst,
         ),
         if (_developerMode) const DeveloperLogsTab(),
       ],
@@ -7594,10 +7606,7 @@ class _ConnectedDeviceCardState extends State<_ConnectedDeviceCard> {
                               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                               textStyle: NexusType.rowMeta(c),
                             ),
-                            icon: const Icon(
-                              Icons.link_off_rounded,
-                              size: 16,
-                            ),
+                            icon: const Icon(Icons.link_off_rounded, size: 16),
                             label: const Text(
                               'Unpair',
                               maxLines: 1,
