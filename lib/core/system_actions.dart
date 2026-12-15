@@ -33,8 +33,9 @@ import 'package:flutter/foundation.dart'
 
 import 'action_audit.dart';
 import 'agent_contract.dart';
-import 'clock_context.dart' show nexusClockAnswer;
+import 'clock_context.dart' show nexusClockAnswer, nexusDateAnswer;
 import 'connections.dart';
+import 'jev/jev_timers.dart';
 import 'command_interpreter.dart'
     show CommandInterpreter, InterpretOutcome, InterpretResult;
 import 'device_actions.dart';
@@ -871,6 +872,57 @@ class DeviceSystemActions implements SystemActions {
         call: call,
       );
     }
+    // The date is the shell's for the same reason the clock is: no permission,
+    // no channel, and only the device's own calendar is right.
+    if (call.action == 'get_date') {
+      return SystemActionOutcome(
+        ok: true,
+        message: nexusDateAnswer(now: clock?.call()),
+        call: call,
+      );
+    }
+    // "How long is left": Nexus answers from the timers it set. Android's
+    // Clock app does not expose its running timers to an app, so this is the
+    // honest list of what Nexus knows about.
+    if (call.action == 'timer_status') {
+      final List<int> left = JevTimers.instance.pendingSeconds(
+        now: clock?.call(),
+      );
+      final String message = left.isEmpty
+          ? 'No timer is running.'
+          : left.length == 1
+          ? '${jevDurationText(left.first)} left.'
+          : 'Next timer: ${jevDurationText(left.first)} left '
+                '(${left.length} timers running).';
+      return SystemActionOutcome(ok: true, message: message, call: call);
+    }
+    // "Cancel my timers": forget the timers Nexus tracks here, then let the
+    // device backend do its half (dismiss finished timers on Android, stop the
+    // Dart timers on Linux, or name the gap on Windows/Mac). The backend's
+    // sentence is kept because only it knows what the system allowed.
+    if (call.action == 'cancel_timers') {
+      JevTimers.instance.cancelAll();
+      ActionResult result;
+      try {
+        result = await (backend ?? deviceActionBackend()).run(
+          AgentActions.timerCancel,
+          const <String, dynamic>{},
+        );
+      } catch (_) {
+        result = ActionResult(false, notOnThisSystem(AgentActions.timerCancel));
+      }
+      if (result.ok) {
+        ActionAudit.instance.record(
+          action: call.action,
+          label: _done(call) ?? result.message,
+        );
+      }
+      return SystemActionOutcome(
+        ok: result.ok,
+        message: result.message,
+        call: call,
+      );
+    }
     // A joke is the shell's as well, and for the reason the clock is: there is
     // nothing to ask the phone, nothing to ask the model, and a 0.5B model
     // asked for one writes a joke-shaped sentence that is not funny. One of a
@@ -900,6 +952,14 @@ class DeviceSystemActions implements SystemActions {
       // caller. A refusal is not recorded — nothing happened to the phone.
       if (result.ok) {
         ActionAudit.instance.record(action: call.action, label: message);
+        // Remember a timer Nexus just started so "how long is left" and
+        // "cancel my timers" have something true to answer from.
+        if (call.action == 'set_timer') {
+          final Object? seconds = call.args['seconds'];
+          if (seconds is int && seconds > 0) {
+            JevTimers.instance.start(seconds, now: clock?.call());
+          }
+        }
       }
       return SystemActionOutcome(
         ok: result.ok,
@@ -1038,10 +1098,44 @@ class DeviceSystemActions implements SystemActions {
           AgentActions.volumeSet,
           <String, dynamic>{'mode': 'set', 'level': call.args['level']},
         );
+      case 'volume_up':
+        return (
+          AgentActions.volumeSet,
+          const <String, dynamic>{'mode': 'up'},
+        );
+      case 'volume_down':
+        return (
+          AgentActions.volumeSet,
+          const <String, dynamic>{'mode': 'down'},
+        );
       case 'set_brightness':
         return (
           AgentActions.brightnessSet,
           <String, dynamic>{'mode': 'set', 'level': call.args['level']},
+        );
+      case 'brightness_up':
+        return (
+          AgentActions.brightnessSet,
+          const <String, dynamic>{'mode': 'up'},
+        );
+      case 'brightness_down':
+        return (
+          AgentActions.brightnessSet,
+          const <String, dynamic>{'mode': 'down'},
+        );
+      case 'set_ringer':
+        return (
+          AgentActions.ringerSet,
+          <String, dynamic>{
+            'mode': call.args['state'] == 'normal' ? 'normal' : 'silent',
+          },
+        );
+      case 'set_dnd':
+        return (
+          AgentActions.dndSet,
+          <String, dynamic>{
+            'mode': call.args['state'] == 'off' ? 'off' : 'on',
+          },
         );
       // The media pair goes to the phone's media key, not to the music app's
       // launch intent: opening the player is not playing anything, and a user

@@ -891,7 +891,7 @@ void main() {
       ollama.unreachable = true;
       await pumpShell(tester);
 
-      await tester.enterText(find.byType(TextField), 'hello?');
+      await tester.enterText(find.byType(TextField), 'what is in my Downloads?');
       await tester.pump();
       await tapTheButton(tester, sendButton());
       await tester.pumpAndSettle();
@@ -980,14 +980,14 @@ void main() {
     );
     await pumpShell(tester);
 
-    await tester.enterText(find.byType(TextField), 'hello?');
+    await tester.enterText(find.byType(TextField), 'what is in my Downloads?');
     await tester.pump();
     await tapTheButton(tester, sendButton());
     await tester.pumpAndSettle();
 
     expect(find.text('From the PC, over Wi-Fi.'), findsOneWidget);
     expect(pc.prompts, <String>[
-      'hello?',
+      'what is in my Downloads?',
     ], reason: 'the device had no model, so the PC was asked');
     expect(find.byKey(kNexusErrorBubble), findsNothing);
   });
@@ -1014,7 +1014,7 @@ void main() {
     );
     await pumpShell(tester);
 
-    await tester.enterText(find.byType(TextField), 'hello?');
+    await tester.enterText(find.byType(TextField), 'what is in my Downloads?');
     await tester.pump();
     await tapTheButton(tester, sendButton());
     await tester.pumpAndSettle();
@@ -1022,7 +1022,7 @@ void main() {
     expect(find.byKey(kNexusErrorBubble), findsOneWidget);
     expect(find.text(kNexusOllamaUnreachableText), findsOneWidget);
     expect(pc.prompts, <String>[
-      'hello?',
+      'what is in my Downloads?',
     ], reason: 'the PC is asked before the user is told there is no brain');
     expect(speech.said, isEmpty);
   });
@@ -5391,7 +5391,7 @@ void main() {
     expect(find.text('Four.'), findsOneWidget);
 
     ollama.reply = 'Anything else?';
-    await tester.enterText(find.byType(TextField), 'thanks');
+    await tester.enterText(find.byType(TextField), 'tell me more');
     await tester.pump();
     await tapTheButton(tester, sendButton());
     await tester.pumpAndSettle();
@@ -5556,12 +5556,12 @@ void main() {
     }
 
     ollama.reply = '{"action":"set_timer","seconds":300}';
-    await ask('set a timer for five minutes');
+    await ask('please begin a countdown of five minutes');
     expect(find.text('Timer set for 5 minutes.'), findsOneWidget);
     expect(phone.calls.single.$1, AgentActions.timerSet);
 
     ollama.reply = 'Anything else?';
-    await ask('thanks');
+    await ask('tell me more');
 
     // The next question is asked with the exchange behind it, action line
     // included: "Timer set for 5 minutes." was the reply to the question, and a
@@ -5570,7 +5570,7 @@ void main() {
     // the flashlight" by setting the timer again.
     final List<AiTurn> history = ollama.histories.last;
     expect(history.map((AiTurn turn) => turn.text), <String>[
-      'set a timer for five minutes',
+      'please begin a countdown of five minutes',
       'Timer set for 5 minutes.',
     ]);
     expect(
