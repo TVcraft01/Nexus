@@ -471,6 +471,25 @@ class NexusStore {
     _agentSection()['learned'] = Map<String, dynamic>.of(value);
   }
 
+  /// Command patterns learnt from real use (typo aliases and command shapes),
+  /// shared over the mesh and kept across restarts.
+  Map<String, String> get agentPatterns => Map<String, String>.from(
+    (_data['agent'] as Map<String, dynamic>?)?['patterns'] as Map? ?? const {},
+  );
+
+  set agentPatterns(Map<String, String> value) {
+    _agentSection()['patterns'] = Map<String, dynamic>.of(value);
+  }
+
+  /// Routine traces and which one-line offers have already been shown.
+  Map<String, dynamic> get jevRoutines => Map<String, dynamic>.from(
+    (_data['jevRoutines'] as Map?) ?? const <String, dynamic>{},
+  );
+
+  set jevRoutines(Map<String, dynamic> value) {
+    _data['jevRoutines'] = Map<String, dynamic>.of(value);
+  }
+
   /// Remembered answers to "which …?" questions, keyed by the argument
   /// (e.g. `media.play.playlist` -> "Chill Mix"). Survives restarts.
   Map<String, dynamic> get agentDefaults => Map<String, dynamic>.from(
@@ -556,9 +575,8 @@ class NexusStore {
   /// Task reminders with no time or place ("remind me to call mom"), kept as
   /// plain text on this device so they survive a restart and show up in
   /// "what is on my list".
-  List<String> get jevTasks => List<String>.from(
-    (_data['jevTasks'] as List?) ?? const <String>[],
-  );
+  List<String> get jevTasks =>
+      List<String>.from((_data['jevTasks'] as List?) ?? const <String>[]);
 
   set jevTasks(List<String> value) {
     _data['jevTasks'] = List<String>.of(value);

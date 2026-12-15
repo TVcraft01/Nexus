@@ -11,6 +11,7 @@ import 'package:flutter/services.dart'
 
 import '../core/agent_contract.dart';
 import '../core/agent_tools.dart';
+import '../core/jev/jev_patterns.dart';
 import '../core/brain.dart';
 import '../core/capability.dart';
 import '../core/command_service.dart';
@@ -517,6 +518,15 @@ class AssistantViewState extends State<AssistantView> {
     widget.mesh.onLearnedPhraseReceived = (phrase, meaning, [from = '']) {
       _service.adoptLearned(phrase, meaning, from: from);
     };
+    CommandPatternStore.instance.loadFrom(widget.mesh.store.agentPatterns);
+    widget.mesh.onPatternReceived = (key, value, [from = '']) {
+      CommandPatternStore.instance.adopt(key, value);
+      widget.mesh.store.agentPatterns = <String, String>{
+        ...widget.mesh.store.agentPatterns,
+        key: value,
+      };
+      unawaited(widget.mesh.store.save());
+    };
     // And the other direction — adopt facts told to paired devices, live.
     widget.mesh.onFactReceived = (fact, [from = '']) {
       _service.adoptFact(fact, from: from);
@@ -654,6 +664,7 @@ class AssistantViewState extends State<AssistantView> {
       ?..onWake = null
       ..onSilenceTimeout = null;
     widget.mesh.onLearnedPhraseReceived = null;
+    widget.mesh.onPatternReceived = null;
     widget.mesh.onFactReceived = null;
     widget.mesh.onDefaultReceived = null;
     widget.mesh.onProfileReceived = null;

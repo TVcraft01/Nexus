@@ -23,6 +23,7 @@ import 'package:flutter/foundation.dart'
 
 import 'jev_catalog.dart';
 import 'jev_laya.dart';
+import 'jev_patterns.dart';
 import 'jev_rule_engine.dart';
 import 'jev_slots.dart';
 
@@ -33,7 +34,8 @@ const double kJevConfidenceThreshold = 0.6;
 /// Where a decision came from.
 enum JevSource {
   laya,
-  rules;
+  rules,
+  pattern;
 
   String get label => name;
 }
@@ -46,6 +48,8 @@ class JevDecision {
     required this.slots,
     required this.source,
     this.elapsedMicros = 0,
+    this.guess,
+    this.clarify,
   });
 
   /// Intent label from the catalog, `conversation` (Laya chose the
@@ -57,6 +61,12 @@ class JevDecision {
 
   final JevSlots slots;
   final JevSource source;
+
+  /// One short line naming the guessed action for a close-but-not-exact match.
+  final String? guess;
+
+  /// A brief question with answer options when two actions are equally close.
+  final JevClarify? clarify;
 
   /// How long the decider took. The router logs this next to the assistant
   /// path's own time so the speed difference is visible in the developer log.
@@ -75,6 +85,8 @@ class JevDecision {
     slots: slots,
     source: source,
     elapsedMicros: elapsedMicros,
+    guess: guess,
+    clarify: clarify,
   );
 
   Map<String, Object?> toLogMap() => <String, Object?>{
@@ -96,11 +108,22 @@ abstract class CommandDecider {
   Future<JevDecision> decide(String sentence, {DateTime? now});
 }
 
+/// A decider that can also read the recent conversation turns.
+abstract class HistoryAwareCommandDecider {
+  Future<JevDecision> decideWithHistory(
+    String sentence, {
+    DateTime? now,
+    List<String> history = const <String>[],
+  });
+}
+
 /// The instant rule-based decider. No I/O, no model, no exceptions.
-class JevRuleCommandDecider implements CommandDecider {
+class JevRuleCommandDecider
+    implements CommandDecider, HistoryAwareCommandDecider {
   const JevRuleCommandDecider({
     this.engine = const JevRuleEngine(),
     this.confidence = 1.0,
+    this.patterns,
   });
 
   final JevRuleEngine engine;
@@ -109,24 +132,71 @@ class JevRuleCommandDecider implements CommandDecider {
   /// so a test can pose as an unsure decider instead of mutating a constant.
   final double confidence;
 
+  /// Optional learnt-pattern store; defaults to the shared live store.
+  final CommandPatternStore? patterns;
+
   @override
-  Future<JevDecision> decide(String sentence, {DateTime? now}) async {
+  Future<JevDecision> decide(String sentence, {DateTime? now}) =>
+      decideWithHistory(sentence, now: now);
+
+  @override
+  Future<JevDecision> decideWithHistory(
+    String sentence, {
+    DateTime? now,
+    List<String> history = const <String>[],
+  }) async {
     final Stopwatch clock = Stopwatch()..start();
+    final JevPatternEngine patternEngine = JevPatternEngine(
+      rules: engine,
+      store: patterns,
+    );
     final JevRuleMatch? match = engine.match(sentence, now: now);
+    if (match != null) {
+      clock.stop();
+      final String? guess = confidence >= 0.86
+          ? patternEngine.guessForTypo(sentence, match.intent)
+          : null;
+      return JevDecision(
+        intent: match.intent,
+        confidence: confidence,
+        slots: match.slots,
+        source: JevSource.rules,
+        guess: guess,
+        elapsedMicros: clock.elapsedMicroseconds,
+      );
+    }
+    final JevPatternResult pattern = patternEngine.match(
+      sentence,
+      now: now,
+      history: history,
+    );
     clock.stop();
-    if (match == null) {
+    if (pattern.intent != null && pattern.slots != null) {
+      final double patternConfidence = confidence < 0.86 ? confidence : 0.86;
+      return JevDecision(
+        intent: pattern.intent!,
+        confidence: patternConfidence,
+        slots: pattern.slots!,
+        source: JevSource.pattern,
+        guess: pattern.guess,
+        elapsedMicros: clock.elapsedMicroseconds,
+      );
+    }
+    if (pattern.clarify != null) {
+      final double clarifyConfidence = confidence < 0.8 ? confidence : 0.8;
       return JevDecision(
         intent: kJevNoneLabel,
-        confidence: 0,
+        confidence: clarifyConfidence,
         slots: const JevSlots(),
-        source: JevSource.rules,
+        source: JevSource.pattern,
+        clarify: pattern.clarify,
         elapsedMicros: clock.elapsedMicroseconds,
       );
     }
     return JevDecision(
-      intent: match.intent,
-      confidence: confidence,
-      slots: match.slots,
+      intent: kJevNoneLabel,
+      confidence: 0,
+      slots: const JevSlots(),
       source: JevSource.rules,
       elapsedMicros: clock.elapsedMicroseconds,
     );
@@ -134,11 +204,9 @@ class JevRuleCommandDecider implements CommandDecider {
 }
 
 /// Laya first where it can run, rules otherwise — always returning a decision.
-class JevDecider implements CommandDecider {
-  JevDecider({
-    this.laya,
-    CommandDecider rules = const JevRuleCommandDecider(),
-  }) : _rules = rules;
+class JevDecider implements CommandDecider, HistoryAwareCommandDecider {
+  JevDecider({this.laya, CommandDecider rules = const JevRuleCommandDecider()})
+    : _rules = rules;
 
   /// The Laya-backed decider, or null when this platform cannot run it.
   final LayaCommandDecider? laya;
@@ -164,12 +232,24 @@ class JevDecider implements CommandDecider {
       JevDecider(laya: layaForPlatform(defaultTargetPlatform));
 
   @override
-  Future<JevDecision> decide(String sentence, {DateTime? now}) async {
+  Future<JevDecision> decide(String sentence, {DateTime? now}) =>
+      decideWithHistory(sentence, now: now);
+
+  @override
+  Future<JevDecision> decideWithHistory(
+    String sentence, {
+    DateTime? now,
+    List<String> history = const <String>[],
+  }) async {
     final Stopwatch clock = Stopwatch()..start();
     final LayaCommandDecider? l = laya;
     if (l != null && await l.available()) {
       try {
-        final JevDecision decision = await l.decide(sentence, now: now);
+        final JevDecision decision = await l.decideWithHistory(
+          sentence,
+          now: now,
+          history: history,
+        );
         // A confident command (or a confident not-a-command when the rules
         // found nothing) is Laya's answer.
         if (decision.confidence >= kJevConfidenceThreshold &&
@@ -180,7 +260,11 @@ class JevDecider implements CommandDecider {
         // match is still a safe, instant command. Only when the rules miss
         // does the low-confidence Laya answer stand and fall through to the
         // assistant (the router applies the threshold).
-        final JevDecision fallback = await _rules.decide(sentence, now: now);
+        final JevDecision fallback = await _decideRules(
+          sentence,
+          now: now,
+          history: history,
+        );
         if (!fallback.isNone) {
           return fallback.copyWith(elapsedMicros: clock.elapsedMicroseconds);
         }
@@ -189,7 +273,27 @@ class JevDecider implements CommandDecider {
         l.markUnavailable();
       }
     }
-    final JevDecision fallback = await _rules.decide(sentence, now: now);
+    final JevDecision fallback = await _decideRules(
+      sentence,
+      now: now,
+      history: history,
+    );
     return fallback.copyWith(elapsedMicros: clock.elapsedMicroseconds);
+  }
+
+  Future<JevDecision> _decideRules(
+    String sentence, {
+    DateTime? now,
+    List<String> history = const <String>[],
+  }) {
+    final CommandDecider rules = _rules;
+    if (rules is HistoryAwareCommandDecider) {
+      return (rules as HistoryAwareCommandDecider).decideWithHistory(
+        sentence,
+        now: now,
+        history: history,
+      );
+    }
+    return rules.decide(sentence, now: now);
   }
 }

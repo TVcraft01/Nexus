@@ -27,12 +27,11 @@ import 'jev_rule_engine.dart';
 import 'jev_slots.dart';
 
 /// The wire call: POST [body] to [uri], parsed as JSON. Injectable for tests.
-typedef JevJsonPost =
-    Future<Map<String, dynamic>?> Function(
-      Uri uri,
-      Map<String, dynamic> body,
-      Duration timeout,
-    );
+typedef JevJsonPost = Future<Map<String, dynamic>?> Function(
+  Uri uri,
+  Map<String, dynamic> body,
+  Duration timeout,
+);
 
 /// Thrown when Laya did not answer in a usable way. Never shown to the user:
 /// the composite decider turns it into the instant rule fallback.
@@ -43,7 +42,7 @@ class LayaUnavailable implements Exception {
   String toString() => 'LayaUnavailable($reason)';
 }
 
-class LayaCommandDecider implements CommandDecider {
+class LayaCommandDecider implements CommandDecider, HistoryAwareCommandDecider {
   LayaCommandDecider({
     Uri? endpoint,
     this.model = 'multilingual',
@@ -51,8 +50,7 @@ class LayaCommandDecider implements CommandDecider {
     this.probeTimeout = const Duration(milliseconds: 120),
     JevJsonPost? post,
     DateTime Function()? now,
-  }) : endpoint =
-           endpoint ?? Uri.parse('http://127.0.0.1:8000/v1/systemone'),
+  }) : endpoint = endpoint ?? Uri.parse('http://127.0.0.1:8000/v1/systemone'),
        _post = post,
        _now = now ?? DateTime.now;
 
@@ -106,8 +104,7 @@ class LayaCommandDecider implements CommandDecider {
 
   Future<bool> _probe() async {
     final Uri health = endpoint.replace(path: '/health', query: null);
-    final HttpClient client = HttpClient()
-      ..connectionTimeout = probeTimeout;
+    final HttpClient client = HttpClient()..connectionTimeout = probeTimeout;
     try {
       final HttpClientRequest req = await client
           .getUrl(health)
@@ -137,13 +134,11 @@ class LayaCommandDecider implements CommandDecider {
     'timer.set': 'set or start a timer for a length of time like 10 minutes',
     'timer.cancel': 'cancel, stop or clear my timer or timers',
     'timer.status': 'ask how long is left on the timer or timer status',
-    'alarm.set':
-        'set an alarm or wake me up at a clock time like 7 or 7am',
+    'alarm.set': 'set an alarm or wake me up at a clock time like 7 or 7am',
     'alarm.cancel': 'cancel, dismiss or turn off my alarm or alarms',
     'reminder.time':
         'remind me to do a task at a time like 8pm or in 10 minutes',
-    'reminder.place':
-        'remind me to do a task at a place like the store or work when I arrive',
+    'reminder.place': 'remind me to do a task at a place like the store or work when I arrive',
     'reminder.task': 'remind me to do a task with no time or place',
     'flashlight.on': 'turn on the flashlight or torch',
     'flashlight.off': 'turn off the flashlight or torch',
@@ -188,10 +183,24 @@ class LayaCommandDecider implements CommandDecider {
   }
 
   /// The request body for [sentence]. Public so tests and docs can pin it.
-  Map<String, dynamic> buildRequest(String sentence) {
+  ///
+  /// [history] is the last 2–3 conversation turns, oldest first. It is put in
+  /// front of the current sentence and also sent as `context`, so the decider
+  /// sees what "it" or "that" refers to.
+  Map<String, dynamic> buildRequest(
+    String sentence, {
+    List<String> history = const <String>[],
+  }) {
     final List<String> criteria = buildCriteria().keys.toList();
+    final String state = history.isEmpty
+        ? sentence
+        : <String>[
+            for (final String turn in history) 'User: $turn',
+            'User: $sentence',
+          ].join('\n');
     return <String, dynamic>{
-      'state': sentence,
+      'state': state,
+      if (history.isNotEmpty) 'context': history,
       'model': model,
       'head_max_len': 512,
       'questions': <String, dynamic>{
@@ -207,9 +216,17 @@ class LayaCommandDecider implements CommandDecider {
   }
 
   @override
-  Future<JevDecision> decide(String sentence, {DateTime? now}) async {
+  Future<JevDecision> decide(String sentence, {DateTime? now}) =>
+      decideWithHistory(sentence, now: now);
+
+  @override
+  Future<JevDecision> decideWithHistory(
+    String sentence, {
+    DateTime? now,
+    List<String> history = const <String>[],
+  }) async {
     final Stopwatch clock = Stopwatch()..start();
-    final Map<String, dynamic> body = buildRequest(sentence);
+    final Map<String, dynamic> body = buildRequest(sentence, history: history);
     final Map<String, dynamic>? raw;
     try {
       if (_post != null) {
@@ -251,9 +268,10 @@ class LayaCommandDecider implements CommandDecider {
       req.headers.contentType = ContentType.json;
       req.add(utf8.encode(jsonEncode(body)));
       final HttpClientResponse res = await req.close().timeout(timeout);
-      final String text = await res.transform(utf8.decoder).join().timeout(
-        timeout,
-      );
+      final String text = await res
+          .transform(utf8.decoder)
+          .join()
+          .timeout(timeout);
       if (res.statusCode < 200 || res.statusCode >= 300) {
         throw LayaUnavailable('HTTP ${res.statusCode}');
       }
@@ -276,7 +294,8 @@ class LayaCommandDecider implements CommandDecider {
       if (intent is Map) {
         final Object? choice = intent['choice'];
         if (choice is String) return choice;
-        if (choice is List && choice.isNotEmpty) return choice.first?.toString();
+        if (choice is List && choice.isNotEmpty)
+          return choice.first?.toString();
         final Object? id = intent['id'];
         if (id is String) return id;
       } else if (intent is String) {
@@ -320,7 +339,8 @@ class LayaCommandDecider implements CommandDecider {
         if (nested != null) return nested;
         final Object? probs = intent['probabilities'];
         if (probs is Map) {
-          final Object? choiceDist = probs['choice'] ?? probs['choices'] ?? probs;
+          final Object? choiceDist =
+              probs['choice'] ?? probs['choices'] ?? probs;
           if (choiceDist is Map) {
             double best = 0;
             for (final Object? v in choiceDist.values) {

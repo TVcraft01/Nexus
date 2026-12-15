@@ -395,7 +395,6 @@ abstract class _MeshBase extends ChangeNotifier
   /// nothing is waiting.
   ClipEntry? lastIncomingClip;
 
-
   List<String>? _ipsCache;
   DateTime? _ipsCacheAt;
 
@@ -404,7 +403,6 @@ abstract class _MeshBase extends ChangeNotifier
   // server is deployed. Kept as a field so wiring it up has one owner.
   // ignore: unused_field
   late final RelayClient _relay;
-
 
   String? lastNotice; // honest operational notices ("port was busy, using X")
 
@@ -462,10 +460,6 @@ abstract class _MeshBase extends ChangeNotifier
   /// The last `up` payload relayed from a remote (or local) cable node:
   /// `{from, name, data}`. Read by the UI to show what a node reported.
   Map<String, dynamic>? lastSerialUp;
-
-
-
-
 
   List<SerialDevice> get remoteSerialDevices {
     final now = DateTime.now();
@@ -569,7 +563,6 @@ abstract class _MeshBase extends ChangeNotifier
     _queueSave();
   }
 
-
   /// Confirms a serial node as paired (persists its state on the node).
   Future<void> pairSerialDevice(String id) async {
     await _serial?.pair(id);
@@ -667,16 +660,6 @@ abstract class _MeshBase extends ChangeNotifier
     notifyListeners();
   }
 
-
-
-
-
-
-
-
-
-
-
   /// Records a session key for [id] without a handshake, for the tests that ask
   /// about [agentFrameProven] one condition at a time.
   @visibleForTesting
@@ -698,11 +681,6 @@ abstract class _MeshBase extends ChangeNotifier
       pairingSecret: 'debug-pair-ABCD-2345',
     );
   }
-
-
-
-
-
 
   int get port => store.port;
 
@@ -1535,8 +1513,6 @@ abstract class _MeshBase extends ChangeNotifier
   // Messaging
   // ---------------------------------------------------------------------
 
-
-
   void _notePeerVersion(String peerId, Object? rawVersion) {
     if (!_paired.containsKey(peerId) ||
         rawVersion is! String ||
@@ -1820,7 +1796,6 @@ abstract class _MeshBase extends ChangeNotifier
       _heartbeatLatch.release();
     }
   }
-
 
   // ---------------------------------------------------------------------
   // Clipboard — smart delayed sync
@@ -2129,6 +2104,7 @@ abstract class _MeshBase extends ChangeNotifier
   Future<void> _handleSyncedReminder(NexusMessage msg);
   Future<void> _handleSyncedDefault(NexusMessage msg);
   Future<void> _handleSyncedProfile(NexusMessage msg);
+  Future<void> _handleSyncedPattern(NexusMessage msg);
 
   /// Dispatches one authenticated frame. Implemented by [_MeshRelay]: the
   /// transport decides who proved themselves, the relay decides what it means.

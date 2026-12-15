@@ -577,7 +577,9 @@ mixin _MeshRelay on _MeshBase {
           notifyListeners();
         } catch (error) {
           // Malformed request — drop it; never execute garbage.
-          debugPrint('NEXUS mesh: unreadable peer action from ${msg.from} ($error)');
+          debugPrint(
+            'NEXUS mesh: unreadable peer action from ${msg.from} ($error)',
+          );
         }
 
       case NexusMessage.agentResult:
@@ -659,7 +661,9 @@ mixin _MeshRelay on _MeshBase {
       case NexusMessage.agentProfile:
         if (!encrypted) return;
         await _handleSyncedProfile(msg);
+      case NexusMessage.agentPattern:
+        if (!encrypted) return;
+        await _handleSyncedPattern(msg);
     }
   }
-
 }

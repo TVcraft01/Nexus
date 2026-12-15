@@ -148,6 +148,12 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   late final JevDecider _jevDecider = JevDecider.forThisDevice();
   static const JevRouter _jevRouter = JevRouter();
 
+  /// The last few user turns, so follow-ups like "turn it off" know what
+  /// "it" is. Kept to three messages.
+  final List<String> _recentTurns = <String>[];
+  late final JevRoutineEngine _jevRoutines;
+  JevClarify? _jevClarify;
+
   /// Reminder state wired to the active shell: time reminders through the
   /// engine, place reminders through the geofence setup, and task reminders
   /// as a plain list. Persisted through the mesh store when one exists.
@@ -651,6 +657,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       _onFileReceived,
     );
     _initJevReminders();
+    _initJevKnowledge();
     _hiveNotices = HiveRouter.notices.listen(_onHiveNotice);
     HiveRouter.compute.addListener(_onHiveCompute);
     _modelChoice.addListener(_onModelChoiceChanged);
@@ -977,6 +984,8 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       ..dispose();
     _jevReminders.removeListener(_onJevRemindersChanged);
     _jevReminders.dispose();
+    widget.mesh?.onPatternReceived = null;
+    CommandPatternStore.instance.onLearned = null;
     _jevAlarms.reset();
     _jevGeofences.reset();
     _threadScroll.dispose();
@@ -1069,7 +1078,19 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // not what the user said.
     final _Clarification? asked = _clarification;
     _clarification = null;
-    final String read = asked == null ? text : _answered(asked, text);
+    String read = asked == null ? text : _answered(asked, text);
+    final JevClarify? pendingClarify = _jevClarify;
+    _jevClarify = null;
+    if (pendingClarify != null) {
+      final String answer = jevNormalize(text);
+      for (final MapEntry<String, String> entry
+          in pendingClarify.options.entries) {
+        if (answer == entry.key || answer.startsWith('${entry.key} ')) {
+          read = entry.value;
+          break;
+        }
+      }
+    }
     // Anything the user just told Nexus about themselves is remembered before
     // the answer is asked for, so the same turn can already be answered with it.
     // The original text, tags included: [absorb] applies a typed tag as a
@@ -1129,7 +1150,14 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       _sayLocally('Okay.', index, spoken: spoken);
       return;
     }
-    if (await _handleJev(read, index, spoken: spoken)) return;
+    final List<String> history = List<String>.unmodifiable(_recentTurns);
+    _rememberJevTurn(text);
+    final JevRoutineCandidate? routine = _jevRoutines.trigger(read);
+    if (routine != null) {
+      await _runRoutine(routine, index, spoken: spoken);
+      return;
+    }
+    if (await _handleJev(read, index, spoken: spoken, history: history)) return;
     if (!mounted || index >= _thread.length) return;
     // A request the phone's own vocabulary already understands is run here,
     // without asking the model to translate it: the translation is a closed
@@ -1734,8 +1762,12 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     String read,
     int index, {
     required bool spoken,
+    List<String> history = const <String>[],
   }) async {
-    final JevDecision decision = await _jevDecider.decide(read);
+    final JevDecision decision = await _jevDecider.decideWithHistory(
+      read,
+      history: history,
+    );
     final JevRoute route = _jevRouter.route(decision, sentence: read);
     final String ms = (decision.elapsedMicros / 1000).toStringAsFixed(1);
     LogService.instance.log(
@@ -1757,6 +1789,20 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       'JEV: fast path handled ${decision.intent} in '
       '${(decision.elapsedMicros / 1000).toStringAsFixed(1)} ms',
     );
+    if (decision.guess != null) {
+      final String guess = decision.guess!;
+      setState(() {
+        _thread[index] = NexusMockMessage(guess);
+        _thread.insert(
+          index + 1,
+          const NexusMockMessage(kNexusThinking, thinking: true),
+        );
+      });
+      _persistThread();
+      _scrollToLatest();
+      if (spoken && _maySpeak) unawaited(SpeechOutput.current.speak(guess));
+      index += 1;
+    }
     switch (route) {
       case JevActionRoute():
         final ({bool local, _JevPeer? peer, String? error}) target =
@@ -1786,10 +1832,50 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         _sayLocally(route.reply, index, spoken: spoken);
       case JevListRoute():
         _sayLocally(_jevListAnswer(), index, spoken: spoken);
+      case JevClarifyRoute():
+        _jevClarify = route.clarify;
+        _sayLocally(route.clarify.question, index, spoken: spoken);
       case JevFallthroughRoute():
         return false;
     }
     return true;
+  }
+
+  void _initJevKnowledge() {
+    final MeshService? mesh = widget.mesh;
+    _jevRoutines = JevRoutineEngine()
+      ..load(mesh?.store.jevRoutines ?? const <String, dynamic>{});
+    final CommandPatternStore patterns = CommandPatternStore.instance;
+    patterns.loadFrom(mesh?.store.agentPatterns ?? const <String, String>{});
+    patterns.onLearned = (String key, String value) {
+      final MeshService? live = widget.mesh;
+      if (live == null) return;
+      live.store.agentPatterns = <String, String>{
+        ...live.store.agentPatterns,
+        key: value,
+      };
+      unawaited(live.store.save());
+      unawaited(live.broadcastCommandPattern(key, value));
+    };
+    mesh?.onPatternReceived = (String key, String value, [String from = '']) {
+      CommandPatternStore.instance.adopt(key, value);
+      final MeshService? live = widget.mesh;
+      if (live == null) return;
+      live.store.agentPatterns = <String, String>{
+        ...live.store.agentPatterns,
+        key: value,
+      };
+      unawaited(live.store.save());
+    };
+  }
+
+  void _rememberJevTurn(String text) {
+    final String turn = text.trim();
+    if (turn.isEmpty) return;
+    _recentTurns.add(turn);
+    while (_recentTurns.length > 3) {
+      _recentTurns.removeAt(0);
+    }
   }
 
   void _sayLocally(String answer, int index, {required bool spoken}) {
@@ -2572,6 +2658,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // behind them. Both are the shell speaking about the phone, which is what a
     // system line is.
     final List<(String, bool)> lines = <(String, bool)>[];
+    JevRoutineCandidate? routineOffer;
     for (final SystemActionCall call in intercept.calls) {
       final SystemActionOutcome outcome = await _executeSystemAction(call);
       LogService.instance.log(
@@ -2580,6 +2667,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       );
       if (!mounted) return;
       lines.add((outcome.message, outcome.ok));
+      if (outcome.ok) routineOffer ??= _observeRoutine(call);
     }
     for (final String name in intercept.refused) {
       lines.add((nexusUnknownActionLine(name), false));
@@ -2598,6 +2686,122 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       _persistThread();
       _scrollToLatest();
       if (spoken && _maySpeak) unawaited(SpeechOutput.current.speak(line));
+    }
+    if (routineOffer != null && mounted) {
+      _appendRoutineOffer(routineOffer, spoken: spoken);
+    }
+  }
+
+  JevRoutineStep? _routineStepFor(SystemActionCall call) {
+    switch (call.action) {
+      case 'open_app':
+        final String app = call.args['app_name']?.toString().trim() ?? '';
+        if (app.isEmpty) return null;
+        return JevRoutineStep(
+          action: 'open_app',
+          args: <String, Object?>{'app_name': app},
+          label: 'open $app',
+        );
+      case 'set_flashlight':
+        final String state = call.args['state']?.toString() == 'off'
+            ? 'off'
+            : 'on';
+        return JevRoutineStep(
+          action: 'set_flashlight',
+          args: <String, Object?>{'state': state},
+          label: 'flashlight $state',
+        );
+      case 'set_timer':
+        final dynamic seconds = call.args['seconds'];
+        if (seconds == null) return null;
+        return JevRoutineStep(
+          action: 'set_timer',
+          args: <String, Object?>{'seconds': seconds},
+          label: 'timer $seconds',
+        );
+      case 'cancel_timers':
+        final String scope = call.args['scope']?.toString() ?? 'all';
+        return JevRoutineStep(
+          action: 'cancel_timers',
+          args: <String, Object?>{'scope': scope},
+          label: 'cancel timers',
+        );
+      case 'play_music':
+      case 'pause_music':
+      case 'next_song':
+      case 'previous_song':
+      case 'set_wifi':
+      case 'set_bluetooth':
+      case 'set_dnd':
+      case 'set_airplane_mode':
+      case 'brightness_up':
+      case 'brightness_down':
+      case 'volume_up':
+      case 'volume_down':
+      case 'set_alarm':
+      case 'cancel_alarms':
+        return JevRoutineStep(
+          action: call.action,
+          args: Map<String, Object?>.from(call.args),
+          label: call.action,
+        );
+      default:
+        return null;
+    }
+  }
+
+  JevRoutineCandidate? _observeRoutine(SystemActionCall call) {
+    final JevRoutineStep? step = _routineStepFor(call);
+    if (step == null) return null;
+    final JevRoutineCandidate? offer = _jevRoutines.record(step);
+    _saveJevRoutines();
+    return offer;
+  }
+
+  void _saveJevRoutines() {
+    final MeshService? mesh = widget.mesh;
+    if (mesh == null) return;
+    mesh.store.jevRoutines = _jevRoutines.save();
+    unawaited(mesh.store.save());
+  }
+
+  void _appendRoutineOffer(JevRoutineCandidate offer, {required bool spoken}) {
+    if (!mounted) return;
+    setState(() => _thread.add(NexusMockMessage(offer.offerLine)));
+    _persistThread();
+    _scrollToLatest();
+    if (spoken && _maySpeak) {
+      unawaited(SpeechOutput.current.speak(offer.offerLine));
+    }
+  }
+
+  Future<void> _runRoutine(
+    JevRoutineCandidate routine,
+    int index, {
+    required bool spoken,
+  }) async {
+    if (!mounted || index >= _thread.length) return;
+    final List<NexusMockMessage> lines = <NexusMockMessage>[];
+    final List<String> spokenLines = <String>[];
+    for (final JevRoutineStep step in routine.steps) {
+      final SystemActionOutcome outcome = await _executeSystemAction(
+        SystemActionCall(step.action, Map<String, Object?>.from(step.args)),
+      );
+      if (!mounted) return;
+      lines.add(
+        NexusMockMessage(outcome.message, system: true, ok: outcome.ok),
+      );
+      if (outcome.ok) spokenLines.add(outcome.message);
+    }
+    if (!mounted || index >= _thread.length) return;
+    setState(() {
+      _thread.removeAt(index);
+      _thread.insertAll(index.clamp(0, _thread.length), lines);
+    });
+    _persistThread();
+    _scrollToLatest();
+    if (spoken && _maySpeak && spokenLines.isNotEmpty) {
+      unawaited(SpeechOutput.current.speak(spokenLines.join(' ')));
     }
   }
 
@@ -3333,6 +3537,44 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       _answerLiveLocally('Okay.', turn);
       return;
     }
+    String liveRead = prompt;
+    final JevClarify? liveClarify = _jevClarify;
+    _jevClarify = null;
+    if (liveClarify != null) {
+      final String answer = jevNormalize(prompt);
+      for (final MapEntry<String, String> entry
+          in liveClarify.options.entries) {
+        if (answer == entry.key || answer.startsWith('${entry.key} ')) {
+          liveRead = entry.value;
+          break;
+        }
+      }
+    }
+    final List<String> liveHistory = List<String>.unmodifiable(_recentTurns);
+    _rememberJevTurn(prompt);
+    final JevRoutineCandidate? liveRoutine = _jevRoutines.trigger(liveRead);
+    if (liveRoutine != null) {
+      final List<String> messages = <String>[];
+      for (final JevRoutineStep step in liveRoutine.steps) {
+        final SystemActionOutcome outcome = await _executeSystemAction(
+          SystemActionCall(step.action, Map<String, Object?>.from(step.args)),
+        );
+        if (!mounted || !_liveOpen || turn != _liveTurns) return;
+        messages.add(outcome.message);
+      }
+      final String said = messages.join(' ');
+      setState(() {
+        _liveThinking = false;
+        _liveAnswering = false;
+        _liveIdle = _LivePhase.waiting;
+        _liveSaid = said;
+        _liveAnswerText = '';
+        _addLiveTurn(NexusMockMessage(said, system: true, ok: true));
+      });
+      _syncLive();
+      _speakThenListen(said);
+      return;
+    }
     // A spoken clock question gets the same treatment as a typed one: the shell
     // answers from the phone's clock, and the model — which would invent a time
     // — is never asked. It is shown and said exactly as an action result is.
@@ -3358,8 +3600,14 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // Jev's fast path, spoken: the same decider, threshold and route table as a
     // typed turn, so "what's on my list" or "set a timer on my phone" is just
     // as fast said out loud as typed.
-    final JevDecision liveDecision = await _jevDecider.decide(prompt);
-    final JevRoute liveRoute = _jevRouter.route(liveDecision, sentence: prompt);
+    final JevDecision liveDecision = await _jevDecider.decideWithHistory(
+      liveRead,
+      history: liveHistory,
+    );
+    final JevRoute liveRoute = _jevRouter.route(
+      liveDecision,
+      sentence: liveRead,
+    );
     final String liveMs = (liveDecision.elapsedMicros / 1000).toStringAsFixed(
       1,
     );
@@ -3394,6 +3642,12 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
             );
             message = outcome.message;
             ok = outcome.ok;
+            if (outcome.ok) {
+              final JevRoutineCandidate? offer = _observeRoutine(
+                liveRoute.call,
+              );
+              if (offer != null) message = '$message ${offer.offerLine}';
+            }
           }
         case JevReminderRoute():
           message = await _performJevReminder(liveRoute);
@@ -3406,20 +3660,26 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
           message = liveRoute.reply;
         case JevListRoute():
           message = _jevListAnswer();
+        case JevClarifyRoute():
+          _jevClarify = liveRoute.clarify;
+          message = liveRoute.clarify.question;
         case JevFallthroughRoute():
           break;
       }
       if (!mounted || !_liveOpen || turn != _liveTurns) return;
+      final String shown = liveDecision.guess == null
+          ? message
+          : '${liveDecision.guess}\n$message';
       setState(() {
         _liveThinking = false;
         _liveAnswering = false;
         _liveIdle = _LivePhase.waiting;
-        _liveSaid = message;
+        _liveSaid = shown;
         _liveAnswerText = '';
-        _addLiveTurn(NexusMockMessage(message, system: true, ok: ok));
+        _addLiveTurn(NexusMockMessage(shown, system: true, ok: ok));
       });
       _syncLive();
-      _speakThenListen(message);
+      _speakThenListen(shown);
       return;
     }
     // The weather, for the same reason and with the same sentence a typed
