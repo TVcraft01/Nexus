@@ -10,6 +10,11 @@ device. Add **"on my phone"** or **"on my pc"** to a command to send it to a
 paired device; Nexus asks that device to run it and says the answer that device
 gives.
 
+A sentence that starts like a command but matches nothing answers in one plain
+sentence — "I did not get that. Try 'set a timer for 5 minutes'." — and never
+asks the assistant model. Only a real question (or an open-ended request) goes
+to the assistant.
+
 ## What the fast path does
 
 1. Jev returns an **intent label**, a **confidence**, and the **slots** it got
@@ -88,7 +93,7 @@ permission it needs, and where it works. "Android" means the Nexus phone app.
 
 | Command | Say | Nexus replies | Permission | Platforms and limits |
 | --- | --- | --- | --- | --- |
-| Set a timer | "set a timer for 10 minutes", "start a 5 minute timer", "timer for 30 seconds" (also "ten minutes", "1 hour 30 minutes") | "Timer set for 10 minutes." | None on Android (Clock app). Linux uses desktop notifications while Nexus is open | Android, Linux PC. Windows and Mac say so in one sentence |
+| Set a timer | "set a timer for 10 minutes", "set a 5min timer", "start a 5 minute timer", "timer 5", "timer for 30 seconds", "half an hour", "an hour and a half", "1h30" (also "ten minutes", "1 hour 30 minutes") | Android: "Timer set for 10 minutes; it will ring in the clock app." If the Clock app refuses: "Timer set for 10 minutes; your clock app refused, so Nexus will ring instead." Linux: "Timer set for 10 minutes." | None on Android (Clock app timer plus Nexus's own fallback alarm). Linux uses desktop notifications while Nexus is open | Android, Linux PC. Windows and Mac say so in one sentence |
 | Cancel timers | "cancel my timers", "cancel the timer", "stop my timer", "clear all timers" | Android: "Dismissed finished timers. A timer that is still running can only be stopped in the Clock app." Linux: "Timer cancelled." or "There is no timer running." | None for timers Nexus tracks | Android, Linux PC. Android does not let an app stop a running Clock timer, and Nexus says so |
 | How long is left | "how long is left", "how much time is left", "timer status" | "9 min 59 sec left." (or "No timer is running.") | None | Android, Linux PC. Reports timers Nexus set; a timer started in the Clock app is not visible to an app |
 
@@ -96,7 +101,7 @@ permission it needs, and where it works. "Android" means the Nexus phone app.
 
 | Command | Say | Nexus replies | Permission | Platforms and limits |
 | --- | --- | --- | --- | --- |
-| Set an alarm | "set an alarm for 7", "set an alarm for 7am", "wake me up at 6:45", "alarm for 8:30 pm" | "Alarm set for 07:00." | Android alarm permission (SET_ALARM). Linux uses desktop notifications while Nexus is open | Android, Linux PC. Windows and Mac say so in one sentence |
+| Set an alarm | "set an alarm for 7", "set an alarm for 7am", "set a 7am alarm", "set an alarm for 0730", "set an alarm for 7h30", "wake me up at 6:45", "alarm for 8:30 pm" | "Alarm set for 07:00." | Android alarm permission (SET_ALARM). Linux uses desktop notifications while Nexus is open | Android, Linux PC. Windows and Mac say so in one sentence |
 | Cancel alarms | "cancel my alarm", "cancel all my alarms", "turn off my alarm", "dismiss my alarm" | "Alarm cancelled." / "All alarms cancelled." | Android alarm permission (SET_ALARM) | Android, Linux PC. Windows and Mac say so in one sentence |
 
 ### Reminders (all three kinds go through the Jev decider)
@@ -135,7 +140,7 @@ permission it needs, and where it works. "Android" means the Nexus phone app.
 | --- | --- | --- | --- | --- |
 | Volume up | "volume up", "turn the volume up", "turn it up", "louder" | "Volume up." | Android audio volume access; Linux `pactl` | Android, Linux PC. Windows and Mac say so in one sentence |
 | Volume down | "volume down", "turn the volume down", "turn it down", "quieter" | "Volume down." | Android audio volume access; Linux `pactl` | Android, Linux PC. Windows and Mac say so in one sentence |
-| Brightness up | "brightness up", "turn the brightness up", "brighter" | "Brightness up." (or "Brightness set to 60%.") | Android screen brightness (writing system settings needs "modify system settings"); Linux `xrandr` (X11) | Android, Linux PC. On Linux the change resets at logout or when the display is unplugged. Windows and Mac say so in one sentence |
+| Brightness up | "brightness up", "turn the brightness up", "brighter" | "Brightness up." (or "Brightness set to 60%.") | Android screen brightness (writing system settings needs "modify system settings"); Linux `xrandr` (X11) | Android, Linux PC. A refusal or settings fallback (panel opened, switch still off) is shown with an information mark, never a success tick. On Linux the change resets at logout or when the display is unplugged. Windows and Mac say so in one sentence |
 | Brightness down | "brightness down", "turn the brightness down", "dimmer" | "Brightness down." | Same as above | Android, Linux PC. Windows and Mac say so in one sentence |
 | Set brightness | "set brightness to 60", "brightness 40", "set brightness to 80%" | "Brightness set to 60%." | Same as above | Android, Linux PC. Windows and Mac say so in one sentence |
 

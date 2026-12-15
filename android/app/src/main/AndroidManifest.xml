@@ -54,6 +54,10 @@
              check, and the action would report "no app installed" on a phone
              that has one. -->
         <intent><action android:name="android.intent.action.MUSIC_PLAYER"/></intent>
+        <!-- The Clock app's timer intents: Nexus asks the system timer to ring
+             alongside its own alarm when a timer is set. -->
+        <intent><action android:name="android.intent.action.SET_TIMER"/></intent>
+        <intent><action android:name="android.intent.action.DISMISS_TIMER"/></intent>
     </queries>
     <!-- The three android:icon lines in this file — this one and the two
          activity aliases below — are rewritten wholesale by

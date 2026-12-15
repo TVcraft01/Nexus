@@ -1187,6 +1187,14 @@ class DeviceSystemActions implements SystemActions {
         final String mm = minute.toString().padLeft(2, '0');
         return 'Alarm set for $hh:$mm.';
       case 'set_timer':
+        // Android says whether the phone's clock app took the timer or whether
+        // Nexus's own alarm will ring instead; keep that sentence so the reply
+        // tells the user where it will ring.
+        final String? said = result?.message.trim();
+        if (said != null &&
+            (said.contains('clock app') || said.contains('Nexus will ring'))) {
+          return said;
+        }
         return 'Timer set for ${_duration(call.args['seconds']! as int)}.';
       case 'play_music':
         // The shell knows what it asked the phone to do and not what came out

@@ -37,7 +37,8 @@ class JevRuleEngine {
     final String norm = jevNormalize(sentence);
     if (norm.isEmpty) return null;
     final DateTime at = now ?? DateTime.now();
-    final (String core, String? device) = jevStripDevice(norm);
+    final (String rawCore, String? device) = jevStripDevice(norm);
+    final String core = _stripPoliteness(rawCore);
     if (core.isEmpty) return null;
 
     // "remind me ..." is one family whose kind (time, place, task) comes from
@@ -55,6 +56,22 @@ class JevRuleEngine {
         return JevRuleMatch(intent: command.id, slots: slots);
       }
     }
+    // A bare length of time ("5min", "half an hour", "1h30") is a timer
+    // request even without the word "timer". A bare plain number is not:
+    // "5" could be an answer to a question, so only unit words or "half"
+    // trigger this fallback.
+    final bool lengthWords = RegExp(
+      r'\d\s*(?:hours?|hrs?|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)(?:\b|\d)|\bhalf\b|^(?:a|an)\s+(?:hour|minute|second)\b',
+    ).hasMatch(core);
+    if (lengthWords) {
+      final int? seconds = jevParseDuration(core);
+      if (seconds != null) {
+        return JevRuleMatch(
+          intent: 'timer.set',
+          slots: JevSlots(time: core, seconds: seconds, device: device),
+        );
+      }
+    }
     return null;
   }
 
@@ -67,7 +84,8 @@ class JevRuleEngine {
     final String norm = jevNormalize(sentence);
     if (norm.isEmpty) return const JevSlots();
     final DateTime at = now ?? DateTime.now();
-    final (String core, String? device) = jevStripDevice(norm);
+    final (String rawCore, String? device) = jevStripDevice(norm);
+    final String core = _stripPoliteness(rawCore);
     if (core.isEmpty) return const JevSlots();
     if (intent.startsWith('reminder.')) {
       final JevRuleMatch? parsed = _matchReminder(core, at, device);
@@ -84,7 +102,29 @@ class JevRuleEngine {
         if (slots != null) return slots;
       }
     }
+    if (intent == 'timer.set') {
+      final int? seconds = jevParseDuration(core);
+      if (seconds != null) {
+        return JevSlots(time: core, seconds: seconds, device: device);
+      }
+    }
     return _fallbackSlots(core, device);
+  }
+
+  /// Drops a polite lead-in ("please", "can you") so "can you turn on
+  /// Wi-Fi" reaches the same rules as "turn on Wi-Fi".
+  static String _stripPoliteness(String core) {
+    var s = core.trim();
+    for (int i = 0; i < 2; i++) {
+      final String before = s;
+      s = s.replaceFirst(RegExp(r'^(?:please|pls)\s+'), '');
+      s = s.replaceFirst(
+        RegExp(r'^(?:can|could|would|will)\s+you(?:\s+please)?\s+'),
+        '',
+      );
+      if (s == before) break;
+    }
+    return s.trim();
   }
 
   /// Generic slots read without a pattern match: device, app name, and one

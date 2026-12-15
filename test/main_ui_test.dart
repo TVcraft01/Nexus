@@ -5556,7 +5556,10 @@ void main() {
     }
 
     ollama.reply = '{"action":"set_timer","seconds":300}';
-    await ask('please begin a countdown of five minutes');
+    // A statement with a request in it, not a bare command: commands are
+    // answered by the shell's Jev reader, while this test pins the path where
+    // the assistant itself proposes an action and its line becomes the reply.
+    await ask('I need to focus: begin a countdown of five minutes');
     expect(find.text('Timer set for 5 minutes.'), findsOneWidget);
     expect(phone.calls.single.$1, AgentActions.timerSet);
 
@@ -5570,7 +5573,7 @@ void main() {
     // the flashlight" by setting the timer again.
     final List<AiTurn> history = ollama.histories.last;
     expect(history.map((AiTurn turn) => turn.text), <String>[
-      'please begin a countdown of five minutes',
+      'I need to focus: begin a countdown of five minutes',
       'Timer set for 5 minutes.',
     ]);
     expect(

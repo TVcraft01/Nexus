@@ -13,6 +13,7 @@ import 'package:nexus/core/log_service.dart';
 import 'package:nexus/core/ollama_service.dart';
 import 'package:nexus/core/on_device_model.dart';
 import 'package:nexus/core/onboarding.dart';
+import 'package:nexus/core/jev/jev_unknown.dart';
 import 'package:nexus/core/system_actions.dart';
 import 'package:nexus/main_ui.dart';
 
@@ -32,12 +33,14 @@ class _CountingBrain extends OllamaService {
 class _Phone extends DeviceActionBackend {
   final List<String> calls = <String>[];
   final List<Map<String, dynamic>> arguments = <Map<String, dynamic>>[];
+  bool ok = true;
+  String message = 'Done.';
 
   @override
   Future<ActionResult> run(String action, Map<String, dynamic> args) async {
     calls.add(action);
     arguments.add(args);
-    return const ActionResult(true, 'Done.');
+    return ActionResult(ok, message);
   }
 }
 
@@ -140,5 +143,39 @@ void main() {
     expect(log, contains('JEV: fast path missed'));
     expect(log, contains('AI: answer in'));
     expect(log, contains('old path after JEV took'));
+  });
+
+  testWidgets('a command nothing understands answers in one sentence, no model',
+      (WidgetTester tester) async {
+    await pumpShell(tester);
+    await send(tester, 'set the flux capacitor to eleven');
+
+    expect(find.text(kJevUnknownCommandReply), findsOneWidget);
+    expect(brain.asked, 0);
+    // The plain sentence is a normal bubble: no purple tick, no system pill.
+    expect(find.byKey(kNexusSystemBubble), findsNothing);
+    expect(find.byIcon(Icons.check_circle_outline), findsNothing);
+  });
+
+  testWidgets('a timer tick is shown only for a real success',
+      (WidgetTester tester) async {
+    await pumpShell(tester);
+    await send(tester, 'set a timer for 10 minutes');
+    expect(find.byType(NexusSystemBubble), findsOneWidget);
+    expect(
+      tester.widget<NexusSystemBubble>(find.byType(NexusSystemBubble)).ok,
+      isTrue,
+    );
+    expect(find.byIcon(Icons.check_circle_outline), findsOneWidget);
+
+    phone.ok = false;
+    phone.message = 'That did not work.';
+    await send(tester, 'set a timer for 5 minutes');
+    final NexusSystemBubble failed = tester.widget<NexusSystemBubble>(
+      find.byType(NexusSystemBubble).last,
+    );
+    expect(failed.ok, isFalse);
+    expect(find.byIcon(Icons.check_circle_outline), findsOneWidget);
+    expect(find.byIcon(Icons.info_outline), findsWidgets);
   });
 }

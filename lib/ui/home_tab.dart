@@ -577,13 +577,13 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   void _showHivePill(String text) {
     if (_liveOpen) {
       setState(() {
-        _addLiveTurn(NexusMockMessage(text, system: true));
+        _addLiveTurn(NexusMockMessage(text, system: true, ok: false));
       });
       _syncLive();
       return;
     }
     setState(() {
-      _thread.add(NexusMockMessage(text, system: true));
+      _thread.add(NexusMockMessage(text, system: true, ok: false));
     });
     _persistThread();
     _scrollToLatest();
@@ -838,7 +838,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     if (!mounted || lines.isEmpty) return;
     setState(() {
       for (final String line in lines) {
-        _thread.add(NexusMockMessage(line, system: true));
+        _thread.add(NexusMockMessage(line, system: true, ok: true));
       }
     });
     _persistThread();
@@ -1046,6 +1046,17 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         question: half.question!,
       );
       _sayLocally(half.question!, index, spoken: spoken);
+      return;
+    }
+    // A command-like sentence no reader understood is answered here, never
+    // handed to the assistant: a phone with no model would answer it with
+    // "Chat needs a model to answer", which is not an answer to the command.
+    if (jevLooksLikeCommand(read)) {
+      LogService.instance.log(
+        'JEV: command not understood — answered locally',
+      );
+      _jevFastMicrosBeforeAssistant = null;
+      _sayLocally(kJevUnknownCommandReply, index, spoken: spoken);
       return;
     }
     unawaited(_answer(read, index, spoken: spoken));
@@ -1318,7 +1329,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         if (!mounted) return;
         final String line = 'Reminder: ${reminder.text}.';
         setState(() {
-          _thread.add(NexusMockMessage(line, system: true));
+          _thread.add(NexusMockMessage(line, system: true, ok: true));
         });
         _persistThread();
         _scrollToLatest();
@@ -1497,8 +1508,8 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
             LocationReminderSetup(geofences: _jevGeofences);
         return setup.register(
           allowed: true,
-          what: item,
-          where: route.place ?? '',
+          title: item,
+          place: route.place ?? '',
           onPersist: (LocationReminder r) {
             mesh.store.addPlaceReminder(r.toJson());
             unawaited(mesh.store.save());
@@ -1520,7 +1531,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     }
     for (final LocationReminder p in _jevPlaces) {
       if (p.fired) continue;
-      items.add('${p.what} at ${p.whereQuery}');
+      items.add('${p.title} at ${p.placeName}');
     }
     items.addAll(_jevTasks);
     if (items.isEmpty) return 'Your list is empty.';
@@ -1905,6 +1916,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         NexusMockMessage(
           'Received ${file.name} from ${file.fromName}',
           system: true,
+          ok: true,
           imagePath: file.isImage ? file.path : null,
           filePath: file.isImage ? null : file.path,
           attachmentName: file.name,
@@ -2239,7 +2251,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         if (mounted && memoryLines.isNotEmpty) {
           setState(() {
             for (final String line in memoryLines) {
-              _thread.add(NexusMockMessage(line, system: true));
+              _thread.add(NexusMockMessage(line, system: true, ok: true));
             }
           });
           _persistThread();
@@ -2262,7 +2274,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       setState(() {
         _thread.removeAt(index);
         for (final (int at, String line) in memoryLines.indexed) {
-          _thread.insert(index + at, NexusMockMessage(line, system: true));
+          _thread.insert(
+            index + at,
+            NexusMockMessage(line, system: true, ok: true),
+          );
         }
       });
       _persistThread();
@@ -2286,7 +2301,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     if (memoryLines.isNotEmpty) {
       setState(() {
         for (final (int at, String line) in memoryLines.indexed) {
-          _thread.insert(index + 1 + at, NexusMockMessage(line, system: true));
+          _thread.insert(
+            index + 1 + at,
+            NexusMockMessage(line, system: true, ok: true),
+          );
         }
       });
     }
@@ -3229,6 +3247,12 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       });
       _syncLive();
       _speakThenListen(outcome.message);
+      return;
+    }
+    // The same rule as the thread: a command nothing understood says one
+    // plain sentence instead of asking the assistant for a model.
+    if (jevLooksLikeCommand(prompt)) {
+      _answerLiveLocally(kJevUnknownCommandReply, turn);
       return;
     }
     final StringBuffer buffer = StringBuffer();
