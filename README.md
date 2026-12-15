@@ -145,7 +145,10 @@ runner. Without them, CI still builds, but signs with a throwaway key, which
 Android will not install over an existing Nexus — the job log says so.
 
 The old key was committed here with its password and stayed public for about
-108 days. Treat it as burned and never sign with it again. `docs/SECURITY.md`
+108 days. Treat it as burned and never sign with it again. A new key has been
+in use since 2026-12-15: it lives only in the four CI secrets, its SHA-256
+fingerprint is in `docs/SECURITY.md`, and installing its build over an app
+signed with the old key needs one uninstall first. `docs/SECURITY.md`
 has the incident, the dates, the keytool command that makes a new key and its
 four-line `android/key.properties`, what to do if Nexus is on a store (the Play
 Console upload-key reset), and what history cleanup would cost.
