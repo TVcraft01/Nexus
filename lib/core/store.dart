@@ -526,6 +526,17 @@ class NexusStore {
     _agentSection()['reminders'] = List<String>.of(value);
   }
 
+  /// Task reminders with no time or place ("remind me to call mom"), kept as
+  /// plain text on this device so they survive a restart and show up in
+  /// "what is on my list".
+  List<String> get jevTasks => List<String>.from(
+    (_data['jevTasks'] as List?) ?? const <String>[],
+  );
+
+  set jevTasks(List<String> value) {
+    _data['jevTasks'] = List<String>.of(value);
+  }
+
   Map<String, dynamic> _agentSection() =>
       _data.putIfAbsent('agent', () => <String, dynamic>{})
           as Map<String, dynamic>;

@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart'
 import 'package:flutter/services.dart' show MethodChannel;
 
 import 'agent_contract.dart';
+import 'jev/jev_timers.dart' show jevDurationText;
 import 'screen_capture.dart';
 import 'system_command.dart';
 
@@ -66,43 +67,39 @@ String platformName([TargetPlatform? platform]) {
 /// one still gets no bare verdict, but it also gets no invented claim about
 /// which systems can do it — see [notOnThisSystem].
 const _gapWords = <String, (String what, String where)>{
-  AgentActions.appOpen: ('open apps by name', 'Windows, Linux and your phone'),
+  AgentActions.appOpen: ('open apps by name', 'Linux and your phone'),
   AgentActions.appClose: ('close apps for you', 'your phone'),
   AgentActions.screenshot: (
     'take a screenshot',
     'Windows, Linux and your phone',
   ),
-  AgentActions.batteryGet: (
-    'read the battery',
-    'Windows, Linux and your phone',
-  ),
+  AgentActions.batteryGet: ('read the battery', 'Linux and your phone'),
   AgentActions.brightnessSet: (
     'change the brightness',
-    'Windows, Linux and your phone',
+    'Linux and your phone',
   ),
   AgentActions.flashlightToggle: ('use the flashlight', 'your phone'),
   AgentActions.wifiToggle: (
-    'open your Wi-Fi settings',
-    'Windows, Linux and your phone',
+    'switch Wi-Fi',
+    'Linux and your phone',
   ),
   AgentActions.bluetoothToggle: (
-    'open your Bluetooth settings',
-    'Windows, Linux and your phone',
+    'switch Bluetooth',
+    'Linux and your phone',
   ),
   AgentActions.lockScreen: (
     'lock the screen for you',
     'Windows, Linux and your phone',
   ),
-  AgentActions.mediaPlay: (
-    'control your music',
-    'Windows, Linux and your phone',
-  ),
+  AgentActions.mediaPlay: ('control your music', 'Linux and your phone'),
   AgentActions.musicPlay: ('open your music player', 'your phone'),
-  AgentActions.alarmSet: ('set an alarm', 'Windows and your phone'),
-  AgentActions.volumeSet: (
-    'change the volume',
-    'Windows, Linux and your phone',
-  ),
+  AgentActions.alarmSet: ('set an alarm', 'Linux and your phone'),
+  AgentActions.alarmDismiss: ('cancel alarms', 'Linux and your phone'),
+  AgentActions.timerSet: ('set a timer', 'Linux and your phone'),
+  AgentActions.timerCancel: ('cancel timers', 'Linux and your phone'),
+  AgentActions.volumeSet: ('change the volume', 'Linux and your phone'),
+  AgentActions.ringerSet: ('change the ringer', 'your phone'),
+  AgentActions.dndSet: ('change Do Not Disturb', 'your phone'),
   AgentActions.calendarRead: ('read your calendar', 'your phone'),
 };
 
@@ -155,7 +152,7 @@ DeviceActionBackend deviceActionBackend() {
     return RealDeviceActionBackend();
   }
   if (defaultTargetPlatform == TargetPlatform.linux) {
-    return DesktopDeviceActionBackend();
+    return DesktopDeviceActionBackend(localCommands: true);
   }
   return const UnavailableDeviceActionBackend();
 }
@@ -230,6 +227,8 @@ class RealDeviceActionBackend implements DeviceActionBackend {
           AgentActions.brightnessSet => 'brightness',
           AgentActions.appOpen => 'openApp',
           AgentActions.appClose => 'closeApp',
+          AgentActions.ringerSet => 'ringer',
+          AgentActions.dndSet => 'dnd',
           AgentActions.musicPlay => 'playMusic',
           AgentActions.callPlace => 'callNumber',
           AgentActions.messageSend => 'sendText',
@@ -305,10 +304,19 @@ class DesktopDeviceActionBackend implements DeviceActionBackend {
   /// [run] is how a program is launched. The product leaves it null and uses
   /// the system runner; a test passes a recorder so the suite can assert what
   /// would have run without opening a browser or popping a notification.
-  DesktopDeviceActionBackend({CommandRunner? run})
+  ///
+  /// [localCommands] turns on the Linux PC command set (alarms, battery,
+  /// brightness, volume, Wi-Fi, Bluetooth, media, apps). Direct construction
+  /// keeps the older limited surface so existing callers and tests keep their
+  /// behaviour; [deviceActionBackend] enables the full set on Linux.
+  DesktopDeviceActionBackend({CommandRunner? run, this.localCommands = false})
     : _run = run ?? systemCommandRunner;
 
   final CommandRunner _run;
+  final bool localCommands;
+
+  final List<Timer> _timers = <Timer>[];
+  final List<Timer> _alarms = <Timer>[];
 
   @override
   Future<(double, double)?> currentLocation() async => null;
@@ -318,11 +326,36 @@ class DesktopDeviceActionBackend implements DeviceActionBackend {
 
   @override
   Future<ActionResult> run(String action, Map<String, dynamic> args) async {
+    if (action == AgentActions.timerSet) return _timer(args);
+    if (action == AgentActions.webSearch) return _webSearch(args);
+    if (!localCommands) {
+      return ActionResult(false, notOnThisSystem(action));
+    }
     switch (action) {
-      case AgentActions.timerSet:
-        return _timer(args);
-      case AgentActions.webSearch:
-        return _webSearch(args);
+      case AgentActions.timerCancel:
+        return _cancelTimers();
+      case AgentActions.alarmSet:
+        return _setAlarm(args);
+      case AgentActions.alarmDismiss:
+        return _dismissAlarm(args['scope']?.toString() ?? 'next');
+      case AgentActions.batteryGet:
+        return _battery();
+      case AgentActions.brightnessSet:
+        return _brightness(args);
+      case AgentActions.volumeSet:
+        return _volume(args);
+      case AgentActions.wifiToggle:
+        return _radioRadio('wifi', args['mode']?.toString() ?? 'on');
+      case AgentActions.bluetoothToggle:
+        return _radioRadio('bluetooth', args['mode']?.toString() ?? 'on');
+      case AgentActions.mediaPlay ||
+          AgentActions.mediaPause ||
+          AgentActions.mediaNext ||
+          AgentActions.mediaPrev ||
+          'mediaKey':
+        return _media(action, args);
+      case AgentActions.appOpen:
+        return _openApp(args['query']?.toString() ?? '');
       default:
         return ActionResult(false, notOnThisSystem(action));
     }
@@ -333,6 +366,16 @@ class DesktopDeviceActionBackend implements DeviceActionBackend {
     if (seconds is! int || seconds <= 0) {
       return const ActionResult(false, 'I need a duration — like "5 minutes".');
     }
+    if (localCommands) {
+      unawaited(_notify('Nexus · Timer', 'Timer set for $seconds seconds.'));
+      late final Timer timer;
+      timer = Timer(Duration(seconds: seconds), () {
+        _timers.remove(timer);
+        unawaited(_notify('Nexus · Timer', 'Timer finished.'));
+      });
+      _timers.add(timer);
+      return ActionResult(true, 'Timer set for ${jevDurationText(seconds)}.');
+    }
     unawaited(_notify('Nexus · Timer', 'Timer set for $seconds seconds.'));
     unawaited(
       _run('sh', [
@@ -341,6 +384,317 @@ class DesktopDeviceActionBackend implements DeviceActionBackend {
       ]).catchError((_) => ProcessResult(0, 0, '', '')),
     );
     return ActionResult(true, 'Timer set for $seconds seconds.');
+  }
+
+  Future<ActionResult> _cancelTimers() async {
+    if (_timers.isEmpty) {
+      return const ActionResult(true, 'There is no timer running.');
+    }
+    for (final Timer timer in _timers) {
+      timer.cancel();
+    }
+    _timers.clear();
+    return const ActionResult(true, 'Timer cancelled.');
+  }
+
+  Future<ActionResult> _setAlarm(Map<String, dynamic> args) async {
+    final Object? hourArg = args['hour'];
+    final Object? minuteArg = args['minute'];
+    if (hourArg is! int || minuteArg is! int) {
+      return const ActionResult(
+        false,
+        'I need a time — like "7am" or "14:30".',
+        needsDetail: true,
+      );
+    }
+    final DateTime now = DateTime.now();
+    DateTime due = DateTime(now.year, now.month, now.day, hourArg, minuteArg);
+    if (!due.isAfter(now)) due = due.add(const Duration(days: 1));
+    final Duration wait = due.difference(now);
+    late final Timer alarm;
+    alarm = Timer(wait, () {
+      _alarms.remove(alarm);
+      unawaited(
+        _notify('Nexus · Alarm', 'Alarm for ${_hhmm(hourArg, minuteArg)}.'),
+      );
+    });
+    _alarms.add(alarm);
+    return ActionResult(true, 'Alarm set for ${_hhmm(hourArg, minuteArg)}.');
+  }
+
+  Future<ActionResult> _dismissAlarm(String scope) async {
+    if (_alarms.isEmpty) {
+      return ActionResult(
+        true,
+        scope == 'all'
+            ? 'There are no alarms to cancel.'
+            : 'There is no alarm to cancel.',
+      );
+    }
+    if (scope == 'all') {
+      for (final Timer alarm in _alarms) {
+        alarm.cancel();
+      }
+      _alarms.clear();
+      return const ActionResult(true, 'All alarms cancelled.');
+    }
+    _alarms.removeLast().cancel();
+    return const ActionResult(true, 'Alarm cancelled.');
+  }
+
+  static String _hhmm(int hour, int minute) =>
+      '${hour.toString().padLeft(2, '0')}:${minute.toString().padLeft(2, '0')}';
+
+  Future<ActionResult> _battery() async {
+    try {
+      final Directory supply = Directory('/sys/class/power_supply');
+      if (!await supply.exists()) {
+        return const ActionResult(
+          false,
+          "I can't read the battery on this PC — it has no battery.",
+        );
+      }
+      for (final FileSystemEntity entity in await supply.list().toList()) {
+        if (entity is! Directory) continue;
+        final String name = entity.path.split('/').last;
+        if (!name.startsWith('BAT') && !name.startsWith('bat')) continue;
+        final File capacity = File('${entity.path}/capacity');
+        if (!await capacity.exists()) continue;
+        final int? level = int.tryParse((await capacity.readAsString()).trim());
+        if (level == null) continue;
+        return ActionResult(true, 'Battery at $level%.');
+      }
+    } catch (_) {
+      // Fall through to the honest sentence below.
+    }
+    return const ActionResult(
+      false,
+      "I can't read the battery on this PC — it has no battery.",
+    );
+  }
+
+  Future<ActionResult> _brightness(Map<String, dynamic> args) async {
+    final String mode = args['mode']?.toString() ?? 'up';
+    final Object? levelArg = args['level'];
+    try {
+      final ProcessResult current = await _run('xrandr', ['--current']);
+      if (current.exitCode != 0) {
+        return const ActionResult(
+          false,
+          "I couldn't change the brightness — xrandr did not answer on this PC "
+          '(a Wayland session needs its own slider).',
+        );
+      }
+      final String output = '${current.stdout}';
+      final RegExpMatch? primary = RegExp(
+        r'^(\S+) connected(?: primary)?',
+        multiLine: true,
+      ).firstMatch(output);
+      if (primary == null) {
+        return const ActionResult(
+          false,
+          "I couldn't change the brightness — no display is connected.",
+        );
+      }
+      final String display = primary.group(1)!;
+      final RegExpMatch? bright = RegExp(
+        r'Brightness:\s*([0-9.]+)',
+      ).firstMatch(output);
+      final double now = bright == null
+          ? 1.0
+          : (double.tryParse(bright.group(1)!) ?? 1.0);
+      final double target;
+      if (mode == 'set' && levelArg is int) {
+        target = (levelArg.clamp(1, 100) / 100).toDouble();
+      } else if (mode == 'down') {
+        target = (now - 0.1).clamp(0.1, 1.0).toDouble();
+      } else {
+        target = (now + 0.1).clamp(0.1, 1.0).toDouble();
+      }
+      final ProcessResult set = await _run('xrandr', [
+        '--output',
+        display,
+        '--brightness',
+        target.toStringAsFixed(2),
+      ]);
+      if (set.exitCode != 0) {
+        return const ActionResult(
+          false,
+          "I couldn't change the brightness — xrandr refused the change.",
+        );
+      }
+      final int pct = (target * 100).round();
+      if (mode == 'set') {
+        return ActionResult(true, 'Brightness set to $pct%.');
+      }
+      return ActionResult(
+        true,
+        mode == 'down' ? 'Brightness down.' : 'Brightness up.',
+      );
+    } catch (_) {
+      return const ActionResult(
+        false,
+        "I couldn't change the brightness — xrandr is not installed on this PC.",
+      );
+    }
+  }
+
+  Future<ActionResult> _volume(Map<String, dynamic> args) async {
+    final String mode = args['mode']?.toString() ?? 'up';
+    final Object? levelArg = args['level'];
+    final String change = mode == 'set' && levelArg is int
+        ? '${levelArg.clamp(0, 100)}%'
+        : mode == 'down'
+        ? '-5%'
+        : '+5%';
+    try {
+      final ProcessResult res = await _run('pactl', [
+        'set-sink-volume',
+        '@DEFAULT_SINK@',
+        change,
+      ]);
+      if (res.exitCode != 0) {
+        return const ActionResult(
+          false,
+          "I couldn't change the volume — PulseAudio (pactl) did not answer on "
+          'this PC.',
+        );
+      }
+      if (mode == 'set' && levelArg is int) {
+        return ActionResult(true, 'Volume set to ${levelArg.clamp(0, 100)}%.');
+      }
+      return ActionResult(
+        true,
+        mode == 'down' ? 'Volume down.' : 'Volume up.',
+      );
+    } catch (_) {
+      return const ActionResult(
+        false,
+        "I couldn't change the volume — pactl is not installed on this PC.",
+      );
+    }
+  }
+
+  Future<ActionResult> _radioRadio(String radio, String mode) async {
+    final String want = mode.toLowerCase() == 'off' ? 'off' : 'on';
+    if (radio == 'wifi') {
+      try {
+        final ProcessResult res = await _run('nmcli', [
+          'radio',
+          'wifi',
+          want,
+        ]);
+        if (res.exitCode == 0) {
+          return ActionResult(true, 'Wi-Fi $want.');
+        }
+      } catch (_) {}
+      return const ActionResult(
+        false,
+        "I couldn't switch Wi-Fi — NetworkManager (nmcli) did not answer on "
+        'this PC.',
+      );
+    }
+    try {
+      final ProcessResult res = await _run('bluetoothctl', ['power', want]);
+      if (res.exitCode == 0) {
+        return ActionResult(true, 'Bluetooth $want.');
+      }
+    } catch (_) {}
+    return const ActionResult(
+      false,
+      "I couldn't switch Bluetooth — bluetoothctl did not answer on this PC.",
+    );
+  }
+
+  Future<ActionResult> _media(String action, Map<String, dynamic> args) async {
+    final String mode = args['mode']?.toString() ?? '';
+    final bool pause = action == AgentActions.mediaPause || mode == 'pause';
+    final bool play =
+        action == AgentActions.mediaPlay ||
+        action == 'mediaKey' && mode == 'play';
+    final bool next =
+        action == AgentActions.mediaNext &&
+        (mode.isEmpty || mode == 'next');
+    final bool prev =
+        action == AgentActions.mediaPrev &&
+        (mode.isEmpty || mode == 'previous');
+    final String verb = pause
+        ? 'pause'
+        : prev
+        ? 'previous'
+        : next
+        ? 'next'
+        : play
+        ? 'play'
+        : '';
+    if (verb.isEmpty) {
+      return const ActionResult(
+        false,
+        "I couldn't control the music — playerctl does not have that key.",
+      );
+    }
+    try {
+      final ProcessResult res = await _run('playerctl', [verb]);
+      if (res.exitCode != 0) {
+        return const ActionResult(
+          false,
+          "I couldn't control the music — playerctl is not installed or no "
+          'player is running.',
+        );
+      }
+    } catch (_) {
+      return const ActionResult(
+        false,
+        "I couldn't control the music — playerctl is not installed on this PC.",
+      );
+    }
+    return ActionResult(
+      true,
+      switch (verb) {
+        'pause' => 'Paused.',
+        'next' => 'Next track.',
+        'previous' => 'Previous track.',
+        _ => 'Playing.',
+      },
+    );
+  }
+
+  Future<ActionResult> _openApp(String query) async {
+    final String q = query.trim();
+    if (q.isEmpty) {
+      return const ActionResult(
+        false,
+        'What app should I open?',
+        needsDetail: true,
+      );
+    }
+    final String lower = q.toLowerCase();
+    final List<String> candidates = lower == 'music' ||
+            lower == 'music player' ||
+            lower == 'my music'
+        ? const <String>['spotify', 'rhythmbox', 'lollypop', 'audacious', 'vlc']
+        : <String>[lower, lower.replaceAll(' ', '-')];
+    for (final String name in candidates) {
+      try {
+        final ProcessResult launch = await _run('gtk-launch', [name]);
+        if (launch.exitCode == 0) return ActionResult(true, 'Opened $q.');
+      } catch (_) {}
+      try {
+        final ProcessResult which = await _run('which', [name]);
+        if (which.exitCode == 0) {
+          await Process.start(
+            name,
+            const <String>[],
+            mode: ProcessStartMode.detached,
+          );
+          return ActionResult(true, 'Opened $q.');
+        }
+      } catch (_) {}
+    }
+    return ActionResult(
+      false,
+      "I couldn't find an app named \"$q\" on this PC.",
+    );
   }
 
   Future<ActionResult> _webSearch(Map<String, dynamic> args) async {

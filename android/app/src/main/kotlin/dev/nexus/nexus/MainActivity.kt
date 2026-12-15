@@ -3,6 +3,7 @@ package dev.nexus.nexus
 import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.NotificationManager
 import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -1218,6 +1219,8 @@ class MainActivity : FlutterActivity() {
                     args?.get("mode")?.toString() ?: "up",
                     (args?.get("level") as Number?)?.toInt(),
                 )
+                "ringer" -> setRinger(args?.get("mode")?.toString() ?: "silent")
+                "dnd" -> setDnd(args?.get("mode")?.toString() ?: "on")
                 "lock" -> mapOf(
                     "ok" to false,
                     "message" to "I can't lock the screen from an app — use the power button.",
@@ -1514,7 +1517,8 @@ class MainActivity : FlutterActivity() {
         hint?.trim()?.takeIf { it.isNotEmpty() }?.let { pkg ->
             if (tryLaunch(pkg)) return mapOf("ok" to true, "message" to "Opened $query.")
         }
-        val q = contactMatchKey(query)
+        val qRaw = contactMatchKey(query)
+        val q = qRaw.removePrefix("my ").removePrefix("the ").trim()
         if (q.isEmpty()) {
             return mapOf("ok" to false, "message" to "What app should I open?")
         }
@@ -1553,6 +1557,50 @@ class MainActivity : FlutterActivity() {
             } catch (e: Exception) {
                 Log.e(TAG, "direct launch of $label failed", e)
                 mapOf("ok" to false, "message" to "Could not open \"$query\".")
+            }
+        }
+        // 3) "open my music" / "open music": ask Android which installed apps
+        // handle the music category instead of keeping a short fixed list, so
+        // any player — Musify, Pulse, whichever is installed — is found.
+        val musicWords = setOf("music", "music player", "player", "my music")
+        if (q in musicWords) {
+            val musicIntent = Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_APP_MUSIC)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val players = packageManager.queryIntentActivities(musicIntent, 0)
+                .mapNotNull { ri ->
+                    val label = ri.loadLabel(packageManager)?.toString() ?: return@mapNotNull null
+                    label to ri.activityInfo.packageName
+                }
+                .distinctBy { it.second }
+                .sortedBy { it.first.lowercase() }
+            if (players.isNotEmpty()) {
+                try {
+                    startActivity(musicIntent)
+                    val shown = if (players.size == 1) "Opened ${players.first().first}." else "Opened your music player."
+                    return mapOf("ok" to true, "message" to shown)
+                } catch (e: Exception) {
+                    Log.e(TAG, "music category launch failed", e)
+                }
+            }
+            // No app declared itself a music app: search labels and packages
+            // for the word "music" or "player" before giving up.
+            val loose = packageManager.queryIntentActivities(launcher, 0)
+                .mapNotNull { ri ->
+                    val label = ri.loadLabel(packageManager)?.toString() ?: return@mapNotNull null
+                    val labelKey = contactMatchKey(label)
+                    val pkgKey = contactMatchKey(ri.activityInfo.packageName)
+                    if (labelKey.contains("music") || labelKey.contains("player") ||
+                        pkgKey.contains("music") || pkgKey.contains("player")) {
+                        label to ri.activityInfo.packageName
+                    } else null
+                }
+                .distinctBy { it.second }
+                .sortedBy { it.first.lowercase() }
+            loose.firstOrNull()?.let { (label, pkg) ->
+                if (tryLaunch(pkg)) {
+                    return mapOf("ok" to true, "message" to "Opened $label.")
+                }
             }
         }
         val suggestions = hits.take(3).joinToString { it.second }
@@ -3022,6 +3070,97 @@ class MainActivity : FlutterActivity() {
     }
 
     /// Opens a system settings panel (Wi-Fi, Bluetooth, display…).
+    /// "silent" / "ringer on": sets the phone's ringer mode and reads it back.
+    /// Some phones refuse while Do Not Disturb owns the sound mode, so a failed
+    /// change opens the sound settings with one plain sentence instead of
+    /// claiming the mode moved.
+    private fun setRinger(mode: String): Map<String, Any?> {
+        val wantSilent = !mode.equals("normal", true)
+        val am = getSystemService(AudioManager::class.java)
+        if (am != null) {
+            try {
+                am.ringerMode = if (wantSilent) {
+                    AudioManager.RINGER_MODE_SILENT
+                } else {
+                    AudioManager.RINGER_MODE_NORMAL
+                }
+            } catch (e: SecurityException) {
+                Log.i(TAG, "ringer mode refused: ${e.message}")
+            }
+            val now = am.ringerMode
+            val reached = if (wantSilent) {
+                now == AudioManager.RINGER_MODE_SILENT
+            } else {
+                now == AudioManager.RINGER_MODE_NORMAL
+            }
+            if (reached) {
+                return mapOf(
+                    "ok" to true,
+                    "message" to if (wantSilent) "Phone is silent." else "Ringer is on.",
+                )
+            }
+        }
+        return openSettingsPanel(
+            Settings.ACTION_SOUND_SETTINGS,
+            if (wantSilent)
+                "Android won't let an app switch to silent right now — I opened the sound settings, pick Silent there."
+            else
+                "Android didn't let Nexus switch the ringer on — I opened the sound settings, pick Ring there.",
+        )
+    }
+
+    /// "do not disturb" / "turn off DND": Android only allows this with the
+    /// Do Not Disturb access grant. Without it Nexus opens that one switch and
+    /// says so; with it, the filter is set and read back.
+    private fun setDnd(mode: String): Map<String, Any?> {
+        val wantOn = !mode.equals("off", true)
+        val nm = getSystemService(NotificationManager::class.java)
+        if (nm == null) {
+            return mapOf(
+                "ok" to false,
+                "message" to "This phone has no Do Not Disturb controls for Nexus to reach.",
+            )
+        }
+        if (!nm.isNotificationPolicyAccessGranted) {
+            return openSettingsPanel(
+                Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS,
+                "Do Not Disturb needs Android's Do Not Disturb access for Nexus — I opened the switch, turn Nexus on and ask me again.",
+            )
+        }
+        return try {
+            nm.setInterruptionFilter(
+                if (wantOn) {
+                    NotificationManager.INTERRUPTION_FILTER_NONE
+                } else {
+                    NotificationManager.INTERRUPTION_FILTER_ALL
+                },
+            )
+            val current = nm.currentInterruptionFilter
+            val reached = if (wantOn) {
+                current == NotificationManager.INTERRUPTION_FILTER_NONE
+            } else {
+                current == NotificationManager.INTERRUPTION_FILTER_ALL
+            }
+            if (reached) {
+                mapOf(
+                    "ok" to true,
+                    "message" to if (wantOn) "Do Not Disturb is on." else "Do Not Disturb is off.",
+                )
+            } else {
+                mapOf(
+                    "ok" to false,
+                    "message" to "Android did not change Do Not Disturb — check the mode in quick settings.",
+                )
+            }
+        } catch (e: SecurityException) {
+            Log.i(TAG, "Do Not Disturb refused: ${e.message}")
+            mapOf(
+                "ok" to false,
+                "message" to "Android did not let Nexus change Do Not Disturb — check its access switch in Settings.",
+            )
+        }
+    }
+
     private fun openSettingsPanel(action: String, done: String): Map<String, Any?> = try {
         startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         mapOf("ok" to true, "message" to done)

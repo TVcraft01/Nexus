@@ -90,6 +90,12 @@ String nexusClockAnswer({DateTime? now}) {
   return 'It\'s ${_clock(at)} on ${_date(at)}.';
 }
 
+/// The date as the shell answers it: "Today is Monday 15 December 2026."
+String nexusDateAnswer({DateTime? now}) {
+  final DateTime at = now ?? DateTime.now();
+  return 'Today is ${_date(at)}.';
+}
+
 /// [at] as "Sunday 19 October 2026, 14:24".
 ///
 /// Written out rather than handed to `intl`: this is one line of a prompt, it

@@ -17,6 +17,7 @@ class HomeTab extends StatefulWidget {
     this.wide = false,
     this.cramped = false,
     this.onOpenSettings,
+    this.mesh,
   });
 
   /// True when the window has no room for chrome beside an open keyboard.
@@ -51,6 +52,11 @@ class HomeTab extends StatefulWidget {
   /// on its own, and the dialog then offers only the way out.
   final VoidCallback? onOpenSettings;
 
+  /// The running mesh, when the app started one. Used for reminders that ring
+  /// in the background and for targeting a paired device; null in a widget
+  /// test that pumps this tab on its own.
+  final MeshService? mesh;
+
   /// Test seam for the silent launch check. The app never sets it; a widget
   /// test supplies a canned release instead of reaching GitHub.
   @visibleForTesting
@@ -63,6 +69,11 @@ class HomeTab extends StatefulWidget {
 /// The interpreter the composer reads half-commands with. Const and stateless,
 /// like the ones in fast_path.dart and system_actions.dart.
 const CommandInterpreter _commands = CommandInterpreter();
+
+/// The fields of a paired device Jev needs to target a command at it.
+/// Kept as a record so this part file does not have to name the mesh's own
+/// PairedDevice class (the shell's device list has a different one).
+typedef _JevPeer = ({String id, String name, String platform});
 
 /// A question the interpreter asked, waiting for its answer.
 ///
@@ -119,6 +130,26 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// already happened rather than as an app waiting to be used. What an empty
   /// thread shows instead is [_Welcome] — a heading, not a message.
   final List<NexusMockMessage> _thread = <NexusMockMessage>[];
+
+  /// Jev: the one local command decider (Laya on desktop where its server
+  /// runs, instant rules everywhere else) and the router that applies the
+  /// confidence threshold.
+  late final JevDecider _jevDecider = JevDecider.forThisDevice();
+  static const JevRouter _jevRouter = JevRouter();
+
+  /// Reminder state wired to the active shell: time reminders through the
+  /// engine, place reminders through the geofence setup, and task reminders
+  /// as a plain list. Persisted through the mesh store when one exists.
+  final ReminderEngine _jevReminders = ReminderEngine();
+  final ReminderAlarms _jevAlarms = ReminderAlarms();
+  final LocationGeofences _jevGeofences = LocationGeofences();
+  final List<LocationReminder> _jevPlaces = <LocationReminder>[];
+  final List<String> _jevTasks = <String>[];
+  LocationReminderSetup? _jevPlaceSetup;
+
+  /// Decider time for the turn that fell through to the assistant, so the old
+  /// path's own log line can show both measurements side by side.
+  int? _jevFastMicrosBeforeAssistant;
 
   /// Answers the user has thumbed up or down, by their index in [_thread].
   ///
@@ -589,6 +620,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     _receivedFiles = FileTransferService.instance.incoming.listen(
       _onFileReceived,
     );
+    _initJevReminders();
     _hiveNotices = HiveRouter.notices.listen(_onHiveNotice);
     HiveRouter.compute.addListener(_onHiveCompute);
     final LocalAiService brain = LocalAiService.current;
@@ -767,6 +799,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     _focus
       ..removeListener(_onChanged)
       ..dispose();
+    _jevReminders.removeListener(_onJevRemindersChanged);
+    _jevReminders.dispose();
+    _jevAlarms.reset();
+    _jevGeofences.reset();
     _threadScroll.dispose();
     super.dispose();
   }
@@ -884,6 +920,31 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     _persistThread();
     _focus.unfocus();
     _scrollToLatest();
+    // Jev reads the sentence first: the local decider answers commands in
+    // milliseconds and only falls through to the assistant model below the
+    // confidence threshold (or when the text is not a command at all).
+    unawaited(
+      _routeUserTurn(
+        read,
+        _thread.length - 1,
+        spoken: spoken,
+        asked: asked,
+        text: text,
+      ),
+    );
+  }
+
+  /// Where a user turn goes after the placeholder is in the thread: Jev's
+  /// fast path first, then the older shell paths in their original order.
+  Future<void> _routeUserTurn(
+    String read,
+    int index, {
+    required bool spoken,
+    required _Clarification? asked,
+    required String text,
+  }) async {
+    if (await _handleJev(read, index, spoken: spoken)) return;
+    if (!mounted || index >= _thread.length) return;
     // A request the phone's own vocabulary already understands is run here,
     // without asking the model to translate it: the translation is a closed
     // list, the shell has it, and a 0.5B model that answers "Brightness set to
@@ -895,13 +956,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // question about the time is answered here, and the model is not asked at
     // all — the same rule as the phrase bridge below, for the same reason.
     if (isClockQuestion(read)) {
-      unawaited(
-        _runAction(
-          const SystemActionCall('get_time'),
-          _thread.length - 1,
-          spoken: spoken,
-        ),
-      );
+      unawaited(_runAction(const SystemActionCall('get_time'), index, spoken: spoken));
       return;
     }
     // Questions with a fixed true answer are the shell's as well, and the
@@ -910,7 +965,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // forecast invents one. The sentence is canned, instant, and says why.
     final String? canned = fastPathReply(read);
     if (canned != null) {
-      _sayLocally(canned, _thread.length - 1, spoken: spoken);
+      _sayLocally(canned, index, spoken: spoken);
       return;
     }
     // Arithmetic is the shell's too, and for a sharper reason than the clock:
@@ -920,7 +975,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // the shell works it out and the model is not asked.
     final String? sum = nexusMathAnswer(read);
     if (sum != null) {
-      _sayLocally(sum, _thread.length - 1, spoken: spoken);
+      _sayLocally(sum, index, spoken: spoken);
       return;
     }
     // A fact the user told Nexus is the shell's to answer, not the model's.
@@ -932,27 +987,16 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       read,
     );
     if (remembered != null) {
-      _sayLocally(
-        memoryAnswerSentence(remembered),
-        _thread.length - 1,
-        spoken: spoken,
-      );
+      _sayLocally(memoryAnswerSentence(remembered), index, spoken: spoken);
       return;
     }
     // A question about a picture goes to the vision layer, never to a text
     // brain: a model that cannot see answers "what is this?" with an invented
     // description, and the user has no way to tell one from a sighting. There
     // is no vision module installed yet, so the shell says so.
-    final String? picture = _pictureAttached(_thread.length - 2);
+    final String? picture = _pictureAttached(index - 1);
     if (picture != null && isVisionQuestion(text)) {
-      unawaited(
-        _describePictures(
-          <String>[picture],
-          text,
-          _thread.length - 1,
-          spoken: spoken,
-        ),
-      );
+      unawaited(_describePictures(<String>[picture], text, index, spoken: spoken));
       return;
     }
     // Strict commands — call, timer, flashlight — are the shell's, not the
@@ -960,7 +1004,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // generated, executed through the same native channel as any other action.
     final SystemActionCall? known = fastPathAction(read);
     if (known != null) {
-      unawaited(_runAction(known, _thread.length - 1, spoken: spoken));
+      unawaited(_runAction(known, index, spoken: spoken));
       return;
     }
     // A command the interpreter understood but could not finish — "set a
@@ -981,7 +1025,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
           nexusHelpContext(),
           topic: half.command!.arguments['topic'] as String?,
         ),
-        _thread.length - 1,
+        index,
         spoken: spoken,
       );
       return;
@@ -1001,10 +1045,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         key: half.missingArgKey!,
         question: half.question!,
       );
-      _sayLocally(half.question!, _thread.length - 1, spoken: spoken);
+      _sayLocally(half.question!, index, spoken: spoken);
       return;
     }
-    unawaited(_answer(read, _thread.length - 1, spoken: spoken));
+    unawaited(_answer(read, index, spoken: spoken));
   }
 
   /// Sends the attachment and the words together.
@@ -1248,6 +1292,304 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       platform: appPlatformToken(),
     ),
   );
+
+  // --- Jev: the local command path -----------------------------------------
+
+  /// Reminder wiring for the active shell: persistence through the mesh store,
+  /// broadcast to paired devices, the background alarm sync, and the place
+  /// reminders the geofence setup needs.
+  void _initJevReminders() {
+    final MeshService? mesh = widget.mesh;
+    final store = mesh?.store;
+    _jevReminders
+      ..onPersist = (list) {
+        if (store == null) return;
+        store.agentReminders = <String>[
+          for (final Reminder r in list) jsonEncode(r.toJson()),
+        ];
+        unawaited(store.save());
+      }
+      ..onBroadcast = (reminder) {
+        unawaited(mesh?.broadcastReminder(jsonEncode(reminder.toJson())));
+      }
+      ..onFired = (reminder) {
+        unawaited(_jevAlarms.notifyNow(reminder));
+        unawaited(_jevAlarms.sync(_jevReminders.reminders));
+        if (!mounted) return;
+        final String line = 'Reminder: ${reminder.text}.';
+        setState(() {
+          _thread.add(NexusMockMessage(line, system: true));
+        });
+        _persistThread();
+        _scrollToLatest();
+        if (_maySpeak) unawaited(SpeechOutput.current.speak(line));
+      }
+      ..seed(store?.agentReminders ?? const <String>[]);
+    _jevReminders.addListener(_onJevRemindersChanged);
+    _jevReminders.start();
+    unawaited(_jevAlarms.sync(_jevReminders.reminders));
+    if (store != null) {
+      for (final Map<String, dynamic> raw in store.placeReminders) {
+        final LocationReminder? place = LocationReminder.fromJson(raw);
+        if (place != null && !place.fired) _jevPlaces.add(place);
+      }
+      _jevTasks.addAll(store.jevTasks);
+    }
+    if (_jevPlaces.isNotEmpty) unawaited(_jevGeofences.sync(_jevPlaces));
+  }
+
+  void _onJevRemindersChanged() {
+    unawaited(_jevAlarms.sync(_jevReminders.reminders));
+  }
+
+  static const Set<String> _jevPhoneWords = <String>{
+    'phone',
+    'iphone',
+    'android',
+    'tablet',
+    'device',
+  };
+  static const Set<String> _jevPcWords = <String>{
+    'pc',
+    'computer',
+    'laptop',
+    'desktop',
+    'mac',
+    'windows',
+  };
+
+  /// Which device a command should act on. No device word, or this device's
+  /// own kind, runs here; another kind goes to the matching paired device, or
+  /// returns an honest sentence when none is paired.
+  ({bool local, _JevPeer? peer, String? error}) _resolveJevTarget(
+    String? token,
+  ) {
+    if (token == null || token.isEmpty) {
+      return (local: true, peer: null, error: null);
+    }
+    final bool selfPhone =
+        defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.iOS;
+    final bool namesSelf = selfPhone
+        ? _jevPhoneWords.contains(token)
+        : _jevPcWords.contains(token);
+    if (namesSelf) return (local: true, peer: null, error: null);
+    final MeshService? mesh = widget.mesh;
+    if (mesh == null) {
+      return (
+        local: false,
+        peer: null,
+        error: "I don't see a paired $token to send that to.",
+      );
+    }
+    final List<_JevPeer> peers = <_JevPeer>[
+      for (final d in mesh.pairedDevices)
+        (id: d.id, name: d.name, platform: d.platform),
+    ];
+    _JevPeer? found;
+    for (final _JevPeer d in peers) {
+      final String plat = d.platform.toLowerCase();
+      final String name = d.name.toLowerCase();
+      final bool match = _jevPhoneWords.contains(token)
+          ? (plat == 'android' || plat == 'ios' || name.contains('phone'))
+          : _jevPcWords.contains(token)
+          ? (plat == 'linux' ||
+                plat == 'windows' ||
+                plat == 'macos' ||
+                name.contains('pc') ||
+                name.contains('laptop') ||
+                name.contains('desktop'))
+          : name.contains(token);
+      if (match) {
+        found = d;
+        break;
+      }
+    }
+    if (found == null) {
+      return (
+        local: false,
+        peer: null,
+        error: "I don't see a paired $token to send that to.",
+      );
+    }
+    return (local: false, peer: found, error: null);
+  }
+
+  /// Sends one local command to a paired device and waits for its sentence.
+  Future<({String message, bool ok})> _sendJevRemote(
+    SystemActionCall call,
+    _JevPeer peer,
+  ) async {
+    final String requestId = 'jev-${DateTime.now().microsecondsSinceEpoch}';
+    final Map<String, dynamic> args = <String, dynamic>{
+      for (final MapEntry<String, Object?> e in call.args.entries) e.key: e.value,
+    };
+    AgentDispatchResult? reply;
+    try {
+      reply = await widget.mesh?.sendAgentRequest(
+        peer.id,
+        AgentRequest(
+          requestId: requestId,
+          target: peer.id,
+          action: 'device.command',
+          arguments: <String, dynamic>{'call': call.action, 'args': args},
+        ),
+      );
+    } catch (_) {
+      reply = null;
+    }
+    if (reply == null) {
+      LogService.instance.log(
+        'JEV: remote ${call.action} to ${peer.id} — no answer',
+      );
+      return (message: 'Could not reach ${peer.name}.', ok: false);
+    }
+    final String text = reply.message.trim();
+    final String fromDispatch = reply.dispatch is AgentMessage
+        ? (reply.dispatch! as AgentMessage).text
+        : '';
+    final String message = text.isNotEmpty
+        ? text
+        : (fromDispatch.isNotEmpty ? fromDispatch : reply.status.label);
+    final bool ok = reply.status == AgentResultStatus.succeeded;
+    LogService.instance.log(
+      'ACTION: ${call.action} remote=${peer.name} ${ok ? 'ok' : 'failed'} — '
+      '$message',
+    );
+    return (message: message, ok: ok);
+  }
+
+  static String _jevClock(DateTime at) =>
+      '${at.hour.toString().padLeft(2, '0')}:${at.minute.toString().padLeft(2, '0')}';
+
+  /// Registers a Jev reminder (time via the engine, task in the list, place
+  /// through the geofence setup) and returns the sentence to show.
+  Future<String> _performJevReminder(JevReminderRoute route) async {
+    final String item = (route.item ?? '').trim();
+    switch (route.kind) {
+      case 'task':
+        _jevTasks.add(item);
+        final store = widget.mesh?.store;
+        if (store != null) {
+          store.jevTasks = _jevTasks;
+          unawaited(store.save());
+        }
+        return JevRouter.replyFor('reminder.task', vars: <String, String>{'item': item});
+      case 'time':
+        final DateTime? due = route.dueAt;
+        if (due == null) return 'When should I remind you?';
+        _jevReminders.register(item, due);
+        return JevRouter.replyFor(
+          'reminder.time',
+          vars: <String, String>{'time': _jevClock(due)},
+        );
+      case 'place':
+        if (defaultTargetPlatform != TargetPlatform.android) {
+          return "Place reminders use your phone's location, so they work on "
+              'Android only.';
+        }
+        final MeshService? mesh = widget.mesh;
+        if (mesh == null || !mesh.store.locationReminders) {
+          return 'Location reminders are off — turn them on in Settings › '
+              'Capabilities first.';
+        }
+        final LocationReminderSetup setup = _jevPlaceSetup ??=
+            LocationReminderSetup(geofences: _jevGeofences);
+        return setup.register(
+          allowed: true,
+          what: item,
+          where: route.place ?? '',
+          onPersist: (LocationReminder r) {
+            mesh.store.addPlaceReminder(r.toJson());
+            unawaited(mesh.store.save());
+            _jevPlaces.add(r);
+          },
+          known: _jevPlaces,
+        );
+      default:
+        return 'I could not add that reminder.';
+    }
+  }
+
+  /// "What is on my list": pending time reminders, place reminders and tasks.
+  String _jevListAnswer() {
+    final List<String> items = <String>[];
+    for (final Reminder r in _jevReminders.reminders) {
+      if (r.fired) continue;
+      items.add('${r.text} at ${_jevClock(r.dueAt)}');
+    }
+    for (final LocationReminder p in _jevPlaces) {
+      if (p.fired) continue;
+      items.add('${p.what} at ${p.whereQuery}');
+    }
+    items.addAll(_jevTasks);
+    if (items.isEmpty) return 'Your list is empty.';
+    return 'On your list: ${items.join('; ')}.';
+  }
+
+  /// Route one sentence through the decider first. Returns true when Jev
+  /// handled it locally; false means the assistant path takes the turn.
+  Future<bool> _handleJev(
+    String read,
+    int index, {
+    required bool spoken,
+  }) async {
+    final JevDecision decision = await _jevDecider.decide(read);
+    final JevRoute route = _jevRouter.route(decision, sentence: read);
+    final String ms = (decision.elapsedMicros / 1000).toStringAsFixed(1);
+    LogService.instance.log(
+      'JEV: ${decision.source.label} decider in $ms ms — '
+      'intent=${decision.intent} '
+      'confidence=${decision.confidence.toStringAsFixed(2)} '
+      'slots=${jsonEncode(decision.slots.toMap())}',
+    );
+    if (route is JevFallthroughRoute) {
+      _jevFastMicrosBeforeAssistant = decision.elapsedMicros;
+      LogService.instance.log(
+        'JEV: fast path missed (${route.reason}) — assistant path',
+      );
+      return false;
+    }
+    _jevFastMicrosBeforeAssistant = null;
+    if (!mounted || index >= _thread.length) return true;
+    LogService.instance.log(
+      'JEV: fast path handled ${decision.intent} in '
+      '${(decision.elapsedMicros / 1000).toStringAsFixed(1)} ms',
+    );
+    switch (route) {
+      case JevActionRoute():
+        final ({bool local, _JevPeer? peer, String? error}) target =
+            _resolveJevTarget(decision.slots.device);
+        if (target.error != null) {
+          _sayLocally(target.error!, index, spoken: spoken);
+        } else if (target.peer != null) {
+          final ({String message, bool ok}) reply = await _sendJevRemote(
+            route.call,
+            target.peer!,
+          );
+          if (!mounted || index >= _thread.length) return true;
+          _sayLocally(reply.message, index, spoken: spoken);
+        } else {
+          await _runAction(route.call, index, spoken: spoken);
+        }
+      case JevReminderRoute():
+        final String message = await _performJevReminder(route);
+        if (!mounted || index >= _thread.length) return true;
+        _sayLocally(message, index, spoken: spoken);
+      case JevReplyRoute():
+        if (route.stopSpeech) {
+          _clarification = null;
+          if (_speaking) unawaited(SpeechOutput.current.stop());
+        }
+        if (route.cancelPending) _clarification = null;
+        _sayLocally(route.reply, index, spoken: spoken);
+      case JevListRoute():
+        _sayLocally(_jevListAnswer(), index, spoken: spoken);
+      case JevFallthroughRoute():
+        return false;
+    }
+    return true;
+  }
 
   void _sayLocally(String answer, int index, {required bool spoken}) {
     if (!mounted || index >= _thread.length) return;
@@ -1840,9 +2182,13 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     }
     // The stream is over: the last words must not wait for the 50ms window.
     _flushStreamPaint();
+    final int? fastMicros = _jevFastMicrosBeforeAssistant;
+    _jevFastMicrosBeforeAssistant = null;
     LogService.instance.log(
       'AI: answer in ${clock.elapsedMilliseconds}ms '
-      '(${prompt.length} chars${failed ? ', failed' : ''})',
+      '(${prompt.length} chars${failed ? ', failed' : ''})'
+      '${fastMicros == null ? '' : ' — old path after JEV took '
+          '${(fastMicros / 1000).toStringAsFixed(1)} ms'}',
     );
     if (!mounted || index >= _thread.length) return;
     final NexusThoughtSplit thought = splitNexusThought(buffer.toString());
@@ -2775,6 +3121,73 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       });
       _syncLive();
       _speakThenListen(outcome.message);
+      return;
+    }
+    // Jev's fast path, spoken: the same decider, threshold and route table as a
+    // typed turn, so "what's on my list" or "set a timer on my phone" is just
+    // as fast said out loud as typed.
+    final JevDecision liveDecision = await _jevDecider.decide(prompt);
+    final JevRoute liveRoute = _jevRouter.route(
+      liveDecision,
+      sentence: prompt,
+    );
+    final String liveMs = (liveDecision.elapsedMicros / 1000).toStringAsFixed(1);
+    LogService.instance.log(
+      'JEV(live): ${liveDecision.source.label} decider in $liveMs ms — '
+      'intent=${liveDecision.intent} '
+      'confidence=${liveDecision.confidence.toStringAsFixed(2)} '
+      'slots=${jsonEncode(liveDecision.slots.toMap())}',
+    );
+    if (liveRoute is! JevFallthroughRoute) {
+      if (!mounted || !_liveOpen || turn != _liveTurns) return;
+      String message = '';
+      bool ok = true;
+      switch (liveRoute) {
+        case JevActionRoute():
+          final ({bool local, _JevPeer? peer, String? error}) target =
+              _resolveJevTarget(liveDecision.slots.device);
+          if (target.error != null) {
+            message = target.error!;
+            ok = false;
+          } else if (target.peer != null) {
+            final ({String message, bool ok}) reply = await _sendJevRemote(
+              liveRoute.call,
+              target.peer!,
+            );
+            message = reply.message;
+            ok = reply.ok;
+          } else {
+            if (_leavesTheApp(liveRoute.call)) _holdLiveForAction();
+            final SystemActionOutcome outcome = await SystemActions.current
+                .execute(liveRoute.call);
+            message = outcome.message;
+            ok = outcome.ok;
+          }
+        case JevReminderRoute():
+          message = await _performJevReminder(liveRoute);
+        case JevReplyRoute():
+          if (liveRoute.stopSpeech) {
+            _clarification = null;
+            if (_speaking) unawaited(SpeechOutput.current.stop());
+          }
+          if (liveRoute.cancelPending) _clarification = null;
+          message = liveRoute.reply;
+        case JevListRoute():
+          message = _jevListAnswer();
+        case JevFallthroughRoute():
+          break;
+      }
+      if (!mounted || !_liveOpen || turn != _liveTurns) return;
+      setState(() {
+        _liveThinking = false;
+        _liveAnswering = false;
+        _liveIdle = _LivePhase.waiting;
+        _liveSaid = message;
+        _liveAnswerText = '';
+        _addLiveTurn(NexusMockMessage(message, system: true, ok: ok));
+      });
+      _syncLive();
+      _speakThenListen(message);
       return;
     }
     // The weather, for the same reason and with the same sentence a typed
