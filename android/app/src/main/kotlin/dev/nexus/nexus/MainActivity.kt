@@ -1303,13 +1303,16 @@ class MainActivity : FlutterActivity() {
     /// running one has to be tapped in the Clock app. Claiming a cancellation
     /// here would be the one thing this channel must never do.
     private fun dismissTimer(): Map<String, Any?> {
+        // Cancel the alarms Nexus itself scheduled for these timers first.
+        ReminderAlarms(this).cancelTimers()
         val intent = Intent(android.provider.AlarmClock.ACTION_DISMISS_TIMER).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         if (packageManager.queryIntentActivities(intent, 0).isEmpty()) {
             return mapOf(
                 "ok" to false,
-                "message" to "This phone's clock app doesn't take timer dismissals from here.",
+                "message" to "Nexus's own timer alarms were cancelled, but this phone's " +
+                    "clock app doesn't take timer dismissals from here.",
             )
         }
         return try {
@@ -1321,7 +1324,11 @@ class MainActivity : FlutterActivity() {
             )
         } catch (e: Exception) {
             Log.e(TAG, "dismissTimer failed", e)
-            mapOf("ok" to false, "message" to "Could not reach the clock app.")
+            mapOf(
+                "ok" to false,
+                "message" to "Nexus's own timer alarms were cancelled, but I could not " +
+                    "reach the clock app.",
+            )
         }
     }
 
@@ -1351,17 +1358,54 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    /// Sets a timer in BOTH places: Nexus's own alarm (so a ring is always
+    /// scheduled, even if the Clock app refuses) and Android's Clock app through
+    /// `AlarmClock.ACTION_SET_TIMER` (so the normal system timer rings). The
+    /// reply says where it will ring; a refusal keeps Nexus's own alarm and
+    /// says so in one plain sentence.
     private fun setTimer(seconds: Int): Map<String, Any?> {
-        val intent = Intent(android.provider.AlarmClock.ACTION_SET_TIMER).apply {
-            putExtra(android.provider.AlarmClock.EXTRA_LENGTH, seconds)
-            putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI, true)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (seconds <= 0) {
+            return mapOf("ok" to false, "message" to "How long should the timer run?")
         }
-        startActivity(intent)
         val m = seconds / 60
         val s = seconds % 60
-        val pretty = if (m > 0) "$m min${if (s > 0) " $s s" else ""}" else "$s s"
-        return mapOf("ok" to true, "message" to "Timer running for $pretty.")
+        val pretty = when {
+            m > 0 && s > 0 ->
+                "$m ${if (m == 1) "minute" else "minutes"} " +
+                    "$s ${if (s == 1) "second" else "seconds"}"
+            m > 0 -> "$m ${if (m == 1) "minute" else "minutes"}"
+            else -> "$s ${if (s == 1) "second" else "seconds"}"
+        }
+        val ownAlarm = ReminderAlarms(this).scheduleTimer(
+            seconds,
+            "Timer finished — $pretty.",
+        )
+        val clockAccepted = try {
+            val intent = Intent(android.provider.AlarmClock.ACTION_SET_TIMER).apply {
+                putExtra(android.provider.AlarmClock.EXTRA_LENGTH, seconds)
+                putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI, true)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "clock app refused the timer", e)
+            false
+        }
+        return when {
+            clockAccepted -> mapOf(
+                "ok" to true,
+                "message" to "Timer set for $pretty; it will ring in the clock app.",
+            )
+            ownAlarm -> mapOf(
+                "ok" to true,
+                "message" to "Timer set for $pretty; your clock app refused, so Nexus will ring instead.",
+            )
+            else -> mapOf(
+                "ok" to false,
+                "message" to "I could not set the timer on this phone.",
+            )
+        }
     }
 
     private fun startActionIntent(intent: Intent, done: String): Map<String, Any?> {
@@ -3425,9 +3469,14 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    /// Opens a settings panel when Nexus was not allowed to make the change.
+    ///
+    /// This is a refusal, not a success: the user still has to flip the switch
+    /// themselves, so `ok` is false and the thread gets an information mark,
+    /// never a purple tick.
     private fun openSettingsPanel(action: String, done: String): Map<String, Any?> = try {
         startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        mapOf("ok" to true, "message" to done)
+        mapOf("ok" to false, "message" to done)
     } catch (e: Exception) {
         Log.e(TAG, "$action unavailable", e)
         mapOf("ok" to false, "message" to "That setting isn't available on this device.")
@@ -3535,7 +3584,7 @@ class MainActivity : FlutterActivity() {
                     ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 )
                 mapOf(
-                    "ok" to true,
+                    "ok" to false,
                     "message" to "I need the \"modify system settings\" access to change " +
                         "brightness — I opened the switch for Nexus. Turn it on and ask me again.",
                 )

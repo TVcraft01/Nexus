@@ -164,9 +164,10 @@ const List<JevCommand> kJevCommands = <JevCommand>[
       'timer for 30 seconds',
     ],
     patterns: <String>[
-      r'^(?:set|start|begin|put on)\s+(?:a\s+|the\s+|my\s+)?(?:timer|countdown)\s*(?:for\s+|of\s+|to\s+)?(.+)$',
+      r'^(?:set|start|begin|put on)\s+(?:a\s+|an\s+|the\s+|my\s+)?(?:timer|countdown)\s*(?:for\s+|of\s+|to\s+)?(.+)$',
       r'^(?:timer|countdown)\s+(?:for\s+|of\s+)?(.+)$',
-      r'^(?:set|start)\s+(?:a\s+)?(.+?)\s+(?:timer|countdown)$',
+      r'^(?:set|start|begin|put on)\s+(?:a\s+|an\s+|the\s+|my\s+)?(.+?)\s+(?:timer|countdown)$',
+      r'^(?:a\s+|an\s+|the\s+)?(.+?)\s+(?:timer|countdown)$',
     ],
     reply: 'Timer set for {time}.',
     permission:
@@ -234,6 +235,8 @@ const List<JevCommand> kJevCommands = <JevCommand>[
       r'^(?:set|put|make)\s+(?:an?\s+|my\s+|the\s+)?alarm\s+(?:for\s+|at\s+)?(.+)$',
       r'^wake me (?:up )?(?:at|for)?\s*(.+)$',
       r'^alarm\s+(?:for\s+|at\s+)?(.+)$',
+      r'^(?:set|put|make)\s+(?:a\s+|an\s+|my\s+|the\s+)?(.+?)\s+alarm$',
+      r'^(?:a\s+|an\s+|the\s+)?(.+?)\s+alarm$',
     ],
     reply: 'Alarm set for {time}.',
     permission:

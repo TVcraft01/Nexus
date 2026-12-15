@@ -23,8 +23,11 @@ String jevNormalize(String input) {
   s = s.replaceAll('-', '');
   // A colon that is not part of a clock time ("reminder: call") is a pause.
   s = s.replaceAll(RegExp(r'(?<!\d):|:(?!\d)'), ' ');
-  // Everything else that is not a letter, digit, percent or colon is a gap.
-  s = s.replaceAll(RegExp(r'[^a-z0-9:%\s]'), ' ');
+  // Everything else that is not a letter, digit, percent, colon or decimal
+  // point is a gap.
+  s = s.replaceAll(RegExp(r'[^a-z0-9:%.\s]'), ' ');
+  // A dot is a decimal point only between two digits; elsewhere it is a pause.
+  s = s.replaceAll(RegExp(r'(?<!\d)\.|\.(?!\d)'), ' ');
   // "7 p m" -> "7 pm", "7:30 a m" -> "7:30 am".
   s = s.replaceAllMapped(RegExp(r'\b([ap])\s+m\b'), (m) => '${m[1]}m');
   s = s.replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -187,28 +190,110 @@ const Map<String, String> _wordNumbers = <String, String>{
 
 String _replaceWordsWithDigits(String s) {
   var out = s
-      .replaceAll(RegExp(r'\bhalf an hour\b'), '30 minutes')
-      .replaceAll(RegExp(r'\bhalf hour\b'), '30 minutes')
-      .replaceAllMapped(
-        RegExp(r'\b(?:a|an)\s+(hours?|minutes?|mins?|seconds?|secs?)\b'),
-        (m) => '1 ${m.group(1)}',
+      // "a half hour" / "a half minute" before the bare half phrases.
+      .replaceAll(
+        RegExp(r'\b(?:a|an)\s+half\s+(?:an?\s+)?(?:hours?|hrs?|h)\b'),
+        '30 minutes',
+      )
+      .replaceAll(
+        RegExp(r'\b(?:a|an)\s+half\s+(?:an?\s+)?(?:minutes?|mins?|m)\b'),
+        '30 seconds',
+      )
+      .replaceAll(
+        RegExp(r'\bhalf\s+(?:an?\s+)?(?:hours?|hrs?|h)\b'),
+        '30 minutes',
+      )
+      .replaceAll(
+        RegExp(r'\bhalf\s+(?:an?\s+)?(?:minutes?|mins?|m)\b'),
+        '30 seconds',
       );
+  // "a minute" / "an hour" -> "1 minute" / "1 hour".
+  out = out.replaceAllMapped(
+    RegExp(
+      r'\b(?:a|an)\s+(?=(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b)',
+    ),
+    (_) => '1 ',
+  );
   for (final entry in _wordNumbers.entries) {
     out = out.replaceAll(RegExp('\\b${entry.key}\\b'), entry.value);
   }
+  // "an hour and a half" -> "1 hour and a half" -> 90 minutes; "1 and a
+  // half hours" and the same for minutes.
+  out = out
+      .replaceAllMapped(
+        RegExp(r'\b(\d+)\s+(?:hours?|hrs?|h)\s+and\s+a\s+half\b'),
+        (m) => '${int.parse(m[1]!) * 60 + 30} minutes',
+      )
+      .replaceAllMapped(
+        RegExp(r'\b(\d+)\s+(?:minutes?|mins?|m)\s+and\s+a\s+half\b'),
+        (m) => '${int.parse(m[1]!) * 60 + 30} seconds',
+      )
+      .replaceAllMapped(
+        RegExp(r'\b(\d+)\s+and\s+a\s+half\s+(?:hours?|hrs?|h)\b'),
+        (m) => '${int.parse(m[1]!) * 60 + 30} minutes',
+      )
+      .replaceAllMapped(
+        RegExp(r'\b(\d+)\s+and\s+a\s+half\s+(?:minutes?|mins?|m)\b'),
+        (m) => '${int.parse(m[1]!) * 60 + 30} seconds',
+      )
+      .replaceAll(
+        RegExp(r'\b(?:hours?|hrs?|h)\s+and\s+a\s+half\b'),
+        '90 minutes',
+      )
+      .replaceAll(
+        RegExp(r'\b(?:minutes?|mins?|m)\s+and\s+a\s+half\b'),
+        '90 seconds',
+      );
+  // Glued hour + minute forms: "1h30", "1h30m", "1 h 30", "1 hour 30
+  // minutes". All become plain minutes for the unit reader below.
+  out = out.replaceAllMapped(
+    RegExp(
+      r'\b(\d+)\s*h(?:rs?|ours?)?\s*(\d{1,2})(?:\s*m(?:in(?:ute)?s?|s)?)?\b',
+    ),
+    (m) => '${int.parse(m[1]!) * 60 + int.parse(m[2]!)} minutes',
+  );
+  // Glued minute + second forms: "5m30s", "5 min 30 sec".
+  out = out.replaceAllMapped(
+    RegExp(
+      r'\b(\d+)\s*m(?:in(?:ute)?s?|s)?\s*(\d{1,2})\s*s(?:ec(?:ond)?s?)?\b',
+    ),
+    (m) => '${int.parse(m[1]!) * 60 + int.parse(m[2]!)} seconds',
+  );
+  // Decimal amounts: "1.5 hours".
+  out = out.replaceAllMapped(
+    RegExp(
+      r'\b(\d+\.\d+)\s*(hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b',
+    ),
+    (m) {
+      final double value = double.parse(m[1]!);
+      final int multiplier = switch (m[2]![0]) {
+        'h' => 3600,
+        'm' => 60,
+        _ => 1,
+      };
+      return '${(value * multiplier).round()} seconds';
+    },
+  );
   return out;
 }
 
-/// A duration in seconds read from words like "ten minutes", "1 hour 30
-/// minutes", "half an hour" or "45 seconds". Null when the words are not
-/// purely a length of time ("10 minutes to stretch" is not a timer length).
-int? jevParseDuration(String raw) {
+/// A duration in seconds read from words like "ten minutes", "1h30",
+/// "5min", "half an hour", "an hour and a half" or "45 seconds". A bare
+/// number ("timer 5", "set a timer for 5") means that many minutes. Null when
+/// the words are not purely a length of time.
+int? jevParseDuration(String raw, {bool bareNumberIsMinutes = true}) {
   var s = jevNormalize(raw);
-  s = s.replaceFirst(RegExp(r'^(?:for|of|about|in)\s+'), '');
+  s = s.replaceFirst(RegExp(r'^(?:for|of|about|in)\s+'), '').trim();
   s = _replaceWordsWithDigits(s);
   if (s.isEmpty) return null;
-  final unit = RegExp(r'(\d+)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b');
-  if (!unit.hasMatch(s)) return null;
+  final unit = RegExp(
+    r'(\d+)\s*(hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b',
+  );
+  if (!unit.hasMatch(s)) {
+    final int? bare = int.tryParse(s);
+    if (bare == null || bare <= 0) return null;
+    return bareNumberIsMinutes ? bare * 60 : bare;
+  }
   var total = 0;
   for (final m in unit.allMatches(s)) {
     final n = int.tryParse(m.group(1)!);
@@ -228,15 +313,76 @@ int? jevParseDuration(String raw) {
   return total;
 }
 
-/// Hour and minute from words like "7", "7am", "7:30 pm", "19:30", "noon".
-/// Returns null when the words are not a clock time.
+/// Hour and minute from words like "7", "7am", "7:30 pm", "19:30",
+/// "7h30", "0730", "seven thirty" or "noon". Returns null when the words
+/// are not a clock time.
 (int, int)? jevParseClock(String raw) {
   var s = jevNormalize(raw)
-      .replaceFirst(RegExp(r'^(?:at|for|by)\s+'), '')
+      .replaceFirst(RegExp(r'^(?:at|for|by|around)\s+'), '')
       .replaceFirst(RegExp(r'\s+(?:tomorrow|today|tonight)$'), '')
       .replaceAll(RegExp(r'\bo\s*clock\b'), '')
       .trim();
+  if (s.isEmpty) return null;
+  var worded = s;
+  for (final entry in _wordNumbers.entries) {
+    worded = worded.replaceAll(RegExp('\\b${entry.key}\\b'), entry.value);
+  }
+  s = worded;
+  final halfPast = RegExp(
+    r'^(half|quarter)\s+past\s+(\d{1,2})(\s*[ap]m)?$',
+  ).firstMatch(s);
+  if (halfPast != null) {
+    return _clockTime(
+      int.parse(halfPast.group(2)!),
+      halfPast.group(1) == 'half' ? 30 : 15,
+      halfPast.group(3)?.trim(),
+    );
+  }
+  // Military-style glued clocks: "0730" is 07:30 and "730" is 07:30.
+  final glued = RegExp(r'^(\d{3,4})$').firstMatch(s);
+  if (glued != null) {
+    final int value = int.parse(glued.group(1)!);
+    final int hour = value ~/ 100;
+    final int minute = value % 100;
+    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+      return (hour, minute);
+    }
+  }
+  // "7h30", "7h", "19h30", "7 h 30 pm".
+  final hForm = RegExp(
+    r'^(\d{1,2})\s*h\s*(\d{1,2})?(\s*[ap]m)?$',
+  ).firstMatch(s);
+  if (hForm != null) {
+    return _clockTime(
+      int.parse(hForm.group(1)!),
+      int.parse(hForm.group(2) ?? '0'),
+      hForm.group(3)?.trim(),
+    );
+  }
+  // "7 30" / "seven thirty" — the word-number pass turns the latter into
+  // the former.
+  final spaced = RegExp(r'^(\d{1,2})\s+(\d{1,2})(\s*[ap]m)?$').firstMatch(s);
+  if (spaced != null) {
+    return _clockTime(
+      int.parse(spaced.group(1)!),
+      int.parse(spaced.group(2)!),
+      spaced.group(3)?.trim(),
+    );
+  }
   return CommandInterpreter.parseClockTime(s);
+}
+
+(int, int)? _clockTime(int hour, int minute, String? ampm) {
+  if (minute < 0 || minute > 59) return null;
+  var h = hour;
+  final String? suffix = ampm?.toLowerCase();
+  if (suffix == 'am' || suffix == 'pm') {
+    if (h < 1 || h > 12) return null;
+    if (suffix == 'am' && h == 12) h = 0;
+    if (suffix == 'pm' && h < 12) h += 12;
+  }
+  if (h < 0 || h > 23) return null;
+  return (h, minute);
 }
 
 /// Resolve a reminder's time words against [now].

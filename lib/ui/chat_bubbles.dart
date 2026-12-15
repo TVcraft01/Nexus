@@ -1713,7 +1713,7 @@ class NexusSystemBubble extends StatelessWidget {
   const NexusSystemBubble({
     super.key,
     required this.text,
-    this.ok = true,
+    required this.ok,
     this.maxWidth = 320,
   });
 

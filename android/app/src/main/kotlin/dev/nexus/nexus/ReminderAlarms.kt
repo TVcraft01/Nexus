@@ -73,12 +73,59 @@ class ReminderAlarms(private val activity: MainActivity) {
         }
     }
 
-    private fun schedule(notificationId: Int, text: String, triggerAtMillis: Long) {
-        if (text.isEmpty() || triggerAtMillis <= 0L) return
+    /// Schedules Nexus's own timer alarm as well as the phone's Clock app timer.
+    ///
+    /// Each timer gets its own notification id and is remembered in private
+    /// preferences so "cancel my timers" can cancel the Nexus alarms too. This
+    /// is the ring the user still gets when the Clock app refuses the intent.
+    fun scheduleTimer(seconds: Int, text: String): Boolean {
+        if (seconds <= 0 || text.isEmpty()) return false
+        return try {
+            val prefs = activity.getSharedPreferences("nexus_timers", Context.MODE_PRIVATE)
+            val nextId = prefs.getInt("next_id", 700001)
+            val ids = prefs.getStringSet("ids", emptySet())?.toMutableSet()
+                ?: mutableSetOf()
+            ids.add(nextId.toString())
+            prefs.edit()
+                .putInt("next_id", nextId + 1)
+                .putStringSet("ids", ids)
+                .apply()
+            val triggerAtMillis = System.currentTimeMillis() + seconds * 1000L
+            val ok = schedule(nextId, text, triggerAtMillis, "Timer")
+            if (!ok) {
+                ids.remove(nextId.toString())
+                prefs.edit().putStringSet("ids", ids).apply()
+            }
+            ok
+        } catch (e: Exception) {
+            Log.w(TAG, "timer schedule failed: ${e.message}")
+            false
+        }
+    }
+
+    /// Cancels every timer alarm Nexus itself scheduled.
+    fun cancelTimers() {
+        try {
+            val prefs = activity.getSharedPreferences("nexus_timers", Context.MODE_PRIVATE)
+            val ids = prefs.getStringSet("ids", emptySet()) ?: emptySet()
+            for (raw in ids) raw.toIntOrNull()?.let { cancel(it) }
+            prefs.edit().remove("ids").apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "timer cancel failed: ${e.message}")
+        }
+    }
+
+    private fun schedule(
+        notificationId: Int,
+        text: String,
+        triggerAtMillis: Long,
+        title: String = "Reminder",
+    ): Boolean {
+        if (text.isEmpty() || triggerAtMillis <= 0L) return false
         try {
             val manager =
                 activity.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-            val pending = alarmIntent(notificationId, text)
+            val pending = alarmIntent(notificationId, text, title)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                     !manager.canScheduleExactAlarms()
@@ -105,8 +152,10 @@ class ReminderAlarms(private val activity: MainActivity) {
                     pending,
                 )
             }
+            return true
         } catch (e: Exception) {
             Log.w(TAG, "schedule failed: ${e.message}")
+            return false
         }
     }
 
@@ -114,18 +163,23 @@ class ReminderAlarms(private val activity: MainActivity) {
         try {
             val manager =
                 activity.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-            manager.cancel(alarmIntent(notificationId, ""))
+            manager.cancel(alarmIntent(notificationId, "", "Reminder"))
             ReminderReceiver.dismiss(activity, notificationId)
         } catch (e: Exception) {
             Log.w(TAG, "cancel failed: ${e.message}")
         }
     }
 
-    private fun alarmIntent(notificationId: Int, text: String): PendingIntent {
+    private fun alarmIntent(
+        notificationId: Int,
+        text: String,
+        title: String,
+    ): PendingIntent {
         val intent = Intent(activity, ReminderReceiver::class.java).apply {
             action = ACTION_REMIND
             putExtra("notificationId", notificationId)
             putExtra("text", text)
+            putExtra("title", title)
         }
         return PendingIntent.getBroadcast(
             activity,
@@ -146,7 +200,12 @@ class ReminderReceiver : BroadcastReceiver() {
         if (intent.action != ReminderAlarms.ACTION_REMIND) return
         val text = intent.getStringExtra("text").orEmpty()
         if (text.isEmpty()) return
-        showNotification(context, intent.getIntExtra("notificationId", 0), text)
+        showNotification(
+            context,
+            intent.getIntExtra("notificationId", 0),
+            text,
+            intent.getStringExtra("title") ?: "Reminder",
+        )
     }
 
     companion object {

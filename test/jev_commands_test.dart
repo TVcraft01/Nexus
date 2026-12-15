@@ -347,8 +347,13 @@ void main() {
       expect(kotlin, contains('"ringer" -> setRinger'));
       expect(kotlin, contains('"dnd" -> setDnd'));
       expect(kotlin, contains('CATEGORY_APP_MUSIC'));
-      // The maintenance rule for this work: flashlight off is owned elsewhere.
-      expect(kotlin, contains('private fun setTorch(on: Boolean)'));
+      // The torch fix made setTorch state-aware (on, off or toggle from the
+      // platform's real state), so the merged method takes the camera manager
+      // and an optional requested state.
+      expect(
+        kotlin,
+        contains('private fun setTorch(cm: CameraManager, requested: Boolean?)'),
+      );
     });
   });
 
