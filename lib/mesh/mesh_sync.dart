@@ -46,6 +46,10 @@ mixin _MeshSync on _MeshBase {
   /// ownership rule as [onFactReceived].
   void Function(String? userName, String? assistantName)? onProfileReceived;
 
+  /// Fired when a paired device shares a command pattern learnt from use.
+  /// Receivers never re-broadcast; with no listener the mesh persists it.
+  void Function(String key, String value, [String from])? onPatternReceived;
+
   /// Tells every paired device that the user taught [phrase] to mean
   /// [meaning] (e.g. "call tvcraft" -> "call TVcraft01 〘✘ΔτΚ⑤⑦〙"), so one
   /// teaching works on all of them. Fire-and-forget: a peer that is offline
@@ -135,6 +139,29 @@ mixin _MeshSync on _MeshBase {
             from: identity.id,
             to: peer.id,
             payload: {'userName': userName, 'assistantName': assistantName},
+            id: _newId(),
+            ts: DateTime.now().millisecondsSinceEpoch,
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Tells every paired device about a command pattern learnt from real use
+  /// (a typo alias or a command shape), so one device's learning works on the
+  /// other. Fire-and-forget, like [broadcastLearnedPhrase].
+  Future<void> broadcastCommandPattern(String key, String value) async {
+    final peers = _paired.values.toList();
+    if (peers.isEmpty) return;
+    await Future.wait(
+      peers.map(
+        (peer) => _sendEnc(
+          peer,
+          NexusMessage(
+            type: NexusMessage.agentPattern,
+            from: identity.id,
+            to: peer.id,
+            payload: {'key': key, 'value': value},
             id: _newId(),
             ts: DateTime.now().millisecondsSinceEpoch,
           ),
@@ -284,6 +311,31 @@ mixin _MeshSync on _MeshBase {
     notifyListeners();
   }
 
+  /// A paired device learnt a command pattern. Adopted silently; a local
+  /// correction wins, and nothing is re-broadcast (that would loop forever).
+  @override
+  Future<void> _handleSyncedPattern(NexusMessage msg) async {
+    final key = msg.payload['key']?.toString().trim() ?? '';
+    final value = msg.payload['value']?.toString().trim() ?? '';
+    if (key.isEmpty || value.isEmpty) return;
+    final valid =
+        (key.startsWith('word:') || key.startsWith('shape:')) &&
+        (value.startsWith('act:') ||
+            value.startsWith('obj:') ||
+            value.startsWith('intent:'));
+    if (!valid) return;
+    final existing = store.agentPatterns[key];
+    if (existing != null && existing != value) return;
+    final learntFrom = _paired[msg.from]?.name ?? msg.from;
+    if (onPatternReceived == null) {
+      store.agentPatterns = {...store.agentPatterns, key: value};
+      _queueSave();
+    }
+    QueryLog.i.synced(key, value, from: msg.from);
+    onPatternReceived?.call(key, value, learntFrom);
+    notifyListeners();
+  }
+
   /// A paired device renamed the user or the assistant. Last write wins, per
   /// field; an absent field means no information, never erase.
   @override
@@ -310,5 +362,4 @@ mixin _MeshSync on _MeshBase {
     );
     notifyListeners();
   }
-
 }

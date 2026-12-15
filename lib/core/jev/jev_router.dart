@@ -10,6 +10,7 @@ library;
 import '../system_actions.dart' show SystemActionCall;
 import 'jev_catalog.dart';
 import 'jev_decider.dart';
+import 'jev_patterns.dart';
 import 'jev_slots.dart';
 
 /// Every result of routing one Jev decision.
@@ -45,7 +46,11 @@ class JevReminderRoute extends JevRoute {
 
 /// Say a fixed local sentence (small talk, stop, never mind).
 class JevReplyRoute extends JevRoute {
-  const JevReplyRoute(this.reply, {this.stopSpeech = false, this.cancelPending = false});
+  const JevReplyRoute(
+    this.reply, {
+    this.stopSpeech = false,
+    this.cancelPending = false,
+  });
   final String reply;
   final bool stopSpeech;
   final bool cancelPending;
@@ -56,9 +61,18 @@ class JevListRoute extends JevRoute {
   const JevListRoute();
 }
 
+/// Ask one short question when two actions are equally close.
+class JevClarifyRoute extends JevRoute {
+  const JevClarifyRoute(this.clarify);
+  final JevClarify clarify;
+}
+
 /// Below the threshold, or no command: the assistant model gets the turn.
 class JevFallthroughRoute extends JevRoute {
-  const JevFallthroughRoute({required this.reason, required this.belowThreshold});
+  const JevFallthroughRoute({
+    required this.reason,
+    required this.belowThreshold,
+  });
   final String reason;
   final bool belowThreshold;
 }
@@ -77,6 +91,9 @@ class JevRouter {
             '${threshold.toStringAsFixed(2)}',
         belowThreshold: true,
       );
+    }
+    if (decision.clarify != null) {
+      return JevClarifyRoute(decision.clarify!);
     }
     if (decision.isNone || jevCommandById(decision.intent) == null) {
       return JevFallthroughRoute(
@@ -244,9 +261,7 @@ class JevRouter {
           );
         }
         return JevActionRoute(
-          SystemActionCall('set_brightness', <String, Object?>{
-            'level': level,
-          }),
+          SystemActionCall('set_brightness', <String, Object?>{'level': level}),
         );
       case 'question.time':
         return const JevActionRoute(SystemActionCall('get_time'));
