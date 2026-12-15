@@ -171,7 +171,6 @@ const Set<String> _phoneOnly = <String>{
   'screenshot',
   'set_alarm',
   'cancel_alarms',
-  'cancel_timers',
   'show_alarms',
   'next_song',
   'previous_song',

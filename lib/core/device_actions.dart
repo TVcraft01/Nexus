@@ -340,7 +340,7 @@ class DesktopDeviceActionBackend implements DeviceActionBackend {
     }
     switch (action) {
       case AgentActions.timerCancel:
-        return _cancelTimers();
+        return _cancelTimers(args);
       case AgentActions.alarmSet:
         return _setAlarm(args);
       case AgentActions.alarmDismiss:
@@ -393,15 +393,23 @@ class DesktopDeviceActionBackend implements DeviceActionBackend {
     return ActionResult(true, 'Timer set for $seconds seconds.');
   }
 
-  Future<ActionResult> _cancelTimers() async {
+  Future<ActionResult> _cancelTimers(Map<String, dynamic> args) async {
     if (_timers.isEmpty) {
-      return const ActionResult(true, 'There is no timer running.');
+      return const ActionResult(false, 'There is no timer running.');
     }
+    if (args['scope']?.toString() == 'next') {
+      _timers.removeLast().cancel();
+      return const ActionResult(true, 'Timer cancelled.');
+    }
+    final int count = _timers.length;
     for (final Timer timer in _timers) {
       timer.cancel();
     }
     _timers.clear();
-    return const ActionResult(true, 'Timer cancelled.');
+    return ActionResult(
+      true,
+      count == 1 ? 'Timer cancelled.' : 'Timers cancelled.',
+    );
   }
 
   Future<ActionResult> _setAlarm(Map<String, dynamic> args) async {

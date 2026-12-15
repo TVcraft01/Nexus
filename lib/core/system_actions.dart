@@ -896,22 +896,23 @@ class DeviceSystemActions implements SystemActions {
                 '(${left.length} timers running).';
       return SystemActionOutcome(ok: true, message: message, call: call);
     }
-    // "Cancel my timers": forget the timers Nexus tracks here, then let the
-    // device backend do its half (dismiss finished timers on Android, stop the
-    // Dart timers on Linux, or name the gap on Windows/Mac). The backend's
-    // sentence is kept because only it knows what the system allowed.
+    // "Cancel my timers": let the device backend stop the real timer first
+    // (the Clock app timer notification on Android, the Dart timer on Linux).
+    // Only a verified stop clears the timers Nexus tracks and earns a tick;
+    // a refusal keeps them so "how long is left" stays truthful.
     if (call.action == 'cancel_timers') {
-      JevTimers.instance.cancelAll();
+      final String scope = call.args['scope'] == 'next' ? 'next' : 'all';
       ActionResult result;
       try {
         result = await (backend ?? deviceActionBackend()).run(
           AgentActions.timerCancel,
-          const <String, dynamic>{},
+          <String, dynamic>{'scope': scope},
         );
       } catch (_) {
         result = ActionResult(false, notOnThisSystem(AgentActions.timerCancel));
       }
       if (result.ok) {
+        JevTimers.instance.cancelAll();
         ActionAudit.instance.record(
           action: call.action,
           label: _done(call) ?? result.message,
@@ -1071,7 +1072,10 @@ class DeviceSystemActions implements SystemActions {
           <String, dynamic>{'scope': call.args['scope'] ?? 'next'},
         );
       case 'cancel_timers':
-        return (AgentActions.timerCancel, <String, dynamic>{});
+        return (
+          AgentActions.timerCancel,
+          <String, dynamic>{'scope': call.args['scope'] ?? 'all'},
+        );
       case 'show_alarms':
         return (
           AgentActions.alarmShow,

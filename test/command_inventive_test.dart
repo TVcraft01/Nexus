@@ -203,7 +203,13 @@ const List<Phrase> kMustMatch = <Phrase>[
   (phrase: 'how much time is left', action: 'timer.status'),
   (phrase: 'how long is left', action: 'timer.status'),
   (phrase: 'cancel the timer', action: 'timer.cancel'),
+  (phrase: 'cancel timer', action: 'timer.cancel'),
   (phrase: 'stop the timer', action: 'timer.cancel'),
+  (phrase: 'stop my 5 min timer', action: 'timer.cancel'),
+  (phrase: 'stop the 5-minute timer', action: 'timer.cancel'),
+  (phrase: 'stpo the timer', action: 'timer.cancel'),
+  (phrase: 'turn off the timer', action: 'timer.cancel'),
+  (phrase: 'turn the timer off', action: 'timer.cancel'),
   (phrase: 'cancel my timer', action: 'timer.cancel'),
 
   // --- who the assistant is, and who the user is ---------------------------

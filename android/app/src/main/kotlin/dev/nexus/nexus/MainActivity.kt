@@ -730,6 +730,8 @@ class MainActivity : FlutterActivity() {
                     // callback is delivered on the main looper, so waiting for
                     // it here would deadlock the read it is waiting on.
                     runTorchAction(call.arguments, result)
+                } else if (call.method == "dismissTimer") {
+                    stopTimerAction(call.arguments, result)
                 } else {
                     result.success(runDeviceAction(call.method, call.arguments))
                 }
@@ -1154,7 +1156,9 @@ class MainActivity : FlutterActivity() {
                 "dismissAlarm" -> dismissAlarm(
                     args?.get("scope")?.toString() ?: "next",
                 )
-                "dismissTimer" -> dismissTimer()
+                "dismissTimer" -> dismissTimer(
+                    args?.get("scope")?.toString() ?: "all",
+                )
                 "showAlarms" -> showClock(
                     args?.get("what")?.toString() ?: "alarms",
                 )
@@ -1294,42 +1298,98 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    /// "cancel the timer".
-    ///
-    /// Android lets an app dismiss *finished* timers (the intent with no data
-    /// URI), but not stop one that is still counting down: the clock app owns
-    /// the timer's id and no public API lists it. So this fires the dismiss
-    /// (which stops a timer that has just gone off) and says plainly that a
-    /// running one has to be tapped in the Clock app. Claiming a cancellation
-    /// here would be the one thing this channel must never do.
-    private fun dismissTimer(): Map<String, Any?> {
-        // Cancel the alarms Nexus itself scheduled for these timers first.
-        ReminderAlarms(this).cancelTimers()
-        val intent = Intent(android.provider.AlarmClock.ACTION_DISMISS_TIMER).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    /// Stops the running timer without blocking the main thread. Waiting for
+    /// the Clock notification to disappear is done on a worker thread; the
+    /// answer is posted back once the stop is proved or refused.
+    private fun stopTimerAction(arguments: Any?, result: MethodChannel.Result) {
+        val args = arguments as? Map<*, *>
+        val scope = args?.get("scope")?.toString() ?: "all"
+        if (!ClockTimerListener.hasAccess(this)) {
+            // Cancel Nexus's own fallback alarm now, then open the one switch
+            // that lets Nexus stop the Clock app's timer. No tick until the
+            // Clock timer really goes away.
+            ReminderAlarms(this).cancelTimers()
+            try {
+                startActivity(
+                    Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "notification access settings failed", e)
+            }
+            result.success(
+                mapOf(
+                    "ok" to false,
+                    "message" to "I need Notification access to stop the timer in your " +
+                        "Clock app. I opened the switch for Nexus; turn it on and ask again.",
+                ),
+            )
+            return
         }
-        if (packageManager.queryIntentActivities(intent, 0).isEmpty()) {
+        Thread {
+            val reply = dismissTimer(scope)
+            Handler(Looper.getMainLooper()).post { result.success(reply) }
+        }.start()
+    }
+
+    /// "cancel the timer": stops Nexus's own timer alarm and presses the Clock
+    /// app timer notification's Cancel action, then waits for that notification
+    /// to disappear. `ok` is true only when a timer was really stopped; with no
+    /// Notification access or no confirmable stop it returns false so the reply
+    /// carries an information mark, never a tick.
+    private fun dismissTimer(scope: String): Map<String, Any?> {
+        val ownStopped = ReminderAlarms(this).cancelTimers()
+        val clock = ClockTimerListener.stopClockTimers(this, scope)
+        if (clock.stopped > 0) {
+            val message = if (clock.stopped == 1) {
+                "Timer stopped."
+            } else {
+                "${clock.stopped} timers stopped."
+            }
+            return mapOf("ok" to true, "message" to message)
+        }
+        if (clock.error == "permission") {
             return mapOf(
                 "ok" to false,
-                "message" to "Nexus's own timer alarms were cancelled, but this phone's " +
-                    "clock app doesn't take timer dismissals from here.",
+                "message" to "I need Notification access to stop the timer in your " +
+                    "Clock app. Turn it on for Nexus, then ask again.",
             )
         }
-        return try {
-            startActivity(intent)
-            mapOf(
-                "ok" to true,
-                "message" to "Dismissed finished timers. A timer that is still running " +
-                    "can only be stopped in the Clock app.",
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "dismissTimer failed", e)
-            mapOf(
+        if (clock.error != null) {
+            return mapOf(
                 "ok" to false,
-                "message" to "Nexus's own timer alarms were cancelled, but I could not " +
-                    "reach the clock app.",
+                "message" to "I couldn't confirm the Clock timer stopped. Open the Clock " +
+                    "app once, then ask again.",
             )
         }
+        if (clock.hadTimer) {
+            return mapOf(
+                "ok" to false,
+                "message" to if (ownStopped > 0) {
+                    "I stopped Nexus's own timer, but the Clock timer is still running. " +
+                        "Open Clock and tap Cancel on it."
+                } else {
+                    "I couldn't stop the timer in your Clock app. Open Clock and tap Cancel " +
+                        "on it."
+                },
+            )
+        }
+        if (ownStopped > 0) {
+            return mapOf("ok" to true, "message" to "Timer stopped.")
+        }
+        // No running timer was found. ACTION_DISMISS_TIMER with no URI only
+        // clears finished alerts, so it is never reported as stopping a timer.
+        try {
+            val intent = Intent(android.provider.AlarmClock.ACTION_DISMISS_TIMER).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (packageManager.queryIntentActivities(intent, 0).isNotEmpty()) {
+                startActivity(intent)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "dismiss finished timers failed", e)
+        }
+        return mapOf("ok" to false, "message" to "There is no running timer.")
     }
 
     /// "show my alarms" / "show my timers": the clock app's own pages, not the
