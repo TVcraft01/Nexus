@@ -264,13 +264,20 @@ class RealDeviceActionBackend implements DeviceActionBackend {
           "and it didn't. Try again, and check Nexus's permissions.",
         );
       }
+      final Map<String, dynamic>? data =
+          raw['events'] is List || raw['state'] is String
+          ? <String, dynamic>{
+              if (raw['events'] is List) 'events': raw['events'],
+              if (raw['state'] is String) 'state': raw['state'],
+            }
+          : null;
       return ActionResult(
         raw['ok'] == true,
         raw['message']?.toString() ?? 'Done.',
         candidates: (raw['candidates'] as List<dynamic>? ?? const [])
             .map((c) => c.toString())
             .toList(),
-        data: raw['events'] is List ? {'events': raw['events'] as List} : null,
+        data: data,
       );
     } catch (_) {
       // The channel itself threw: a missing permission or an unwired method on

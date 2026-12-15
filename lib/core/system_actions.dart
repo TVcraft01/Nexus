@@ -55,10 +55,9 @@ const CommandInterpreter _phrases = CommandInterpreter();
 /// list, and [CommandInterpreter] already covers it exactly, so the shell asks
 /// it first and leaves the model to the phrasings the list does not cover.
 ///
-/// Only actions that name a state or a level are translated. A bare
-/// "flashlight" is a **toggle**, and the model's vocabulary has no word for
-/// one; guessing `on` here would turn a request to turn it off into a request
-/// to turn it on, which is worse than letting the model answer.
+/// Only actions that name a state or a level are translated, except the torch:
+/// a bare "flashlight" is a **toggle**. It becomes state `toggle` so the phone
+/// reads the real torch state and flips it, never guessing `on`.
 SystemActionCall? actionFromPhrase(String text) {
   final String phrase = text.trim();
   if (phrase.isEmpty) return null;
@@ -142,10 +141,17 @@ SystemActionCall? _translate(String phrase) {
         'state': state,
       });
     case AgentActions.flashlightToggle:
-      if (state != 'on' && state != 'off') return null;
-      return SystemActionCall('set_flashlight', <String, Object?>{
-        'state': state,
-      });
+      if (state == 'on' || state == 'off') {
+        return SystemActionCall('set_flashlight', <String, Object?>{
+          'state': state,
+        });
+      }
+      if (state == null) {
+        return SystemActionCall('set_flashlight', <String, Object?>{
+          'state': 'toggle',
+        });
+      }
+      return null;
     case AgentActions.timerSet:
       // The fast path exists for the sentences a user says expecting an
       // instant result, and a timer is one of them: waiting on a model to
@@ -883,14 +889,17 @@ class DeviceSystemActions implements SystemActions {
         action,
         args,
       );
+      final String? done = result.ok ? _done(call, result) : null;
+      final String message = result.ok
+          ? (done ?? result.message)
+          : (call.action == 'play_music'
+                ? kMusicUnavailableText
+                : result.message);
       // What the bubble is about to say is also what the Connections screen
       // lists: one wording for one action, recorded here rather than by each
       // caller. A refusal is not recorded — nothing happened to the phone.
       if (result.ok) {
-        ActionAudit.instance.record(
-          action: call.action,
-          label: _done(call) ?? result.message,
-        );
+        ActionAudit.instance.record(action: call.action, label: message);
       }
       return SystemActionOutcome(
         ok: result.ok,
@@ -902,11 +911,7 @@ class DeviceSystemActions implements SystemActions {
         // has no better words for (blocked, or nothing installed), and the
         // sentence is fixed so the pill can never turn a refusal into a check
         // mark with an ambiguous line beside it.
-        message: result.ok
-            ? (_done(call) ?? result.message)
-            : (call.action == 'play_music'
-                  ? kMusicUnavailableText
-                  : result.message),
+        message: message,
         call: call,
       );
     } catch (_) {
@@ -924,7 +929,7 @@ class DeviceSystemActions implements SystemActions {
   /// [call] as the app's action and arguments.
   ///
   /// The argument names are the native side's, not the model's:
-  /// `torch` reads `mode` (anything but `off` means on), `openApp` takes a
+  /// `torch` reads `mode` (`on`, `off`, or `toggle`), `openApp` takes a
   /// `query`, and the alarm takes `hour`/`minute` in the same words. Keeping
   /// the translation in one function is what stops one of them drifting
   /// out of step with its native method.
@@ -1070,12 +1075,17 @@ class DeviceSystemActions implements SystemActions {
   /// the brightness without "modify system settings" access. A sentence written
   /// here would say "Wi-Fi on." about a Wi-Fi that is still off, which is the
   /// one thing this file exists to prevent, so the phone's own sentence wins.
-  String? _done(SystemActionCall call) {
+  String? _done(SystemActionCall call, [ActionResult? result]) {
     switch (call.action) {
       case 'set_flashlight':
-        return call.args['state'] == 'off'
-            ? 'Flashlight off.'
-            : 'Flashlight on.';
+        final String? actual = result?.data?['state']?.toString();
+        if (actual == 'on' || actual == 'off') {
+          return actual == 'off' ? 'Flashlight off.' : 'Flashlight on.';
+        }
+        final Object? requested = call.args['state'];
+        if (requested == 'off') return 'Flashlight off.';
+        if (requested == 'on') return 'Flashlight on.';
+        return null;
       case 'set_alarm':
         final int hour = call.args['hour']! as int;
         final int minute = call.args['minute']! as int;

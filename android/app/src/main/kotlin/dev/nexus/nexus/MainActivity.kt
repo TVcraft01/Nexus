@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.location.Location
@@ -84,6 +85,16 @@ class MainActivity : FlutterActivity() {
     private val SCREEN_CHANNEL = "dev.nexus.nexus/screen"
     private val PHONE_CHANNEL = "dev.nexus.nexus/phone"
     private val DEVICE_CHANNEL = "dev.nexus.nexus/device"
+
+    // Torch state is owned by the platform, not assumed by this app. One
+    // flash-capable camera id is remembered and reused for on and off, and the
+    // TorchCallback keeps the real state in step with Quick Settings, another
+    // app, and the camera becoming unavailable.
+    private val torchLock = Object()
+    private val torchStates = mutableMapOf<String, Boolean>()
+    private val torchUnavailable = mutableSetOf<String>()
+    private var torchCameraId: String? = null
+    private var torchCallback: CameraManager.TorchCallback? = null
 
     /// A permission-free hardware/service check used when mesh capabilities
     /// are announced. Each check fails closed independently.
@@ -713,6 +724,11 @@ class MainActivity : FlutterActivity() {
                             ?: "",
                         result,
                     )
+                } else if (call.method == "torch") {
+                    // Read the real torch state off the main thread: the
+                    // callback is delivered on the main looper, so waiting for
+                    // it here would deadlock the read it is waiting on.
+                    runTorchAction(call.arguments, result)
                 } else {
                     result.success(runDeviceAction(call.method, call.arguments))
                 }
@@ -1176,7 +1192,6 @@ class MainActivity : FlutterActivity() {
                 "shareFile" -> shareFileFromDevice(
                     args?.get("path")?.toString() ?: "",
                 )
-                "torch" -> setTorch(args?.get("mode")?.toString() != "off")
                 "battery" -> batteryStatus()
                 "volume" -> adjustVolume(
                     args?.get("mode")?.toString() ?: "up",
@@ -1446,14 +1461,263 @@ class MainActivity : FlutterActivity() {
         MimeTypeMap.getSingleton()
             .getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
 
-    private fun setTorch(on: Boolean): Map<String, Any?> {
+    /// The flash-capable cameras, with a back-facing one first. The camera id
+    /// list order is not guaranteed by Android, and Samsung phones expose more
+    /// than one back camera; only a camera with a flash can drive the torch.
+    private fun torchCameraIds(cm: CameraManager): List<String> {
+        return try {
+            cm.cameraIdList.filter { id ->
+                cm.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            }.sortedBy { id ->
+                val facing = try {
+                    cm.getCameraCharacteristics(id)
+                        .get(CameraCharacteristics.LENS_FACING)
+                } catch (_: Exception) {
+                    null
+                }
+                if (facing == CameraCharacteristics.LENS_FACING_BACK) 0 else 1
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /// The same camera id is used for on and off whenever it is still present
+    /// and has a flash. If it vanished, resolve a replacement once and keep it.
+    private fun resolveTorchCameraId(cm: CameraManager): String {
+        val ids = try {
+            cm.cameraIdList.toList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val cached = synchronized(torchLock) { torchCameraId }
+        if (cached != null && ids.contains(cached)) {
+            val hasFlash = try {
+                cm.getCameraCharacteristics(cached)
+                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } catch (_: Exception) {
+                false
+            }
+            if (hasFlash) return cached
+        }
+        val chosen = torchCameraIds(cm).firstOrNull()
+            ?: throw IllegalStateException("no flashlight on this phone")
+        synchronized(torchLock) { torchCameraId = chosen }
+        return chosen
+    }
+
+    private fun ensureTorchCallback(cm: CameraManager) {
+        if (torchCallback != null) return
+        val callback = object : CameraManager.TorchCallback() {
+            override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+                synchronized(torchLock) {
+                    torchStates[cameraId] = enabled
+                    torchUnavailable.remove(cameraId)
+                    // An enabled callback names the camera that is really lit,
+                    // even if Quick Settings or another app switched it on.
+                    if (enabled) torchCameraId = cameraId
+                    torchLock.notifyAll()
+                }
+            }
+
+            override fun onTorchModeUnavailable(cameraId: String) {
+                synchronized(torchLock) {
+                    torchStates.remove(cameraId)
+                    torchUnavailable.add(cameraId)
+                    torchLock.notifyAll()
+                }
+            }
+        }
+        torchCallback = callback
+        try {
+            cm.registerTorchCallback(callback, Handler(Looper.getMainLooper()))
+        } catch (e: Exception) {
+            torchCallback = null
+            Log.w(TAG, "torch callback registration failed: ${e.message}")
+        }
+    }
+
+    /// The platform's last reported torch state, waiting briefly for the
+    /// initial TorchCallback snapshot when the command is the first one.
+    private fun readTorchState(id: String, waitMs: Long): Boolean? {
+        val deadline = System.currentTimeMillis() + waitMs
+        synchronized(torchLock) {
+            while (!torchStates.containsKey(id) &&
+                !torchUnavailable.contains(id)
+            ) {
+                val left = deadline - System.currentTimeMillis()
+                if (left <= 0) break
+                try {
+                    torchLock.wait(left)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+            return torchStates[id]
+        }
+    }
+
+    private fun waitForTorchState(
+        id: String,
+        target: Boolean,
+        waitMs: Long,
+    ): Boolean? {
+        val deadline = System.currentTimeMillis() + waitMs
+        synchronized(torchLock) {
+            while (true) {
+                val current = torchStates[id]
+                if (current == target) return true
+                if (target && torchUnavailable.contains(id)) return false
+                val left = deadline - System.currentTimeMillis()
+                if (left <= 0) return current
+                try {
+                    torchLock.wait(left)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return current
+                }
+            }
+        }
+    }
+
+    private fun isTorchUnavailable(id: String): Boolean =
+        synchronized(torchLock) { torchUnavailable.contains(id) }
+
+    private fun runTorchAction(arguments: Any?, result: MethodChannel.Result) {
         val cm = getSystemService(CameraManager::class.java)
-        val back = cm.cameraIdList.firstOrNull { id ->
-            cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) ==
-                CameraCharacteristics.LENS_FACING_BACK
-        } ?: throw IllegalStateException("no flashlight on this phone")
-        cm.setTorchMode(back, on)
-        return mapOf("ok" to true, "message" to if (on) "Flashlight on." else "Flashlight off.")
+        ensureTorchCallback(cm)
+        val args = arguments as? Map<*, *>
+        val raw = (args?.get("mode") ?: args?.get("state"))
+            ?.toString()?.trim()?.lowercase()
+        val requested: Boolean? = when (raw) {
+            null, "", "toggle", "flip", "switch" -> null
+            "off", "false", "0" -> false
+            "on", "true", "1" -> true
+            else -> {
+                result.success(
+                    mapOf(
+                        "ok" to false,
+                        "message" to "I don't know that flashlight setting.",
+                    ),
+                )
+                return
+            }
+        }
+        Thread {
+            val reply = try {
+                setTorch(cm, requested)
+            } catch (e: Exception) {
+                Log.e(TAG, "torch failed", e)
+                mapOf(
+                    "ok" to false,
+                    "message" to "That didn't work: ${e.message ?: "torch"}",
+                )
+            }
+            Handler(Looper.getMainLooper()).post { result.success(reply) }
+        }.start()
+    }
+
+    private fun torchReply(on: Boolean): Map<String, Any?> = mapOf(
+        "ok" to true,
+        "state" to if (on) "on" else "off",
+        "message" to if (on) "Flashlight on." else "Flashlight off.",
+    )
+
+    /// Turns the torch on, off, or toggles it from the real platform state.
+    /// Off always uses the remembered camera id first, tries the other
+    /// flash-capable ids on Samsung multi-camera phones, and handles the
+    /// camera being held by another app without claiming a false success.
+    private fun setTorch(cm: CameraManager, requested: Boolean?): Map<String, Any?> {
+        val preferred = resolveTorchCameraId(cm)
+        val current = readTorchState(preferred, 600)
+        val target = when {
+            requested != null -> requested
+            current != null -> !current
+            isTorchUnavailable(preferred) -> true
+            else -> return mapOf(
+                "ok" to false,
+                "message" to
+                    "I couldn't read the flashlight's current state. " +
+                    "Try saying \"flashlight on\" or \"flashlight off\".",
+            )
+        }
+
+        var activeId = preferred
+        var failure: CameraAccessException? = null
+        try {
+            cm.setTorchMode(activeId, target)
+        } catch (e: CameraAccessException) {
+            failure = e
+            val others = torchCameraIds(cm).filter { it != activeId }
+            if (target) {
+                // Another app may hold the preferred camera. Try the other
+                // flash cameras for on, and remember the one that worked.
+                for (other in others) {
+                    try {
+                        cm.setTorchMode(other, true)
+                        activeId = other
+                        synchronized(torchLock) { torchCameraId = other }
+                        failure = null
+                        break
+                    } catch (_: Exception) {
+                        // Try the remaining flash-capable cameras.
+                    }
+                }
+            } else {
+                // The torch may belong to another flash camera id (Samsung
+                // exposes several back cameras). Turn all of them off while
+                // still preferring the same id used for on.
+                var turnedOffOther = false
+                for (other in others) {
+                    try {
+                        cm.setTorchMode(other, false)
+                        turnedOffOther = true
+                    } catch (_: Exception) {
+                        // Keep trying to make sure no torch is left on.
+                    }
+                }
+                if (turnedOffOther) failure = null
+            }
+        } catch (e: Exception) {
+            return mapOf(
+                "ok" to false,
+                "message" to
+                    "Could not change the flashlight: ${e.message ?: "camera unavailable"}.",
+            )
+        }
+
+        val err = failure
+        if (err != null) {
+            val actual = readTorchState(activeId, 250)
+            if (actual == target) return torchReply(target)
+            if (!target && isTorchUnavailable(activeId)) return torchReply(false)
+            val busy = err.reason == CameraAccessException.CAMERA_IN_USE ||
+                err.reason == CameraAccessException.MAX_CAMERAS_IN_USE
+            val action = if (target) "on" else "off"
+            val message = if (busy) {
+                "Another app is using the camera, so I can't turn the " +
+                    "flashlight $action. Close the other app and try again."
+            } else {
+                "Could not turn the flashlight $action: " +
+                    "${err.message ?: "camera unavailable"}."
+            }
+            return mapOf("ok" to false, "message" to message)
+        }
+
+        val confirmed = waitForTorchState(activeId, target, 500)
+        if (confirmed != null && confirmed != target) {
+            return mapOf(
+                "ok" to false,
+                "message" to if (target) {
+                    "The flashlight did not turn on."
+                } else {
+                    "The flashlight stayed on — another app may be using the camera."
+                },
+            )
+        }
+        return torchReply(confirmed ?: target)
     }
 
     private fun batteryStatus(): Map<String, Any?> {
