@@ -955,6 +955,7 @@ mixin _MeshPairing on _MeshBase {
     _controlKeys.remove(id);
     _peerVersions.remove(id);
     _clipboardDeliveredTo.remove(id);
+    _clearPermissionState(id);
     _nearby.remove(id); // a forgotten device must not linger as a ghost
     _lastSeen.remove(id);
     _verified.remove(id);
