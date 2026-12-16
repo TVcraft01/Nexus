@@ -227,6 +227,7 @@ mixin _MeshRelay on _MeshBase {
           'requestId': requestId,
           'status': result.status.name,
           'message': result.message,
+          if (result.permission != null) 'permission': result.permission,
           if (text != null && text.isNotEmpty) 'text': text,
         },
         id: _newId(),
@@ -361,6 +362,7 @@ mixin _MeshRelay on _MeshBase {
             proven: proven,
           );
           if (proven) _notePeerBrain(msg.from, payload['brain'] == true);
+          if (proven) _maybeSyncPermissionState(msg.from);
         }
         final name = payload['name'] as String? ?? 'Unknown device';
         final port = (payload['port'] as num?)?.toInt();
@@ -425,6 +427,7 @@ mixin _MeshRelay on _MeshBase {
             proven: proven,
           );
           if (proven) _notePeerBrain(msg.from, payload['brain'] == true);
+          if (proven) _maybeSyncPermissionState(msg.from);
         }
         final name = payload['name'] as String?;
         final port = (payload['port'] as num?)?.toInt();
@@ -548,15 +551,19 @@ mixin _MeshRelay on _MeshBase {
       case NexusMessage.agentAction:
         // A paired device routed an approved action here. The request's own
         // approval value is ignored — this device re-gates before executing
-        // and answers with agent.result. The gate is two facts decided here
-        // and now, because both are properties of *this* frame and this
-        // session: whether it proved itself ([agentFrameProven]), and what the
-        // user has said this device accepts ([NexusStore.agentPolicy]).
+        // and answers with agent.result. The gate is three facts decided here
+        // and now: whether the frame proved itself ([agentFrameProven]), the
+        // per-device permission the action needs, and what the user has said
+        // this device accepts ([NexusStore.agentPolicy]). An action whose
+        // permission is not granted is still shown as a request card — the
+        // friendly permission card — and nothing runs until its owner taps
+        // Allow.
         if (!encrypted) return;
         final raw = msg.payload['request'];
         if (raw is! Map<String, dynamic>) break;
         try {
           final request = AgentRequest.fromJson(raw);
+          final NexusPermission required = permissionForAction(request.action);
           _incomingAction = IncomingAgentAction(
             (String requestId, AgentDispatchResult result) =>
                 sendAgentResult(msg.from, requestId, result),
@@ -564,6 +571,8 @@ mixin _MeshRelay on _MeshBase {
             request: request,
             trusted: agentFrameProven(msg.from, encrypted: encrypted),
             policy: store.agentPolicy(request.action),
+            requiredPermission: required,
+            permissionGranted: store.hasPermission(msg.from, required),
           );
           lastIncomingAgentRequest = {'from': msg.from, 'request': request};
           // One line the hardware can show: a request that reaches this device
@@ -572,13 +581,27 @@ mixin _MeshRelay on _MeshBase {
           debugPrint(
             'NEXUS mesh: peer action ${request.action} from ${msg.from} '
             '(${_incomingAction!.policy.name}, '
-            '${_incomingAction!.trusted ? 'proven' : 'unproven'})',
+            '${_incomingAction!.trusted ? 'proven' : 'unproven'}, '
+            '${required.name} '
+            '${_incomingAction!.permissionGranted ? 'granted' : 'not granted'})',
           );
           notifyListeners();
         } catch (error) {
           // Malformed request — drop it; never execute garbage.
           debugPrint('NEXUS mesh: unreadable peer action from ${msg.from} ($error)');
         }
+
+      case NexusMessage.permissionRequest:
+        if (!encrypted) return;
+        await _handlePermissionRequest(msg);
+
+      case NexusMessage.permissionAnswer:
+        if (!encrypted) return;
+        await _handlePermissionAnswer(msg);
+
+      case NexusMessage.permissionState:
+        if (!encrypted) return;
+        await _handlePermissionState(msg);
 
       case NexusMessage.agentResult:
         // The remote device answered our action — complete the pending
@@ -595,6 +618,7 @@ mixin _MeshRelay on _MeshBase {
           status: status,
           message: msg.payload['message']?.toString() ?? '',
           dispatch: text != null && text.isNotEmpty ? AgentMessage(text) : null,
+          permission: msg.payload['permission']?.toString(),
         );
         final pending = _pendingAgentResults.remove(requestId);
         if (pending != null && !pending.isCompleted) pending.complete(result);
@@ -602,13 +626,27 @@ mixin _MeshRelay on _MeshBase {
 
       case NexusMessage.brainAsk:
         // A peer delegated a conversation question to this device's brain.
-        // Answered automatically — this is transport, not an action, so no
-        // approval gate. A device without a brain refuses honestly and
-        // quickly, so the asker never waits out the timeout.
+        // Sharing this device's AI model is its own permission: without it the
+        // asker gets the not-allowed sentence and this device's owner sees a
+        // request card they can Allow or decline. A device without a brain (or
+        // without the permission) refuses honestly and quickly, so the asker
+        // never waits out the timeout.
         if (!encrypted) return;
         final brainRequestId = msg.payload['requestId']?.toString();
         final system = msg.payload['system']?.toString();
         if (brainRequestId == null || system == null) break;
+        if (!store.hasPermission(msg.from, NexusPermission.shareAiModel)) {
+          await _queuePermissionRequest(
+            msg.from,
+            NexusPermission.shareAiModel,
+            reason: 'to ask this device\'s AI model a question',
+          );
+          await sendBrainAnswer(msg.from, brainRequestId, (
+            text: _notAllowedYet(NexusPermission.shareAiModel),
+            reachable: true,
+          ));
+          break;
+        }
         final responder = brain;
         if (responder == null) {
           await sendBrainAnswer(msg.from, brainRequestId, (

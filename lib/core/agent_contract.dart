@@ -486,10 +486,18 @@ class AgentDispatchResult {
   final String message;
   final AgentDispatch? dispatch;
 
+  /// The permission that stopped this request, as its wire name, when the
+  /// serving device answered "not allowed yet". Null for every other result.
+  ///
+  /// Carried separately from [message] so the sending screen can offer to ask
+  /// for exactly that permission without parsing the sentence.
+  final String? permission;
+
   const AgentDispatchResult({
     required this.status,
     this.message = '',
     this.dispatch,
+    this.permission,
   });
 }
 

@@ -68,6 +68,12 @@ class NexusMessage {
       'brain.ask'; // peer → device: answer a conversation question for me
   static const brainAnswer =
       'brain.answer'; // device → peer: the brain's reply to a brain.ask
+  static const permissionRequest =
+      'permission.request'; // peer → device: ask for a per-device permission
+  static const permissionAnswer =
+      'permission.answer'; // device → peer: Allow or Not now for that request
+  static const permissionState =
+      'permission.state'; // device → peer: what this device has granted to it
 
   Map<String, dynamic> toJson() => {
     'type': type,
