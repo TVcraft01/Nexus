@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:path_provider/path_provider.dart';
 
+import 'device_permissions.dart';
 import 'identity.dart';
 import 'memory.dart';
 
@@ -391,6 +392,91 @@ class NexusStore {
   void noteUnsignedControl(String peerId, String name, String version) =>
       noteControlPath(ControlPath.unsigned, peerId, name, version);
 
+  // --- Per-device permissions -----------------------------------------------
+
+  /// What this device has allowed [deviceId] to do here. Empty on a fresh
+  /// pairing: a device starts with nothing granted.
+  Set<NexusPermission> grantedPermissions(String deviceId) {
+    final Object? all =
+        (_data['settings'] as Map<String, dynamic>?)?['devicePermissions'];
+    if (all is! Map) return <NexusPermission>{};
+    return _permissionSet(all[deviceId]);
+  }
+
+  /// Whether [deviceId] may use [permission] on this device right now.
+  bool hasPermission(String deviceId, NexusPermission permission) =>
+      grantedPermissions(deviceId).contains(permission);
+
+  void grantPermission(String deviceId, NexusPermission permission) {
+    final Set<NexusPermission> next = grantedPermissions(deviceId)
+      ..add(permission);
+    setGrantedPermissions(deviceId, next);
+  }
+
+  void revokePermission(String deviceId, NexusPermission permission) {
+    final Set<NexusPermission> next = grantedPermissions(deviceId)
+      ..remove(permission);
+    setGrantedPermissions(deviceId, next);
+  }
+
+  void setGrantedPermissions(
+    String deviceId,
+    Iterable<NexusPermission> permissions,
+  ) {
+    final Map<String, dynamic> all =
+        (_settings()['devicePermissions'] ??= <String, dynamic>{})
+            as Map<String, dynamic>;
+    final List<String> names = <String>{
+      for (final NexusPermission permission in permissions) permission.name,
+    }.toList()..sort();
+    all[deviceId] = names;
+  }
+
+  /// What [deviceId] has granted to *this* device, as last reported by it over
+  /// the mesh. Empty until the paired device says otherwise.
+  Set<NexusPermission> peerGrants(String deviceId) {
+    final Object? all =
+        (_data['settings'] as Map<String, dynamic>?)?['peerPermissions'];
+    if (all is! Map) return <NexusPermission>{};
+    return _permissionSet(all[deviceId]);
+  }
+
+  void setPeerGrants(
+    String deviceId,
+    Iterable<NexusPermission> permissions,
+  ) {
+    final Map<String, dynamic> all =
+        (_settings()['peerPermissions'] ??= <String, dynamic>{})
+            as Map<String, dynamic>;
+    final List<String> names = <String>{
+      for (final NexusPermission permission in permissions) permission.name,
+    }.toList()..sort();
+    all[deviceId] = names;
+  }
+
+  /// Forgets both halves for a device that was unpaired: what it was allowed
+  /// here, and what it last said it allowed us.
+  void clearPermissionsFor(String deviceId) {
+    for (final String key in const <String>[
+      'devicePermissions',
+      'peerPermissions',
+    ]) {
+      final Object? all =
+          (_data['settings'] as Map<String, dynamic>?)?[key];
+      if (all is Map) all.remove(deviceId);
+    }
+  }
+
+  static Set<NexusPermission> _permissionSet(Object? raw) {
+    final Set<NexusPermission> out = <NexusPermission>{};
+    if (raw is! List) return out;
+    for (final Object? entry in raw) {
+      final NexusPermission? permission = permissionFromWire(entry);
+      if (permission != null) out.add(permission);
+    }
+    return out;
+  }
+
   // --- What this device accepts from paired peers ---------------------------
 
   /// What [action] is allowed to do here, read fresh so a change takes effect
@@ -563,6 +649,7 @@ class NexusStore {
   void removePaired(String deviceId) {
     final list = _data['paired'] as List?;
     list?.removeWhere((e) => e['id'] == deviceId);
+    clearPermissionsFor(deviceId);
   }
 
   /// Serial nodes (ESP32, …) the app has seen on the cable, kept so a board

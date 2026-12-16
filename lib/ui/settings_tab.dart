@@ -45,6 +45,9 @@ const Key kNexusAutomationsRow = Key('nexus-automations-row');
 /// The plain-text discovery status under Settings → Devices.
 const Key kNexusDiscoveryStatusLine = Key('nexus-discovery-status-line');
 
+/// The Settings row that opens the per-device Permissions screen.
+const Key kNexusPermissionsRow = Key('nexus-permissions-row');
+
 class SettingsTab extends StatefulWidget {
   const SettingsTab({
     super.key,
@@ -861,6 +864,26 @@ class _SettingsTabState extends State<SettingsTab> {
               trailing: const NexusChevron(),
               onTap: () => unawaited(
                 showPeerRequestPolicySheet(context, mesh: widget.mesh!),
+              ),
+            ),
+          // Per-device permissions: what each paired device is allowed to do on
+          // this one, and what it has granted to this one. Starts empty.
+          if (widget.mesh != null)
+            NexusRow(
+              key: kNexusPermissionsRow,
+              title: 'Permissions',
+              subtitle: 'What each paired device is allowed to do here',
+              leading: const NexusIconTile(
+                Icons.admin_panel_settings_outlined,
+              ),
+              trailing: const NexusChevron(),
+              onTap: () => unawaited(
+                Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (BuildContext routeContext) =>
+                        PermissionsPage(mesh: widget.mesh!),
+                  ),
+                ),
               ),
             ),
           // The agent core, given a face. Only where it can really run: a

@@ -106,6 +106,7 @@ import 'core/composer_settings.dart';
 import 'core/interaction_mode.dart';
 import 'core/device_capabilities.dart';
 import 'core/device_memory.dart';
+import 'core/device_permissions.dart';
 import 'core/fast_path.dart';
 import 'core/file_link.dart';
 import 'core/llama_cpp_backend.dart';
@@ -169,6 +170,7 @@ import 'mesh/mesh_service.dart'
     show
         ClipEntry,
         IncomingAgentAction,
+        IncomingPermissionRequest,
         MeshService,
         PairResult,
         PairingSession;
@@ -202,6 +204,7 @@ part 'ui/composer.dart';
 part 'ui/connections_view.dart';
 part 'ui/home_tab.dart';
 part 'ui/live_mode_page.dart';
+part 'ui/permissions_page.dart';
 part 'ui/settings_tab.dart';
 
 // ---------------------------------------------------------------------------
@@ -1164,6 +1167,28 @@ PeerActionDecision decidePeerAction({
   AgentPolicy.auto || AgentPolicy.ask => PeerActionDecision.ask,
 };
 
+/// What the shell does with a peer's action request once its per-device
+/// permission is known.
+///
+/// A missing permission always asks the owner first — no policy, not even
+/// 'auto' on a verified frame, may run an action on a device that has not
+/// granted the permission it needs.
+enum PeerRequestDecision { askPermission, runNow, ask, refuse }
+
+@visibleForTesting
+PeerRequestDecision decidePeerRequest({
+  required bool permissionGranted,
+  required AgentPolicy policy,
+  required bool trusted,
+}) {
+  if (!permissionGranted) return PeerRequestDecision.askPermission;
+  return switch (decidePeerAction(policy: policy, trusted: trusted)) {
+    PeerActionDecision.runNow => PeerRequestDecision.runNow,
+    PeerActionDecision.ask => PeerRequestDecision.ask,
+    PeerActionDecision.refuse => PeerRequestDecision.refuse,
+  };
+}
+
 /// The shell app. Holds what outlives a tab — appearance and accent — because
 /// the Settings tab changes them and the whole frame has to follow.
 ///
@@ -1232,6 +1257,10 @@ class _NexusUiAppState extends State<NexusUiApp> {
   /// it: a peer that asked while the user was on Home is still waiting, and the
   /// card is where they find it.
   IncomingAgentAction? _peerRequest;
+
+  /// A partner's request for a permission on this device, waiting for the owner
+  /// to tap Allow or Not now. Shown on the Devices tab like the action card.
+  IncomingPermissionRequest? _permissionRequest;
 
   /// Whether this device has already seen the welcome screen.
   ///
@@ -1381,8 +1410,16 @@ class _NexusUiAppState extends State<NexusUiApp> {
     final AppServices? services = widget.services;
     if (services == null) return;
     final IncomingAgentAction? action = services.mesh.takeIncomingAgentAction();
-    if (action == null) return;
-    unawaited(_handlePeerAction(action));
+    if (action != null) unawaited(_handlePeerAction(action));
+    final IncomingPermissionRequest? request = services.mesh
+        .takeIncomingPermissionRequest();
+    if (request != null) {
+      if (mounted) setState(() => _permissionRequest = request);
+      _notifyDevice(
+        '${_peerNameOf(request.from)} asks for permission — answer on the '
+        'Devices tab.',
+      );
+    }
   }
 
   /// The name this device knows [id] by, for a sentence a person reads.
@@ -1401,26 +1438,39 @@ class _NexusUiAppState extends State<NexusUiApp> {
   /// puts a card on the Devices list instead. Whichever it is, the sender gets
   /// an answer: [IncomingAgentAction] cannot be resolved any other way.
   Future<void> _handlePeerAction(IncomingAgentAction action) async {
-    final bool trusted = action.trusted;
-    switch (decidePeerAction(policy: action.policy, trusted: trusted)) {
-      case PeerActionDecision.refuse:
+    final MeshService? mesh = widget.services?.mesh;
+    final NexusPermission? required = action.requiredPermission;
+    final bool granted =
+        required == null ||
+        (mesh != null ? mesh.hasPermission(action.from, required) : action.permissionGranted);
+    switch (decidePeerRequest(
+      permissionGranted: granted,
+      policy: action.policy,
+      trusted: action.trusted,
+    )) {
+      case PeerRequestDecision.refuse:
         final AgentDispatchResult result = await action.refuse(
           kNexusPeerActionDenied,
         );
         if (mounted) {
           _notifyDevice(_peerActionLine(action.from, result));
         }
-      case PeerActionDecision.runNow:
+      case PeerRequestDecision.runNow:
         // The only path in the app that acts without a person watching. It is
-        // reached only for a policy the user set to 'auto' *and* a frame that
-        // proved itself, and the sentence the user sees is the reply's own.
-        final AgentDispatchResult result = await action.resolveWith(
-          () => _runPeerAction(action),
-        );
+        // reached only when the permission is granted, for a policy the user
+        // set to 'auto', on a frame that proved itself, and the sentence the
+        // user sees is the reply's own.
+        final AgentDispatchResult result = mesh != null
+            ? await mesh.resolveIncomingAgentAction(
+                action,
+                () => _runPeerAction(action),
+              )
+            : await action.resolveWith(() => _runPeerAction(action));
         if (mounted) {
           _notifyDevice(_peerActionLine(action.from, result));
         }
-      case PeerActionDecision.ask:
+      case PeerRequestDecision.ask:
+      case PeerRequestDecision.askPermission:
         if (mounted) setState(() => _peerRequest = action);
     }
   }
@@ -1471,10 +1521,52 @@ class _NexusUiAppState extends State<NexusUiApp> {
     final IncomingAgentAction? action = _peerRequest;
     if (action == null) return;
     setState(() => _peerRequest = null);
+    final MeshService? mesh = widget.services?.mesh;
+    final NexusPermission? required = action.requiredPermission;
+    final bool needsPermission =
+        required != null &&
+        mesh != null &&
+        !mesh.hasPermission(action.from, required);
+    if (needsPermission) {
+      // Allow grants the permission first and then runs this action through the
+      // serving-side guard. Not now grants nothing; the guard answers the peer
+      // with "not allowed yet".
+      if (approve) await mesh.grantPermission(action.from, required);
+      final AgentDispatchResult result = await mesh.resolveIncomingAgentAction(
+        action,
+        () => _runPeerAction(action),
+      );
+      if (mounted) _notifyDevice(_peerActionLine(action.from, result));
+      return;
+    }
     final AgentDispatchResult result = approve
-        ? await action.resolveWith(() => _runPeerAction(action))
+        ? (mesh != null
+              ? await mesh.resolveIncomingAgentAction(
+                  action,
+                  () => _runPeerAction(action),
+                )
+              : await action.resolveWith(() => _runPeerAction(action)))
         : await action.refuse(kNexusPeerActionDenied);
     if (mounted) _notifyDevice(_peerActionLine(action.from, result));
+  }
+
+  /// The owner's answer to a permission request card: Allow grants the
+  /// requested permissions on this device and tells the peer; Not now grants
+  /// nothing so the peer can ask again later from its Permissions screen.
+  Future<void> _answerPermissionRequest(bool allow) async {
+    final IncomingPermissionRequest? request = _permissionRequest;
+    if (request == null) return;
+    setState(() => _permissionRequest = null);
+    final MeshService? mesh = widget.services?.mesh;
+    if (mesh != null) {
+      await mesh.answerPermissionRequest(request, allow);
+    }
+    if (!mounted) return;
+    final String name = _peerNameOf(request.from);
+    final String labels = request.permissions
+        .map((NexusPermission p) => p.labelFor(mesh?.identity.platform ?? ''))
+        .join(', ');
+    _notifyDevice(allow ? '$name — allowed $labels' : '$name — not now');
   }
 
   void _showPingSnack(String text) {
@@ -1589,6 +1681,8 @@ class _NexusUiAppState extends State<NexusUiApp> {
             executor: _executor,
             peerRequest: _peerRequest,
             onPeerRequestAnswered: _answerPeerRequest,
+            permissionRequest: _permissionRequest,
+            onPermissionRequestAnswered: _answerPermissionRequest,
             onFollowSystemChanged: (value) =>
                 setState(() => _followSystem = value),
             onDarkModeChanged: (value) => setState(() => _dark = value),
@@ -2238,6 +2332,8 @@ class NexusShell extends StatefulWidget {
     this.executor,
     this.peerRequest,
     this.onPeerRequestAnswered,
+    this.permissionRequest,
+    this.onPermissionRequestAnswered,
   });
 
   /// The running mesh, when the app started one.
@@ -2266,6 +2362,13 @@ class NexusShell extends StatefulWidget {
 
   /// The user's answer to [peerRequest]. True runs it here; false refuses.
   final Future<void> Function(bool approve)? onPeerRequestAnswered;
+
+  /// A partner's request for a permission on this device, shown as a friendly
+  /// card above the device list until the owner taps Allow or Not now.
+  final IncomingPermissionRequest? permissionRequest;
+
+  /// The owner's answer to [permissionRequest].
+  final Future<void> Function(bool allow)? onPermissionRequestAnswered;
 
   /// Whether the shell is currently in dark mode, as the user chose it. What is
   /// *on screen* is `Theme.of(context).brightness`, which differs from this
@@ -2516,6 +2619,8 @@ class _NexusShellState extends State<NexusShell> {
           executor: widget.executor,
           peerRequest: widget.peerRequest,
           onPeerRequestAnswered: widget.onPeerRequestAnswered,
+          permissionRequest: widget.permissionRequest,
+          onPermissionRequestAnswered: widget.onPermissionRequestAnswered,
         ),
         SettingsTab(
           darkMode: dark,
@@ -6492,6 +6597,8 @@ class DevicesTab extends StatefulWidget {
     this.executor,
     this.peerRequest,
     this.onPeerRequestAnswered,
+    this.permissionRequest,
+    this.onPermissionRequestAnswered,
   });
 
   /// The running mesh, when the app started one. Null in a widget test, which
@@ -6518,6 +6625,14 @@ class DevicesTab extends StatefulWidget {
   /// it, which is a widget test: the card then shows what is waiting without
   /// pretending it can answer.
   final Future<void> Function(bool approve)? onPeerRequestAnswered;
+
+  /// A partner's request for a permission on this device. Shown above the
+  /// device list with Allow and Not now; null when nothing is waiting.
+  final IncomingPermissionRequest? permissionRequest;
+
+  /// The owner's answer to [permissionRequest]. Null on a shell with no app
+  /// above it, which is a widget test.
+  final Future<void> Function(bool allow)? onPermissionRequestAnswered;
 
   @override
   State<DevicesTab> createState() => _DevicesTabState();
@@ -6554,11 +6669,16 @@ class _PeerRequestCard extends StatelessWidget {
   const _PeerRequestCard({
     required this.action,
     required this.peerName,
+    this.platform = '',
     required this.onAnswered,
   });
 
   final IncomingAgentAction action;
   final String peerName;
+
+  /// The platform of the device that would grant the permission, so the card
+  /// can say "control phone actions" or "control the PC" as it applies.
+  final String platform;
 
   /// Null on a shell with no app above it, which is a widget test: the card
   /// then shows what is waiting rather than pretending it can answer.
@@ -6567,9 +6687,73 @@ class _PeerRequestCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final NexusUiColors c = context.ui;
+    final bool answered = onAnswered != null;
+    final NexusPermission? required = action.requiredPermission;
+    if (required != null && !action.permissionGranted) {
+      // The friendly permission card: a partner asked for something this
+      // device has not allowed yet. Nothing has run; Allow grants the
+      // permission and runs this one action, Not now grants nothing and tells
+      // the partner it was not allowed yet.
+      return Container(
+        key: const ValueKey<String>('permission-action-card'),
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: c.surface,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: c.accent.withValues(alpha: 0.4)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Icon(Icons.lock_open_rounded, size: 18, color: c.accent),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Allow $peerName to ${required.phraseFor(platform)}?',
+                    key: const ValueKey<String>('permission-action-title'),
+                    style: NexusType.rowTitle(c)
+                        .copyWith(fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              required.descriptionFor(platform),
+              style: NexusType.rowMeta(c).copyWith(height: 1.35),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: FilledButton(
+                    key: const ValueKey<String>('permission-allow'),
+                    onPressed: answered
+                        ? () => unawaited(onAnswered!(true))
+                        : null,
+                    child: const Text('Allow'),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: OutlinedButton(
+                    key: const ValueKey<String>('permission-not-now'),
+                    onPressed: answered
+                        ? () => unawaited(onAnswered!(false))
+                        : null,
+                    child: const Text('Not now'),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
     final String what =
         capabilityFor(action.request.action)?.label ?? action.request.action;
-    final bool answered = onAnswered != null;
     return Container(
       key: const ValueKey<String>('peer-request-card'),
       padding: const EdgeInsets.all(14),
@@ -6628,6 +6812,111 @@ class _PeerRequestCard extends StatelessWidget {
                       ? () => unawaited(onAnswered!(false))
                       : null,
                   child: const Text('Refuse'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// A partner's request for a permission on this device.
+///
+/// Plain and friendly: what the permission will allow, and two buttons. Allow
+/// grants it on this device and tells the partner; Not now grants nothing and
+/// tells the partner so it can ask again later from its Permissions screen.
+class _PermissionRequestCard extends StatelessWidget {
+  const _PermissionRequestCard({
+    required this.request,
+    required this.peerName,
+    required this.platform,
+    required this.onAnswered,
+  });
+
+  final IncomingPermissionRequest request;
+  final String peerName;
+
+  /// This device's platform, so the permission names read right ("control
+  /// phone actions" on a phone, "control the PC" on a computer).
+  final String platform;
+  final Future<void> Function(bool allow)? onAnswered;
+
+  @override
+  Widget build(BuildContext context) {
+    final NexusUiColors c = context.ui;
+    final bool answered = onAnswered != null;
+    return Container(
+      key: const ValueKey<String>('permission-request-card'),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: c.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: c.accent.withValues(alpha: 0.4)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(Icons.lock_open_rounded, size: 18, color: c.accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  request.permissions.length == 1
+                      ? 'Allow $peerName to '
+                            '${request.permissions.first.phraseFor(platform)}?'
+                      : '$peerName is asking for permissions',
+                  key: const ValueKey<String>('permission-request-title'),
+                  style: NexusType.rowTitle(c)
+                      .copyWith(fontWeight: FontWeight.w600),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          for (final NexusPermission permission in request.permissions) ...<Widget>[
+            Text(
+              '${permission.labelFor(platform)} — '
+              '${permission.descriptionFor(platform)}',
+              key: ValueKey<String>('permission-request-item-${permission.name}'),
+              style: NexusType.rowMeta(c).copyWith(height: 1.35),
+            ),
+            const SizedBox(height: 4),
+          ],
+          if (request.reason.isNotEmpty) ...<Widget>[
+            Text(
+              '$peerName asked ${request.reason}.',
+              style: NexusType.rowMeta(c).copyWith(height: 1.35),
+            ),
+            const SizedBox(height: 4),
+          ],
+          const SizedBox(height: 6),
+          Text(
+            'Nothing happens until you allow it.',
+            style: NexusType.rowMeta(c).copyWith(height: 1.35),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: FilledButton(
+                  key: const ValueKey<String>('permission-request-allow'),
+                  onPressed: answered
+                      ? () => unawaited(onAnswered!(true))
+                      : null,
+                  child: const Text('Allow'),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: OutlinedButton(
+                  key: const ValueKey<String>('permission-request-not-now'),
+                  onPressed: answered
+                      ? () => unawaited(onAnswered!(false))
+                      : null,
+                  child: const Text('Not now'),
                 ),
               ),
             ],
@@ -6992,6 +7281,19 @@ class _DevicesTabState extends State<DevicesTab> {
     return id;
   }
 
+  String _platformOf(String id) {
+    for (final PairedDevice device in _paired.devices) {
+      if (device.id == id) return device.platform;
+    }
+    final MeshService? mesh = widget.mesh;
+    if (mesh != null) {
+      for (final peer in mesh.pairedDevices) {
+        if (peer.id == id) return peer.platform;
+      }
+    }
+    return '';
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
@@ -7033,10 +7335,20 @@ class _DevicesTabState extends State<DevicesTab> {
           // The one request waiting for a person, above everything: it is the
           // only thing on this screen that will not wait, and it belongs to a
           // peer rather than to any row below it.
+          if (widget.permissionRequest != null) ...<Widget>[
+            _PermissionRequestCard(
+              request: widget.permissionRequest!,
+              peerName: _nameOf(widget.permissionRequest!.from),
+              platform: widget.mesh?.identity.platform ?? '',
+              onAnswered: widget.onPermissionRequestAnswered,
+            ),
+            const SizedBox(height: 10),
+          ],
           if (widget.peerRequest != null) ...<Widget>[
             _PeerRequestCard(
               action: widget.peerRequest!,
               peerName: _nameOf(widget.peerRequest!.from),
+              platform: _platformOf(widget.peerRequest!.from),
               onAnswered: widget.onPeerRequestAnswered,
             ),
             const SizedBox(height: 10),

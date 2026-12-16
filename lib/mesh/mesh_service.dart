@@ -15,6 +15,7 @@ import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 
 import '../core/agent_contract.dart';
 import '../core/brain.dart';
+import '../core/device_permissions.dart';
 import '../core/capability.dart' show defaultCapabilitiesFor;
 import '../core/capability_probe.dart';
 import '../core/command_interpreter.dart';
@@ -49,6 +50,7 @@ part 'mesh_pairing.dart';
 part 'mesh_relay.dart';
 part 'mesh_sync.dart';
 part 'mesh_files.dart';
+part 'mesh_permissions.dart';
 
 /// A device that has been paired with us. "Paired" means we share a secret
 /// (the pairing code) and can talk to each other encrypted.
@@ -274,6 +276,8 @@ class IncomingAgentAction {
     required this.request,
     required this.trusted,
     required this.policy,
+    this.requiredPermission,
+    this.permissionGranted = true,
   });
 
   /// The peer that sent it — the id the channel proved, never a claimed one.
@@ -288,6 +292,15 @@ class IncomingAgentAction {
   /// What this device accepts for [request.action], as stored: `ask` unless the
   /// user said otherwise.
   final AgentPolicy policy;
+
+  /// The per-device permission this action needs on the serving side, or null
+  /// for a legacy request that carried none.
+  final NexusPermission? requiredPermission;
+
+  /// Whether that permission was granted when the request arrived. False means
+  /// the serving device shows a friendly permission request card and runs
+  /// nothing until its owner taps Allow.
+  final bool permissionGranted;
 
   final Future<bool> Function(String requestId, AgentDispatchResult result)
   _reply;
@@ -315,10 +328,41 @@ class IncomingAgentAction {
   }
 
   /// Answers without running anything, in [message]'s words.
-  Future<AgentDispatchResult> refuse(String message) => resolveWith(
-    () async =>
-        AgentDispatchResult(status: AgentResultStatus.denied, message: message),
-  );
+  Future<AgentDispatchResult> refuse(String message, {String? permission}) =>
+      resolveWith(
+        () async => AgentDispatchResult(
+          status: AgentResultStatus.denied,
+          message: message,
+          permission: permission,
+        ),
+      );
+}
+
+/// A permission one paired device asks this device's owner to grant.
+///
+/// It is separate from [IncomingAgentAction] because asking for a capability is
+/// not asking to run one action: the owner sees what the permission will allow,
+/// taps Allow or Not now, and the answer travels back to the asking device. A
+/// request answered "Not now" grants nothing and can be asked again later from
+/// the asking device's Permissions screen.
+class IncomingPermissionRequest {
+  const IncomingPermissionRequest({
+    required this.id,
+    required this.from,
+    required this.permissions,
+    this.reason = '',
+  });
+
+  final String id;
+
+  /// The peer that asked — the id the channel proved, never a claimed one.
+  final String from;
+
+  /// The permissions it is asking to be granted on this device.
+  final List<NexusPermission> permissions;
+
+  /// Why it asked, in the peer's words; empty when no reason came with it.
+  final String reason;
 }
 
 /// The mesh: one service per device that owns the TCP server, discovery,
@@ -2121,6 +2165,21 @@ abstract class _MeshBase extends ChangeNotifier
   Future<void> _handleFileOperationAck(NexusMessage msg);
   Future<void> _handleFileError(NexusMessage msg);
 
+  /// Per-device permissions. Implemented by [_MeshPermissions]; the relay only
+  /// decides that the frame was authenticated and addressed here, and the file
+  /// and brain handlers call the guard helpers.
+  Future<void> _handlePermissionRequest(NexusMessage msg);
+  Future<void> _handlePermissionAnswer(NexusMessage msg);
+  Future<void> _handlePermissionState(NexusMessage msg);
+  Future<void> _queuePermissionRequest(
+    String peerId,
+    NexusPermission permission, {
+    String reason = '',
+  });
+  void _maybeSyncPermissionState(String peerId);
+  void _clearPermissionState(String peerId);
+  String _notAllowedYet(NexusPermission permission);
+
   /// Adopts knowledge a paired device shared (taught phrase, fact, reminder,
   /// default answer, profile rename). Implemented by [_MeshSync]; the relay
   /// only decides that the frame was authenticated and addressed here.
@@ -2158,7 +2217,13 @@ abstract class _MeshBase extends ChangeNotifier
 /// it was before the split; each concern lives in its own part file as a mixin
 /// over the one state object above.
 class MeshService extends _MeshBase
-    with _MeshPairing, _MeshRelay, _MeshSync, _MeshFiles, _MeshOffline {
+    with
+        _MeshPairing,
+        _MeshRelay,
+        _MeshSync,
+        _MeshFiles,
+        _MeshPermissions,
+        _MeshOffline {
   /// The canonical mesh port.
   static const int defaultPort = 51820;
 
@@ -2216,7 +2281,13 @@ class MeshService extends _MeshBase
     super.latchWatchdog = const Duration(seconds: 90),
     super.fileRoot,
     super.capabilityProbe,
-  });
+  }) {
+    // Make the paired list available before start() so screens built on a
+    // mesh that has not started yet (widget tests, the Permissions page) can
+    // see the devices the store already knows. start() loads it again, which
+    // is harmless and picks up anything saved meanwhile.
+    _loadPaired();
+  }
 }
 
 /// How a paired device was last found, in the words Settings uses.
