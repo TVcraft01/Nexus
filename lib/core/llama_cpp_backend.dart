@@ -58,15 +58,27 @@ class LlamaCppBackend implements TextGenerationBackend {
     final Llm? fixed = _fixedEngine;
     if (fixed != null) return fixed;
     _warmChoice();
-    final OnDeviceModelChoice choice = _deviceModel.choice;
+    OnDeviceModelChoice choice = _deviceModel.choice;
     final Llm? engine = _engine;
     if (engine != null && _engineChoice == choice) return engine;
+    // The selected file may be missing while the other downloaded model is
+    // really on disk. Answer from the file that exists instead of claiming no
+    // model is installed; the selection stays as the user's download choice.
+    if (!await _deviceModel.withChoice(choice).isPresent()) {
+      for (final OnDeviceModelChoice other in OnDeviceModelChoice.values) {
+        if (other != choice &&
+            await _deviceModel.withChoice(other).isPresent()) {
+          choice = other;
+          break;
+        }
+      }
+    }
     _engine = null;
     _engineChoice = null;
     if (engine != null) await engine.dispose();
     await _ensureMemoryForLoad();
     final Llm built = Llm(
-      model: _deviceModel.model,
+      model: _deviceModel.withChoice(choice).model,
       modelsDir: _deviceModel.directoryFor,
     );
     _engine = built;

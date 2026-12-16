@@ -2,7 +2,7 @@ name: nexus
 description: "Nexus — your devices, one system. A local-first mesh where your devices find, pair, and talk to each other directly — no cloud, no account."
 publish_to: 'none'
 
-version: 1.0.1+160
+version: 1.1.0+169
 
 environment:
   sdk: ^3.13.0
@@ -138,6 +138,11 @@ flutter:
     - assets/splash_mark.png
     - assets/splash_mark_dark.png
     - assets/tray_icon.png
+    - assets/makers/qwen.png
+    - assets/makers/meta.png
+    - assets/makers/huggingface.png
+    - assets/makers/moondream.png
+    - assets/makers/dolphin.png
     - assets/wake/melspectrogram.onnx
     - assets/wake/embedding_model.onnx
     - assets/wake/hey_jarvis_v0.1.onnx

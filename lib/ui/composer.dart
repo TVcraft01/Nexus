@@ -62,6 +62,7 @@ class _Composer extends StatelessWidget {
     required this.focusNode,
     required this.hasText,
     required this.brainNote,
+    this.onOpenGallery,
     required this.onSend,
     required this.listening,
     required this.micEnabled,
@@ -123,6 +124,10 @@ class _Composer extends StatelessWidget {
   /// "your PC answers" stopped being true the day the model moved onto the
   /// phone.
   final String brainNote;
+
+  /// The small clear link that opens the model gallery. Null in tests that
+  /// pump the composer alone; the app always supplies it.
+  final VoidCallback? onOpenGallery;
 
   /// The X on the left of the pill while a dictation is open: clear the field
   /// and close the microphone. Deliberately not the stop button with a
@@ -193,25 +198,46 @@ class _Composer extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
               Padding(
-                padding: EdgeInsets.only(bottom: pending.isEmpty ? 8 : 0),
-                // Cross-faded rather than swapped, so the hint arriving and
-                // leaving is a fade and not a flicker. The key is the sentence
-                // itself, which is what makes a change of sentence a change of
-                // child for the switcher to animate.
-                child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 240),
-                  child: Text(
-                    // The note changed with the brain: it used to say the
-                    // composer reached nobody, then that the PC answers, and
-                    // now it names whichever of the two really will — the phone
-                    // itself when its model is loaded, the PC when that is what
-                    // is reachable. The refusal still wins here, because why the
-                    // microphone cannot be used is the more urgent fact.
-                    micNotice ?? brainNote,
-                    key: ValueKey<String>(micNotice ?? brainNote),
-                    textAlign: TextAlign.center,
-                    style: NexusType.rowMeta(c).copyWith(fontSize: 11.5),
-                  ),
+                padding: EdgeInsets.only(bottom: pending.isEmpty ? 6 : 0),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    // Cross-faded rather than swapped, so the hint arriving and
+                    // leaving is a fade and not a flicker. The key is the
+                    // sentence itself, which is what makes a change of sentence
+                    // a change of child for the switcher to animate.
+                    AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 240),
+                      child: Text(
+                        // The note names the true state: the model on this
+                        // phone, the PC, or no model installed.
+                        micNotice ?? brainNote,
+                        key: ValueKey<String>(micNotice ?? brainNote),
+                        textAlign: TextAlign.center,
+                        style: NexusType.rowMeta(c).copyWith(fontSize: 11.5),
+                      ),
+                    ),
+                    if (micNotice == null && onOpenGallery != null)
+                      TextButton(
+                        key: kNexusOpenModelGallery,
+                        onPressed: onOpenGallery,
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(48, 34),
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        child: Text(
+                          'Open Model gallery',
+                          style: NexusType.rowMeta(c).copyWith(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                            color: c.accent,
+                            decoration: TextDecoration.underline,
+                            decorationColor: c.accent,
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
               ),
               // The thumbnail waits above the pill, not inside it: a picture in

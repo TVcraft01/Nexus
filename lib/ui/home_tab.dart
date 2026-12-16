@@ -68,7 +68,32 @@ const CommandInterpreter _commands = CommandInterpreter();
 ///
 /// [key] is the argument that is missing (`timer.set.seconds`), kept so the
 /// question can be asked again with the same identity rather than as a new one.
-typedef _Clarification = ({String original, String key, String question});
+typedef _Clarification = ({
+  String original,
+  String key,
+  String question,
+  String? suggestion,
+});
+
+/// The clarification key used when Nexus offers its nearest guess for a typo.
+/// The next message "yes" runs the suggestion; "no" cancels it.
+const String _nearClarificationKey = 'near';
+
+/// True when the user's reply accepts a suggested command.
+bool _isYesReply(String text) {
+  final String said = text.trim().toLowerCase();
+  return RegExp(
+    r'^(?:yes|yeah|yep|yup|sure|ok|okay|oui|ouais|run it|do it|go ahead)(?:$|[\s,.!?].*)',
+  ).hasMatch(said);
+}
+
+/// True when the user's reply declines a suggested command.
+bool _isNoReply(String text) {
+  final String said = text.trim().toLowerCase();
+  return RegExp(
+    r"^(?:no|nope|nah|non|cancel|nevermind|never mind|dont|don't|do not)(?:$|[\s,.!?].*)",
+  ).hasMatch(said);
+}
 
 class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   final TextEditingController _message = TextEditingController();
@@ -495,11 +520,15 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// Settings row reports, said in the second person. The line used to promise
   /// the PC — which was true when the PC was the only brain, and became a lie
   /// the moment the model was on the phone.
-  String get _brainNote => switch (_brain?.source) {
-    AiSource.onDevice => 'This device answers — nothing here goes to a cloud.',
-    AiSource.pc => 'Your PC answers — nothing here goes to a cloud.',
-    _ => 'Your own devices answer — nothing here goes to a cloud.',
-  };
+  String get _brainNote {
+    final AiStatus? brain = _brain;
+    if (brain == null) return 'Checking…';
+    return switch (brain.source) {
+      AiSource.onDevice => '${brain.model ?? 'This phone'} — ready',
+      AiSource.pc => 'PC (Ollama) — ready',
+      AiSource.none => kNoModelInstalledLabel,
+    };
+  }
 
   Future<void> _readBrain() async {
     final LocalAiService brain = LocalAiService.current;
@@ -507,6 +536,11 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // it first: when a paired PC is online, the route is PC even though a model
     // file is on the phone, and a device-first probe would report the wrong
     // source on the chip and in the line above the composer.
+    final int? ram = await readDeviceRamBytes();
+    await readAndSyncModelGalleryState(
+      model: const OnDeviceModel(),
+      ramBytes: ram,
+    );
     final bool onPc = brain is HiveRouter && await brain.refresh();
     final AiStatus status = onPc
         ? const AiStatus(AiSource.pc)
@@ -524,6 +558,25 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   void _onHiveCompute() {
     if (!mounted) return;
     unawaited(_readBrain());
+  }
+
+  /// The selected model changed somewhere (gallery, Settings): re-read so the
+  /// chip and the line above the composer say the same thing everywhere.
+  void _onModelChoiceChanged() {
+    if (!mounted) return;
+    unawaited(_readBrain());
+  }
+
+  /// Opens the real model gallery. The return trip re-reads the model state so
+  /// a download or delete done there is reflected here at once.
+  Future<void> _openModelGallery() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (BuildContext routeContext) => const ModelGalleryPage(),
+      ),
+    );
+    if (!mounted) return;
+    await _readBrain();
   }
 
   /// A route change from the router: a pill in the conversation when the PC
@@ -591,6 +644,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     );
     _hiveNotices = HiveRouter.notices.listen(_onHiveNotice);
     HiveRouter.compute.addListener(_onHiveCompute);
+    ModelChoice.instance.addListener(_onModelChoiceChanged);
     final LocalAiService brain = LocalAiService.current;
     if (brain is HiveRouter) {
       _hiveWatch = Timer.periodic(const Duration(seconds: 15), (_) {
@@ -759,6 +813,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     unawaited(_hiveNotices?.cancel());
     _hiveNotices = null;
     HiveRouter.compute.removeListener(_onHiveCompute);
+    ModelChoice.instance.removeListener(_onModelChoiceChanged);
     _hiveWatch?.cancel();
     _hiveWatch = null;
     _message
@@ -857,6 +912,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // not what the user said.
     final _Clarification? asked = _clarification;
     _clarification = null;
+    final bool declinedNear =
+        asked != null &&
+        asked.key == _nearClarificationKey &&
+        _isNoReply(text);
     final String read = asked == null ? text : _answered(asked, text);
     // Anything the user just told Nexus about themselves is remembered before
     // the answer is asked for, so the same turn can already be answered with it.
@@ -986,6 +1045,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       );
       return;
     }
+    if (declinedNear) {
+      _sayLocally('Okay.', _thread.length - 1, spoken: spoken);
+      return;
+    }
     // A question that quotes something ("How long is \"five\"?") is the
     // interpreter admitting it could not read a word the user did give. That
     // one goes to the model, which usually can read it — "five" is five
@@ -1000,9 +1063,40 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         original: asked?.original ?? read,
         key: half.missingArgKey!,
         question: half.question!,
+        suggestion: null,
       );
       _sayLocally(half.question!, _thread.length - 1, spoken: spoken);
       return;
+    }
+    // A typo of a command Nexus knows is guessed here, in plain code, before
+    // any model is asked: offer the nearest match and wait for a yes. This is
+    // the only path free chat skips; when nothing is close, the model (or its
+    // "no model yet" message) still answers.
+    if (half.outcome == InterpretOutcome.unknown || unreadWord) {
+      final near = CommandInterpreter.closestMeaning(
+        CommandInterpreter.normalizePhrase(read),
+        <String, String>{
+          for (final String phrase in CommandInterpreter.suggestionCatalog)
+            phrase: phrase,
+        },
+      );
+      if (near != null) {
+        final String meaning = near.$1;
+        final String question =
+            'I don\'t understand "$text". Did you mean "$meaning"?';
+        _clarification = (
+          original: read,
+          key: _nearClarificationKey,
+          question: question,
+          suggestion: meaning,
+        );
+        _sayLocally(
+          '$question Reply "yes" to run it, or "no" to cancel.',
+          _thread.length - 1,
+          spoken: spoken,
+        );
+        return;
+      }
     }
     unawaited(_answer(read, _thread.length - 1, spoken: spoken));
   }
@@ -1229,6 +1323,14 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// would turn two requests into one nobody made.
   String _answered(_Clarification asked, String answer) {
     if (answer.isEmpty) return asked.original;
+    if (asked.key == _nearClarificationKey) {
+      if (_isYesReply(answer) && asked.suggestion != null) {
+        return asked.suggestion!;
+      }
+      // Not a yes or no: treat the new message as a fresh ask rather than
+      // gluing it onto the typo that was only guessed at.
+      return answer;
+    }
     if (_commands.interpret(answer).outcome == InterpretOutcome.matched) {
       return answer;
     }
@@ -1493,6 +1595,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
               visionText: entry.visionText,
               visionLabels: entry.visionLabels,
               reasoning: entry.reasoning,
+              sourceLabel: entry.sourceLabel,
             ),
         ]);
     });
@@ -1549,6 +1652,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
             visionText: message.visionText,
             visionLabels: message.visionLabels,
             reasoning: message.reasoning,
+            sourceLabel: message.sourceLabel,
           ),
     ]);
   }
@@ -1757,15 +1861,29 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // is ChatML) and Ollama through `/api/chat`; nothing here hand-writes
     // `<|im_start|>`, which would template the turns a second time.
     final List<AiTurn> history = _historyBefore(index);
+    // The paired device that answered, when the reply came over the mesh.
+    // Null for a local answer; set by the router before it yields the text.
+    String? sourceLabel;
     // Two attempts at most: a model that does not fit is retried once on the
     // smaller one the user has, and a guard that fires again is the answer.
     for (int attempt = 0; ; attempt++) {
+      sourceLabel = null;
       try {
-        await for (final String piece
-            in LocalAiService.current.generateResponseStream(
-              asked,
-              history: history,
-            )) {
+        final LocalAiService brain = LocalAiService.current;
+        final SourceAwareAiService? sourceAware =
+            brain is SourceAwareAiService ? brain as SourceAwareAiService : null;
+        final Stream<String> stream = sourceAware != null
+            ? sourceAware.generateResponseStreamWithSource(
+                asked,
+                history: history,
+                onSource: (String? source) {
+                  if (source != null && source.trim().isNotEmpty) {
+                    sourceLabel = source.trim();
+                  }
+                },
+              )
+            : brain.generateResponseStream(asked, history: history);
+        await for (final String piece in stream) {
           // The screen may be gone, and the bubble may have been answered
           // already by a seam that resolved twice: a replaced bubble is left
           // alone.
@@ -1886,6 +2004,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
           index,
           spoken: spoken,
           reasoning: reasoning,
+          sourceLabel: sourceLabel,
         );
         // A reply can both ask for an action and remember a fact; the pills for
         // the facts were already written, so they are shown after the action's
@@ -1935,6 +2054,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         reply,
         failed: failed,
         reasoning: reasoning,
+        sourceLabel: failed ? null : sourceLabel,
       ),
     );
     if (memoryLines.isNotEmpty) {
@@ -1996,6 +2116,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     int index, {
     required bool spoken,
     String? reasoning,
+    String? sourceLabel,
   }) async {
     final String prose = intercept.text.trim();
     if (!mounted || index >= _thread.length) return;
@@ -2007,7 +2128,11 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       setState(() => _thread.removeAt(index));
     } else {
       setState(
-        () => _thread[index] = NexusMockMessage(prose, reasoning: reasoning),
+        () => _thread[index] = NexusMockMessage(
+          prose,
+          reasoning: reasoning,
+          sourceLabel: sourceLabel,
+        ),
       );
       at = index + 1;
       _persistThread();
@@ -3545,6 +3670,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
             children: <Widget>[
               if (!cramped)
                 _HomeHeader(
+                  brain: _brain,
                   onMenu: widget.wide
                       ? null
                       : () => _homeScaffold.currentState?.openDrawer(),
@@ -3638,6 +3764,11 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                                       ? NexusErrorBubble(
                                           text: message.text,
                                           maxWidth: bubbleWidth,
+                                          onTap: isNoModelMessage(message.text)
+                                              ? () => unawaited(
+                                                  _openModelGallery(),
+                                                )
+                                              : null,
                                         )
                                       // A captured photo or screenshot: a rounded
                                       // picture on the user's side, with the caption
@@ -3705,6 +3836,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                 focusNode: _focus,
                 hasText: _hasText,
                 brainNote: _brainNote,
+                onOpenGallery: () => unawaited(_openModelGallery()),
                 onSend: _send,
                 listening: _listening,
                 micEnabled: _micUsable,
@@ -3737,6 +3869,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// screen rather than a second clear here that could race it.
   void _newChat() {
     Navigator.of(context).pop();
+    _clarification = null;
     ChatLog.instance.newChat();
   }
 
@@ -4180,7 +4313,10 @@ class _PcUpgradeBanner extends StatelessWidget {
 /// like another way to attach a file. The top-right corner is where a phone puts
 /// a mode, and the speaker glyph says which mode without a label.
 class _HomeHeader extends StatelessWidget {
-  const _HomeHeader({required this.onMenu});
+  const _HomeHeader({required this.brain, required this.onMenu});
+
+  /// The true brain state the chip shows: model ready, PC ready, or no model.
+  final AiStatus? brain;
 
   /// Opens the conversation drawer. Null in the wide layout, where the history
   /// is a permanent column and there is no drawer to open.
@@ -4210,7 +4346,7 @@ class _HomeHeader extends StatelessWidget {
           // Flexible, not fixed: at 360 px and 200 % text the chip's own
           // label is wider than the header has left, and a Spacer after a
           // fixed child is what overflowed by 158 px.
-          const Flexible(child: _HiveChip()),
+          Flexible(child: _HiveChip(brain: brain)),
           const Spacer(),
           const _SpeakRepliesButton(),
         ],
@@ -4227,7 +4363,9 @@ class _HomeHeader extends StatelessWidget {
 /// the user changing a setting — and the router's [HiveRouter.compute] is the
 /// one source for both the chip and the route itself.
 class _HiveChip extends StatelessWidget {
-  const _HiveChip();
+  const _HiveChip({required this.brain});
+
+  final AiStatus? brain;
 
   @override
   Widget build(BuildContext context) {
@@ -4235,19 +4373,33 @@ class _HiveChip extends StatelessWidget {
     return ValueListenableBuilder<HiveCompute>(
       valueListenable: HiveRouter.compute,
       builder: (BuildContext context, HiveCompute compute, Widget? _) {
-        final bool pc = compute == HiveCompute.pc;
-        final Color ink = pc ? c.accent : c.textMuted;
+        final AiStatus? status = brain;
+        final bool pc =
+            compute == HiveCompute.pc || status?.source == AiSource.pc;
+        final bool ready =
+            status?.source == AiSource.onDevice &&
+            (status?.model ?? '').isNotEmpty;
+        final String label = pc
+            ? 'PC Compute'
+            : ready
+            ? status!.model!
+            : status == null
+            ? 'Checking…'
+            : kNoModelInstalledLabel;
+        final Color ink = pc || ready ? c.accent : c.textMuted;
         return Tooltip(
           message: pc
               ? 'Answers come from your PC'
-              : 'Answers come from this device',
+              : ready
+              ? 'Answers come from this phone'
+              : kNoModelInstalledLabel,
           child: Container(
             key: const ValueKey<String>('hive-chip'),
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
             decoration: BoxDecoration(
-              color: pc ? c.accent.withValues(alpha: 0.12) : c.raised,
+              color: pc || ready ? c.accent.withValues(alpha: 0.12) : c.raised,
               borderRadius: const BorderRadius.all(Radius.circular(20)),
-              border: pc
+              border: pc || ready
                   ? Border.all(color: c.accent.withValues(alpha: 0.3))
                   : null,
             ),
@@ -4255,17 +4407,18 @@ class _HiveChip extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
                 Icon(
-                  pc ? Icons.computer_rounded : Icons.smartphone_rounded,
+                  pc
+                      ? Icons.computer_rounded
+                      : ready
+                      ? Icons.memory_rounded
+                      : Icons.smartphone_rounded,
                   size: 13,
                   color: ink,
                 ),
                 const SizedBox(width: 5),
-                // Flexible: the chip can be given less room than its label
-                // needs (a 360 px header at 200 % text), and a fixed Text in a
-                // min-size Row then overflows instead of ellipsising.
                 Flexible(
                   child: Text(
-                    pc ? 'PC Compute' : 'On-Device',
+                    label,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     softWrap: false,
@@ -4273,7 +4426,9 @@ class _HiveChip extends StatelessWidget {
                       fontSize: 11.5,
                       height: 1.1,
                       color: ink,
-                      fontWeight: pc ? FontWeight.w600 : FontWeight.w400,
+                      fontWeight: pc || ready
+                          ? FontWeight.w600
+                          : FontWeight.w400,
                     ),
                   ),
                 ),

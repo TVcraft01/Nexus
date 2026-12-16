@@ -42,6 +42,7 @@ class NexusChatBubble extends StatefulWidget {
     this.onDislike,
     this.onRegenerate,
     this.reasoning,
+    this.sourceLabel,
     this.speaking = false,
   });
 
@@ -77,6 +78,10 @@ class NexusChatBubble extends StatefulWidget {
   /// The model's `<thought>` text. Shown above the answer in a grey collapsible
   /// block; null for a reply that did not reason out loud.
   final String? reasoning;
+
+  /// The paired device that answered, when the reply came over the mesh.
+  /// Drawn as a small label under the answer; null for a local answer.
+  final String? sourceLabel;
 
   @override
   State<NexusChatBubble> createState() => _NexusChatBubbleState();
@@ -179,6 +184,33 @@ class _NexusChatBubbleState extends State<NexusChatBubble> {
                             ),
                     ),
                   ),
+                  if (!widget.thinking &&
+                      widget.sourceLabel != null &&
+                      widget.sourceLabel!.trim().isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            Icons.computer_rounded,
+                            size: 12,
+                            color: c.textMuted,
+                          ),
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: Text(
+                              'Answered by ${widget.sourceLabel!.trim()}',
+                              key: const ValueKey<String>('answer-source-label'),
+                              style: NexusType.rowMeta(c).copyWith(
+                                fontSize: 11.5,
+                                color: c.textMuted,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   // The row grows out of the message on the hold rather than
                   // appearing all at once; 160ms is long enough to read as the
                   // message opening and short enough not to delay the tap.
@@ -371,6 +403,7 @@ class _ThreadAnswer extends StatelessWidget {
                   mine: false,
                   thinking: message.thinking,
                   reasoning: message.reasoning,
+                  sourceLabel: message.sourceLabel,
                   maxWidth: bubbleWidth,
                   liked: liked,
                   disliked: disliked,
@@ -1778,12 +1811,21 @@ class NexusSystemBubble extends StatelessWidget {
 /// Its text is selectable like a bubble's, and for the same reason: the hold is
 /// the page gesture, and the copy control is the one-tap shortcut.
 class NexusErrorBubble extends StatelessWidget {
-  const NexusErrorBubble({super.key, required this.text, this.maxWidth = 320});
+  const NexusErrorBubble({
+    super.key,
+    required this.text,
+    this.maxWidth = 320,
+    this.onTap,
+  });
 
   final String text;
 
   /// Cap on the notice, the same cap a bubble gets.
   final double maxWidth;
+
+  /// When set, the whole notice is a link: the no-model failure opens the
+  /// model gallery. It is underlined and accent-coloured so it looks tappable.
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -1792,7 +1834,7 @@ class NexusErrorBubble extends StatelessWidget {
     final Color wash = dark ? kNexusErrorWashDark : kNexusErrorWash;
     final Color ink = dark ? kNexusErrorInkDark : kNexusErrorInk;
     final Color rim = dark ? kNexusErrorRimDark : kNexusErrorRim;
-    return Align(
+    final Widget body = Align(
       alignment: Alignment.centerLeft,
       child: ConstrainedBox(
         constraints: BoxConstraints(maxWidth: maxWidth),
@@ -1805,7 +1847,7 @@ class NexusErrorBubble extends StatelessWidget {
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
               decoration: BoxDecoration(
                 color: wash,
-                border: Border.all(color: rim),
+                border: Border.all(color: onTap != null ? c.accent : rim),
                 borderRadius: const BorderRadius.only(
                   topLeft: NexusLayout.bubble,
                   topRight: NexusLayout.bubble,
@@ -1818,15 +1860,26 @@ class NexusErrorBubble extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
                   Icon(
-                    Icons.warning_amber_rounded,
+                    onTap != null
+                        ? Icons.open_in_new_rounded
+                        : Icons.warning_amber_rounded,
                     size: NexusLayout.icon,
-                    color: ink,
+                    color: onTap != null ? c.accent : ink,
                   ),
                   const SizedBox(width: 9),
                   Flexible(
                     child: Text(
                       text,
-                      style: NexusType.bubble(c).copyWith(color: ink),
+                      style: NexusType.bubble(c).copyWith(
+                        color: onTap != null ? c.accent : ink,
+                        fontWeight: onTap != null
+                            ? FontWeight.w600
+                            : FontWeight.w400,
+                        decoration: onTap != null
+                            ? TextDecoration.underline
+                            : TextDecoration.none,
+                        decorationColor: onTap != null ? c.accent : ink,
+                      ),
                     ),
                   ),
                 ],
@@ -1836,6 +1889,21 @@ class NexusErrorBubble extends StatelessWidget {
             // not something the assistant said, so there is nothing to replay.
             _MessageActions(text: text, speak: false),
           ],
+        ),
+      ),
+    );
+    final VoidCallback? tap = onTap;
+    if (tap == null) return body;
+    return Semantics(
+      button: true,
+      label: '$text. Opens Model gallery.',
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          key: const ValueKey<String>('nexus-error-link'),
+          onTap: tap,
+          borderRadius: const BorderRadius.all(NexusLayout.bubble),
+          child: body,
         ),
       ),
     );

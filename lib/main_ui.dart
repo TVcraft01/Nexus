@@ -110,6 +110,7 @@ import 'core/device_permissions.dart';
 import 'core/fast_path.dart';
 import 'core/file_link.dart';
 import 'core/llama_cpp_backend.dart';
+import 'core/llm.dart' show LlmModel;
 import 'core/local_ai_service.dart';
 import 'core/local_library.dart';
 import 'core/log_service.dart';
@@ -121,6 +122,8 @@ import 'core/vision_ai_service.dart';
 // a different question from whether it can run the downloaded models.
 import 'core/vision_engine.dart';
 import 'core/model_capabilities.dart';
+import 'core/model_gallery_state.dart';
+import 'core/huggingface_catalog.dart';
 import 'core/ollama_service.dart';
 import 'core/on_device_ai_service.dart';
 import 'core/on_device_model.dart';
@@ -133,6 +136,7 @@ import 'core/onboarding.dart';
 // keeps the other import unambiguous.
 import 'core/agent_contract.dart' hide DeviceCapabilities;
 import 'core/app_services.dart';
+import 'core/brain.dart' show LocalBrain;
 import 'core/answers.dart' show AnswerContext, helpText;
 import 'core/memory.dart' show MemoryFact;
 import 'core/agent/agent_dashboard.dart';
@@ -204,6 +208,7 @@ part 'ui/composer.dart';
 part 'ui/connections_view.dart';
 part 'ui/home_tab.dart';
 part 'ui/live_mode_page.dart';
+part 'ui/model_gallery_page.dart';
 part 'ui/permissions_page.dart';
 part 'ui/settings_tab.dart';
 
@@ -1047,6 +1052,20 @@ void main() async {
   // id into `PairIdentity`, so the QR and the announcements agree from the
   // first frame.
   final AppServices services = await startAppServices();
+  // Phase A of models on other devices: a phone asks a paired device's brain
+  // through the mesh's existing encrypted RPC and permission guard; a desktop
+  // answers those asks with its Ollama brain. The phone keeps its own model
+  // for quick commands and falls back to it when no peer answers.
+  if (defaultTargetPlatform == TargetPlatform.android ||
+      defaultTargetPlatform == TargetPlatform.iOS) {
+    LocalAiService.configure(mesh: services.mesh);
+  }
+  if (defaultTargetPlatform == TargetPlatform.linux ||
+      defaultTargetPlatform == TargetPlatform.windows ||
+      defaultTargetPlatform == TargetPlatform.macOS) {
+    services.mesh.brain = LocalBrain();
+  }
+  unawaited(services.mesh.beat());
   // The paired list is read before anything can ask about it: the file link's
   // control endpoints consult it to decide whether an unsigned ping comes from
   // a device this shell knows, and a list that is still only the seed rows
@@ -4007,6 +4026,7 @@ class NexusMockMessage {
     this.visionText,
     this.visionLabels = const <String>[],
     this.reasoning,
+    this.sourceLabel,
   });
 
   final String text;
@@ -4088,6 +4108,7 @@ class NexusMockMessage {
           ].join('\n'),
     visionLabels: <String>{...visionLabels, ...labels}.toList(growable: false),
     reasoning: reasoning,
+    sourceLabel: sourceLabel,
   );
 
   /// True for the user's side of the thread (right, grey, tail on the left).
@@ -4118,6 +4139,10 @@ class NexusMockMessage {
   /// The model's `<thought>` text, shown in a collapsible grey bubble above the
   /// answer. Null for every line that did not think out loud.
   final String? reasoning;
+
+  /// The paired device that answered, when the reply came over the mesh.
+  /// Drawn as a small label under the answer; null for a local answer.
+  final String? sourceLabel;
 }
 
 // ---------------------------------------------------------------------------
@@ -7348,7 +7373,10 @@ class _DevicesTabState extends State<DevicesTab> {
             _PeerRequestCard(
               action: widget.peerRequest!,
               peerName: _nameOf(widget.peerRequest!.from),
-              platform: _platformOf(widget.peerRequest!.from),
+              // The card asks about a permission on THIS device, so its name
+              // and description follow this device's platform, never the
+              // requesting peer's.
+              platform: widget.mesh?.identity.platform ?? '',
               onAnswered: widget.onPeerRequestAnswered,
             ),
             const SizedBox(height: 10),
