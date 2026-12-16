@@ -1,4 +1,4 @@
-// The model manager: two models, one selection, two files.
+// The model manager: five chat models, one selection, one file per model.
 //
 // What matters here is not the picker's pixels (that is `main_ui_test.dart`) but
 // the three things a wrong answer would break silently: the preference that
@@ -45,12 +45,44 @@ void main() {
 
   File fileFor(OnDeviceModelChoice choice) => File('${dir.path}/${choice.fileName}');
 
-  group('the two choices', () {
-    test('are the two models the app offers, with their sizes and files', () {
+  group('the choices', () {
+    test('are the models the app offers, with their sizes and files', () {
       expect(OnDeviceModelChoice.values, <OnDeviceModelChoice>[
         OnDeviceModelChoice.qwen,
         OnDeviceModelChoice.llama,
+        OnDeviceModelChoice.smollm,
+        OnDeviceModelChoice.qwen15,
+        OnDeviceModelChoice.llama3b,
+        OnDeviceModelChoice.dolphinLlama,
+        OnDeviceModelChoice.dolphinQwen,
       ]);
+
+      for (final OnDeviceModelChoice choice in OnDeviceModelChoice.values) {
+        expect(choice.weights.url, startsWith('https://huggingface.co/'));
+        expect(choice.weights.sha256, hasLength(64));
+        expect(choice.weights.bytes, greaterThan(0));
+      }
+      expect(OnDeviceModelChoice.smollm.weights.url, contains('SmolLM2-360M'));
+      expect(OnDeviceModelChoice.qwen15.weights.url, contains('Qwen2.5-1.5B'));
+      expect(OnDeviceModelChoice.llama3b.weights.url, contains('Llama-3.2-3B'));
+      expect(
+        OnDeviceModelChoice.dolphinLlama.weights.url,
+        contains('Dolphin3.0-Llama3.2-1B'),
+      );
+      expect(
+        OnDeviceModelChoice.dolphinQwen.weights.url,
+        contains('Dolphin3.0-Qwen2.5-0.5B'),
+      );
+      expect(OnDeviceModelChoice.smollm.megabytes, 369);
+      expect(OnDeviceModelChoice.qwen15.megabytes, 1066);
+      expect(OnDeviceModelChoice.llama3b.megabytes, 1926);
+      expect(OnDeviceModelChoice.dolphinLlama.megabytes, 771);
+      expect(OnDeviceModelChoice.dolphinQwen.megabytes, 380);
+      expect(
+        OnDeviceModelChoice.llama.qualityRank,
+        greaterThan(OnDeviceModelChoice.smollm.qualityRank),
+        reason: 'the stronger model is listed before the weaker tiny one',
+      );
 
       // The first model keeps the file name every installed phone already has:
       // renaming it would turn a downloaded 470 MB into a download.

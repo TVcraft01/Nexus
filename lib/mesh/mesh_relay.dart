@@ -103,6 +103,9 @@ mixin _MeshRelay on _MeshBase {
         ts: DateTime.now().millisecondsSinceEpoch,
       ),
     );
+    debugPrint(
+      'NEXUS brain: ask ${peer.id} delivered=$delivered request=$requestId',
+    );
     if (!delivered) {
       final pending = _pendingBrainResults.remove(requestId);
       if (pending != null && !pending.isCompleted) pending.complete(null);
@@ -635,7 +638,14 @@ mixin _MeshRelay on _MeshBase {
         final brainRequestId = msg.payload['requestId']?.toString();
         final system = msg.payload['system']?.toString();
         if (brainRequestId == null || system == null) break;
-        if (!store.hasPermission(msg.from, NexusPermission.shareAiModel)) {
+        final bool allowed =
+            store.hasPermission(msg.from, NexusPermission.shareAiModel) ||
+            store.hasPermission(msg.from, NexusPermission.answerHere);
+        debugPrint(
+          'NEXUS brain: ask from ${msg.from} allowed=$allowed '
+          'request=$brainRequestId',
+        );
+        if (!allowed) {
           await _queuePermissionRequest(
             msg.from,
             NexusPermission.shareAiModel,
@@ -663,8 +673,26 @@ mixin _MeshRelay on _MeshBase {
                 content: raw['content']?.toString() ?? '',
               ),
         ];
-        final reply = await responder.reply(system: system, history: history);
-        await sendBrainAnswer(msg.from, brainRequestId, reply);
+        // A generous output budget: thinking models such as Qwen3 can spend
+        // the whole default 300 tokens on hidden reasoning and return no text.
+        final Stopwatch brainClock = Stopwatch()..start();
+        final reply = await responder.reply(
+          system: system,
+          history: history,
+          maxTokens: 1024,
+        );
+        debugPrint(
+          'NEXUS brain: reply in ${brainClock.elapsedMilliseconds}ms '
+          'text=${reply.text?.length ?? 0} reachable=${reply.reachable}',
+        );
+        final bool answerSent = await sendBrainAnswer(
+          msg.from,
+          brainRequestId,
+          reply,
+        );
+        if (!answerSent) {
+          debugPrint('NEXUS brain: answer send failed to ${msg.from}');
+        }
 
       case NexusMessage.brainAnswer:
         // The peer's brain answered our delegated question.

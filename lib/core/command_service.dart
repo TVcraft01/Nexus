@@ -391,6 +391,29 @@ class CommandService {
           );
           return fromFacts;
         }
+        // An unread word ("set a timer for 5 minuts") can still be a typo of a
+        // known command: offer the nearest match before asking the model.
+        if (interpreted.question?.contains('"') ?? false) {
+          final near = CommandInterpreter.closestMeaning(normalized, {
+            for (final phrase in CommandInterpreter.suggestionCatalog)
+              phrase: phrase,
+            ..._learned,
+          });
+          if (near != null) {
+            final meaning = near.$1;
+            _pendingContext['near:$normalized'] = meaning;
+            return AgentDispatchResult(
+              status: AgentResultStatus.needsInfo,
+              dispatch: AgentClarification(
+                question:
+                    'I don\'t understand "$text". Did you mean "$meaning"?',
+                key: 'near:$normalized',
+                hint:
+                    'Answer "yes" to run it — or type the command it should mean. I remember either way.',
+              ),
+            );
+          }
+        }
         _pendingContext['arg:$key'] = normalized;
         // A question is something Nexus did — it asked — so it is recorded as
         // exactly that rather than as an action that ran.

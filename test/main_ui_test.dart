@@ -1082,7 +1082,7 @@ void main() {
 
     // The phone has the model: the status says so, and the row that frees the
     // space is there instead of a download button.
-    expect(find.text('On-Device AI: Qwen 2.5 (Loaded)'), findsOneWidget);
+    expect(find.text('Qwen 2.5 0.5B — ready'), findsOneWidget);
     expect(find.text('Delete model'), findsOneWidget);
     expect(find.text('Download model'), findsNothing);
 
@@ -1109,7 +1109,7 @@ void main() {
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(File('${dir.path}/$kOnDeviceModelFileName').existsSync(), isTrue);
-    expect(find.text('On-Device AI: Qwen 2.5 (Loaded)'), findsOneWidget);
+    expect(find.text('Qwen 2.5 0.5B — ready'), findsOneWidget);
 
     // Confirming does it.
     await tester.tap(find.text('Delete model'));
@@ -1122,8 +1122,8 @@ void main() {
     // next question falls back to the PC, which with no PC on this network is
     // exactly what the status reports.
     expect(File('${dir.path}/$kOnDeviceModelFileName').existsSync(), isFalse);
-    expect(find.text('On-Device AI: Qwen 2.5 (Loaded)'), findsNothing);
-    expect(find.text('No AI: Download a model in Settings.'), findsOneWidget);
+    expect(find.text('Qwen 2.5 0.5B — ready'), findsNothing);
+    expect(find.text('No model installed'), findsOneWidget);
     expect(find.text('Download model'), findsOneWidget);
   });
 
@@ -1165,7 +1165,7 @@ void main() {
     // device that owns its model shows.
     expect(File('${dir.path}/$kOnDeviceModelFileName').existsSync(), isTrue);
     expect(find.byKey(kNexusBrainProgress), findsNothing);
-    expect(find.text('On-Device AI: Qwen 2.5 (Loaded)'), findsOneWidget);
+    expect(find.text('Qwen 2.5 0.5B — ready'), findsOneWidget);
     expect(find.text('Delete model'), findsOneWidget);
     expect(find.text('Download model'), findsNothing);
   });

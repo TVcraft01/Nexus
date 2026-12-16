@@ -11,8 +11,12 @@ part of '../main_ui.dart';
 // Settings
 // ---------------------------------------------------------------------------
 
+/// The single status line on the Settings AI section.
+const Key kNexusSettingsAiStatus = Key('nexus-settings-ai-status');
+
 /// The key on the Brain section's download bar — the filled part, so a test can
-/// read how far along a fetch is without measuring pixels.
+/// read how far along a fetch is without measuring pixels. Kept for older
+/// tests; the gallery now owns downloads.
 const Key kNexusBrainProgress = Key('nexus-brain-progress');
 
 /// The same bar, for the vision model. Two downloads share one bar widget, and
@@ -128,38 +132,6 @@ class SettingsTab extends StatefulWidget {
 }
 
 class _SettingsTabState extends State<SettingsTab> {
-  /// Whether this device can run a model of its own at all.
-  ///
-  /// Answered by [DeviceCapabilities], so the decision is one line here and
-  /// the same line on every other screen: a device that cannot load the weights
-  /// is not offered them. What changes on such a device is the *section* — the
-  /// status row stays, because "where do the answers come from" is still a
-  /// question with a real answer (the PC, or nothing), and the download and
-  /// delete rows are replaced by one sentence naming the way out.
-  bool get _onDeviceSupported =>
-      DeviceCapabilities.current.supportsOnDeviceAi();
-
-  /// What the status row says: the whole answer, in one line.
-  ///
-  /// It used to be split — a short word on the right ("On-Device (Loaded)")
-  /// and an explanation beneath it. That named the engine and never the model,
-  /// so the one fact a user needs to judge an answer (a 0.5B model, not a
-  /// frontier one) was the one the row withheld. The label now names it, and
-  /// [AiStatus.detail] stays for the places with room for a second line.
-  ///
-  /// [AiStatus] is written for a device that could download the model, and its
-  /// "none" case points at the download row below. On a device that has no such
-  /// row, the same words would be an instruction the user cannot follow, so that
-  /// one sentence is overridden here.
-  String get _aiLabel {
-    final AiStatus? status = _aiStatus;
-    if (status == null) return 'Checking where the answers come from…';
-    if (!_onDeviceSupported && status.source == AiSource.none) {
-      return 'No AI: Start Ollama on your PC.';
-    }
-    return status.label;
-  }
-
   /// Whether anything in the Voice section can be switched on this device. The
   /// wake word is Android-only (openWakeWord over ONNX Runtime) and spoken
   /// replies are the platform's own TTS, wired up for Android here; a device
@@ -168,49 +140,16 @@ class _SettingsTabState extends State<SettingsTab> {
       DeviceCapabilities.current.supportsWakeWord ||
       DeviceCapabilities.current.supportsSpokenReplies;
 
-  /// The brain the Brain section reports and manages.
+  /// The brain whose files the AI section reports.
   late final OnDeviceAiService _onDevice =
       widget.onDevice ?? OnDeviceAiService();
 
-  /// The eyes the Vision rows report and manage — the same object the thread
-  /// asks for a picture, so downloading here is what changes the next photo.
-  late final VlmVisionService _vision =
-      widget.vision ?? VlmVisionService.instance;
-
-  /// Which vision models are on this device, and how many bytes each occupies.
-  Map<String, bool> _visionPresent = const <String, bool>{};
-  Map<String, int> _visionBytes = const <String, int>{};
-
-  /// The model being fetched right now, if any — two downloads at once would
-  /// compete for the same connection and the same row.
-  VisionModelPair? _visionDownloading;
-  double _visionProgress = 0;
-
-  /// The model whose last download failed, so the failure row can retry it
-  /// rather than guess.
-  VisionModelPair? _visionFailed;
-  String? _visionError;
-
-  /// Which brain would answer right now. Null while the first check is in
-  /// flight, which is why the row says "Checking…" rather than guessing.
-  AiStatus? _aiStatus;
-  bool _modelPresent = false;
-  int _modelBytes = 0;
-  bool _downloading = false;
-  double _downloadProgress = 0;
-  String? _brainError;
-
-  /// Which models are on the disk, so the picker can say so before the user
-  /// taps one and waits for a download that is already there.
-  Map<OnDeviceModelChoice, bool> _present = const <OnDeviceModelChoice, bool>{};
+  /// The one truth about every model, read from the files on disk.
+  ModelGalleryState? _gallery;
 
   /// The selection itself, shared with the brain — not a copy of it. A switch
-  /// made here is what the next question loads.
+  /// made in the gallery is what the next question loads.
   late final ModelChoice _choice = ModelChoice.instance;
-
-  /// The model the rows below the picker are about: the selected one.
-  OnDeviceModel get _selectedModel =>
-      _onDevice.model.withChoice(_choice.choice);
 
   /// True from the tap on the appearance switch until the frame that paints the
   /// new theme. The switch becomes a small spinner for that window.
@@ -280,20 +219,6 @@ class _SettingsTabState extends State<SettingsTab> {
     unawaited(_refreshBrain());
   }
 
-  /// Switches the model, and re-reads what that means.
-  ///
-  /// A model that is on the disk takes over immediately: the brain reads the
-  /// selection on its next question, so there is nothing else to do. A model
-  /// that is not downloaded becomes the selection too — the download row below
-  /// the picker is then about *that* file, which is what "select it, then
-  /// download it" means.
-  Future<void> _selectModel(OnDeviceModelChoice choice) async {
-    if (_downloading || choice == _choice.choice) return;
-    await _choice.select(choice);
-    if (!mounted) return;
-    await _refreshBrain();
-  }
-
   /// Flips dark mode, with the switch showing that the frame is changing.
   Future<void> _toggleDark(bool value) async {
     if (_themeBusy) return;
@@ -313,9 +238,6 @@ class _SettingsTabState extends State<SettingsTab> {
   void initState() {
     super.initState();
     unawaited(_refreshBrain());
-    unawaited(_refreshVision());
-    // The model picker draws the selection, and anything else that changes it —
-    // a second Settings tab, a future deep link — has to move this one too.
     _choice.addListener(_onModelChoiceChanged);
   }
 
@@ -327,174 +249,34 @@ class _SettingsTabState extends State<SettingsTab> {
     // started. The number is a signal and never a value.
     if (oldWidget.refreshEpoch != widget.refreshEpoch) {
       unawaited(_refreshBrain());
-      unawaited(_refreshVision());
     }
   }
 
-  /// Re-reads which vision models are installed, and tells the service so a
-  /// photo taken now uses one. Two file checks per model: never a load.
-  Future<void> _refreshVision() async {
-    final Map<String, bool> present = <String, bool>{};
-    final Map<String, int> bytes = <String, int>{};
-    for (final VisionModelPair pair in kVisionPairs) {
-      final VisionModelFiles files = _vision.filesFor(pair);
-      final bool here = await files.isPresent();
-      present[pair.id] = here;
-      bytes[pair.id] = here ? await files.sizeBytes() : 0;
-    }
-    await _vision.refresh();
-    if (!mounted) return;
-    setState(() {
-      _visionPresent = present;
-      _visionBytes = bytes;
-    });
-  }
-
-  /// Fetches [pair]'s two files, with the progress the row shows.
-  ///
-  /// Both files or neither: [VisionModelFiles.download] only answers true when
-  /// the pair is verified on disk, so a failure leaves the fallback exactly where
-  /// it was rather than a phone that looks like it can see.
-  Future<void> _downloadVision(VisionModelPair pair) async {
-    if (_visionDownloading != null) return;
-    setState(() {
-      _visionDownloading = pair;
-      _visionProgress = 0;
-      _visionFailed = null;
-      _visionError = null;
-    });
-    final bool done = await _vision
-        .filesFor(pair)
-        .download(
-          onProgress: (double progress) {
-            if (mounted) setState(() => _visionProgress = progress);
-          },
-        );
-    if (!mounted) return;
-    setState(() {
-      _visionDownloading = null;
-      if (!done) {
-        _visionFailed = pair;
-        _visionError =
-            '${pair.label} did not download. Check your connection and try '
-            'again — nothing was kept.';
-      }
-    });
-    await _refreshVision();
-  }
-
-  /// Asks before deleting a vision model, and says what its absence costs:
-  /// photos go back to being read rather than looked at.
-  Future<void> _confirmDeleteVision(VisionModelPair pair) async {
-    final int megabytes = _megabytes(_visionBytes[pair.id] ?? pair.bytes);
-    final bool confirmed = await showNexusConfirm(
-      context,
-      title: kNexusDeleteModelTitle,
-      message:
-          'This frees $megabytes MB from ${pair.label}, but photos will go '
-          'back to text and object detection if no other vision model is '
-          'installed.',
-      confirmLabel: 'Delete',
-    );
-    if (!confirmed || !mounted) return;
-    final int freed = await _vision.filesFor(pair).delete();
-    await _vision.refresh();
-    if (!mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text('Freed ${_megabytes(freed)} MB.')));
-    await _refreshVision();
-  }
-
-  /// Re-reads where the answers come from, and how big the model on this device
-  /// is. Both answers are cheap — a file check and one HTTP probe — and both
-  /// are allowed to fail: a row that cannot be computed says the honest thing.
+  /// Re-reads the real model state from the files on disk.
   Future<void> _refreshBrain() async {
-    // The stored selection is read before anything is asked about it: a first
-    // launch can reach this screen before the preference has been loaded, and
-    // the row would otherwise describe the default model for a frame and then
-    // change under the user.
     await _choice.ensureLoaded();
-    final Map<OnDeviceModelChoice, bool> present =
-        <OnDeviceModelChoice, bool>{};
-    for (final OnDeviceModelChoice choice in OnDeviceModelChoice.values) {
-      present[choice] = await _onDevice.model.withChoice(choice).isPresent();
-    }
-    final bool here = present[_choice.choice] ?? false;
-    final int bytes = here ? await _selectedModel.sizeBytes() : 0;
-    final AiStatus status = await AiStatus.detect(model: _selectedModel);
-    if (!mounted) return;
-    setState(() {
-      _present = present;
-      _modelPresent = here;
-      _modelBytes = bytes;
-      _aiStatus = status;
-    });
-  }
-
-  /// Fetches the model into this app's documents, with the progress the row
-  /// shows. The download is the user's decision, so it is never started by a
-  /// question; a failure leaves nothing half-written behind (the file only ever
-  /// appears after its hash matches) and says so.
-  Future<void> _downloadModel() async {
-    if (_downloading) return;
-    setState(() {
-      _downloading = true;
-      _downloadProgress = 0;
-      _brainError = null;
-    });
-    final bool done = await _onDevice.download(
-      onProgress: (double progress) {
-        if (mounted) setState(() => _downloadProgress = progress);
-      },
+    final int? ram = await readDeviceRamBytes();
+    final ModelGalleryState gallery = await readAndSyncModelGalleryState(
+      model: _onDevice.model,
+      ramBytes: ram,
     );
     if (!mounted) return;
-    setState(() {
-      _downloading = false;
-      if (!done) {
-        _brainError =
-            'The model did not download. Check your connection and try '
-            'again — nothing was kept.';
-      }
-    });
-    await _refreshBrain();
+    setState(() => _gallery = gallery);
   }
 
-  /// Asks before deleting, and deletes only on a yes.
-  ///
-  /// The row is red and the dialog says what the megabytes cost the user — a
-  /// model that goes away takes offline answers with it, which is not something
-  /// to discover on a train. Every other way out of the dialog (Cancel, the back
-  /// gesture, a tap outside) leaves the file alone: the default answer to "are
-  /// you sure" has to be no.
-  Future<void> _confirmDeleteModel() async {
-    final int megabytes = _megabytes(_modelBytes);
-    final bool confirmed = await showNexusConfirm(
-      context,
-      title: kNexusDeleteModelTitle,
-      message:
-          'This will free up $megabytes MB, but you will not be able to chat '
-          'offline — answers would come from your PC instead.',
-      confirmLabel: 'Delete',
+  /// Opens the real model gallery and re-reads the state when the user returns.
+  Future<void> _openModelGallery() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (BuildContext routeContext) => ModelGalleryPage(
+          onDevice: widget.onDevice,
+          vision: widget.vision,
+        ),
+      ),
     );
-    if (!confirmed || !mounted) return;
-    await _deleteModel();
-  }
-
-  /// Deletes the model, and says how much room that made. The next question
-  /// falls back to the PC, which is exactly what the status row then reports.
-  Future<void> _deleteModel() async {
-    setState(() => _brainError = null);
-    final int freed = await _onDevice.delete();
     if (!mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text('Freed ${_megabytes(freed)} MB.')));
     await _refreshBrain();
   }
-
-  static int _megabytes(int bytes) =>
-      (bytes + 1024 * 1024 - 1) ~/ (1024 * 1024);
 
   /// True from the tap on "Send this clipboard" until the mesh has answered:
   /// one send per tap, and the row shows that it is working.
@@ -946,162 +728,66 @@ class _SettingsTabState extends State<SettingsTab> {
               ),
             ),
           ],
-          // Where the words come from, and the one row that can change it. The
-          // status is a value, not a switch: there is nothing to turn on — the
-          // app asks the device and then the PC on its own — and the only
-          // choice the user has is whether the 470 MB lives on this phone.
-          const NexusSectionLabel('Brain'),
-          NexusRow(
-            title: 'AI status',
-            subtitle: _aiLabel,
-            semanticLabel: _aiStatus == null
-                ? null
-                : 'AI status. $_aiLabel Tap to check again.',
-            leading: const NexusIconTile(Icons.memory_rounded),
-            // Looking again is the only action this row has, and it is worth
-            // one: a PC started after the app did is exactly what the refresh
-            // is for. The whole row is the target.
-            onTap: () => unawaited(_refreshBrain()),
-          ),
-          // The download half of the section, which is the half that has to be
-          // earned: a device whose platform cannot load the weights, or whose
-          // memory cannot hold them, is told so in one sentence and the button
-          // is never drawn. The sentence names the other way to get an answer,
-          // because "not supported" with nothing after it is a dead end.
-          if (!_onDeviceSupported)
-            const NexusRow(
-              title: 'On-device model',
-              subtitle: kNoOnDeviceAiText,
-              leading: NexusIconTile(Icons.memory_outlined),
+          // The clean AI page: one status line, the current chat model, and
+          // one clear way into the model gallery. Downloads, switching and
+          // delete all live in the gallery, on each model's own row.
+          const NexusSectionLabel('AI'),
+          if (_gallery == null)
+            const Padding(
+              padding: EdgeInsets.all(16),
+              child: Center(child: CircularProgressIndicator()),
             )
           else ...<Widget>[
-            // The picker: one row per model, the selected one ticked and the
-            // downloaded ones saying so. Two rather than one because the small
-            // model is not the right model for every job — it is quick, and it
-            // drops formatting rules like the action JSON, which is a trade the
-            // user is allowed to make either way.
-            //
-            // Selecting a model that is not on the disk is not an error and not
-            // a download: it makes the row below the picker a Download row for
-            // *that* model, which is the order the two decisions are made in.
-            for (final OnDeviceModelChoice choice in OnDeviceModelChoice.values)
-              _ModelChoiceRow(
-                choice: choice,
-                selected: choice == _choice.choice,
-                present: _present[choice] ?? false,
-                onTap: () => unawaited(_selectModel(choice)),
+            Padding(
+              key: kNexusSettingsAiStatus,
+              padding: const EdgeInsets.fromLTRB(4, 6, 4, 10),
+              child: Row(
+                children: <Widget>[
+                  const NexusIconTile(Icons.memory_rounded),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      _gallery!.statusWithSize,
+                      style: NexusType.rowTitle(c).copyWith(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
               ),
-            if (_downloading)
-              _BrainProgress(
-                progress: _downloadProgress,
-                label: _selectedModel.label,
-                megabytes: _selectedModel.model.megabytes,
-              )
-            else if (_modelPresent)
-              NexusRow(
-                title: 'On-device model',
-                subtitle:
-                    '${_selectedModel.label} — ${_megabytes(_modelBytes)} MB '
-                    'on this device',
-                leading: const NexusIconTile(Icons.download_done_rounded),
-                trailing: Text('Downloaded', style: NexusType.rowMeta(c)),
-              )
-            else
-              NexusRow(
-                title: 'Download model',
-                subtitle:
-                    '${_selectedModel.label} — '
-                    '${_selectedModel.model.megabytes} MB. Runs here, no '
-                    'network, no account',
-                leading: const NexusIconTile(Icons.download_rounded),
-                trailing: const NexusChevron(),
-                onTap: _downloadModel,
-              ),
-            if (_modelPresent && !_downloading)
-              NexusRow(
-                title: 'Delete model',
-                subtitle:
-                    'Frees ${_megabytes(_modelBytes)} MB. Answers come from your '
-                    'PC instead',
-                leading: const NexusIconTile(Icons.delete_outline_rounded),
-                trailing: const NexusChevron(),
-                // Red, and it asks first: this is the one row on the screen
-                // that destroys something the user waited 470 MB for.
-                dangerTitle: true,
-                onTap: _confirmDeleteModel,
-              ),
-            if (_brainError != null)
-              NexusRow(
-                title: 'Download failed',
-                subtitle: _brainError,
-                leading: const NexusIconTile(Icons.warning_amber_rounded),
-                // The row that reports a failure is also the retry: there is
-                // nothing else to press, and making the user find the download
-                // row again after an error is a second failure.
-                onTap: _downloadModel,
-              ),
-          ],
-          // The eyes. Two models, because one size did not fit: SmolVLM is
-          // 545 MB and runs on this class of phone; Moondream2 describes better
-          // and needs memory this one does not have. Both are optional — the
-          // service picks the best installed model that fits, and without
-          // either ML Kit still reads the picture.
-          // Gated on the same question as the brain above, and for the same
-          // reason: these are GGUF files loaded by the on-device engine. A
-          // platform without that engine used to be offered 545 MB and
-          // 1.6 GB it could never load — a control that could not work, which
-          // rules section 1 says never to show. It gets a sentence instead.
-          const NexusSectionLabel('Vision'),
-          if (!_onDeviceSupported)
+            ),
             NexusRow(
-              title: 'Vision model',
-              subtitle: VisionEngine.isSupported
-                  ? kVisionModelOnSystemText
-                  : kVisionModelMissingText,
-              leading: const NexusIconTile(Icons.visibility_outlined),
-            )
-          else ...<Widget>[
-            for (final VisionModelPair pair in kVisionPairs)
-              _VisionChoiceRow(
-                pair: pair,
-                present: _visionPresent[pair.id] ?? false,
-                onTap:
-                    _visionDownloading == null &&
-                        !(_visionPresent[pair.id] ?? false)
-                    ? () => _downloadVision(pair)
-                    : null,
-              ),
-            if (_visionDownloading != null)
-              _BrainProgress(
-                barKey: kNexusVisionProgress,
-                progress: _visionProgress,
-                label: _visionDownloading!.label,
-                megabytes: _visionDownloading!.megabytes,
-              ),
-            for (final VisionModelPair pair in kVisionPairs)
-              if (_visionPresent[pair.id] ?? false)
-                NexusRow(
-                  title: 'Delete ${pair.label}',
-                  subtitle:
-                      'Frees ${_megabytes(_visionBytes[pair.id] ?? 0)} MB. Photos '
-                      'use the other vision model, or text and objects',
-                  leading: const NexusIconTile(Icons.delete_outline_rounded),
-                  // Red, and it asks first: these are the largest things this
-                  // app ever asks a phone to carry.
-                  dangerTitle: true,
-                  onTap: () => _confirmDeleteVision(pair),
+              title: 'Current chat model',
+              leading: const NexusIconTile(Icons.chat_bubble_outline_rounded),
+              trailing: Text(
+                _gallery!.readyLabel ?? 'None',
+                style: NexusType.rowMeta(c).copyWith(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
                 ),
-            if (_visionError != null)
-              NexusRow(
-                title: 'Vision download failed',
-                subtitle: _visionError,
-                leading: const NexusIconTile(Icons.warning_amber_rounded),
-                // The row that reports the failure is also the retry, for the
-                // model that failed.
-                onTap: _visionFailed == null
-                    ? null
-                    : () => _downloadVision(_visionFailed!),
               ),
+            ),
+            const SizedBox(height: 10),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              child: SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  key: kNexusModelGalleryRow,
+                  onPressed: () => unawaited(_openModelGallery()),
+                  icon: const Icon(Icons.widgets_outlined, size: 22),
+                  label: const Text(kModelGalleryTitle),
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size.fromHeight(52),
+                    textStyle: const TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ],
           // The one piece of the system turn the user owns. It is not a chat
           // message and it is not memory: a name or a language asked for here
@@ -1274,6 +960,8 @@ class _ModelChoiceRow extends StatelessWidget {
     required this.choice,
     required this.selected,
     required this.present,
+    this.canRun = true,
+    this.reason = '',
     required this.onTap,
   });
 
@@ -1284,25 +972,37 @@ class _ModelChoiceRow extends StatelessWidget {
   /// selection: a model that has not been downloaded yet can still be chosen.
   final bool present;
 
+  /// Whether this phone can run the model at all.
+  final bool canRun;
+
+  /// Short reason when [canRun] is false.
+  final String reason;
+
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
     final int megabytes = choice.weights.megabytes;
-    return NexusRow(
+    final Widget row = NexusRow(
       title: choice.label,
-      subtitle: present
-          ? '$megabytes MB · on this device\n${choice.blurb}'
-          : '$megabytes MB · not downloaded\n${choice.blurb}',
+      subtitle: !canRun
+          ? '$megabytes MB · Cannot run on this phone\n'
+                '${reason.isEmpty ? 'Not enough RAM on this phone' : reason}'
+          : present
+          ? '$megabytes MB · Downloaded\n${choice.blurb}'
+          : '$megabytes MB · Download\n${choice.blurb}',
       leading: NexusIconTile(
-        selected ? Icons.memory_rounded : Icons.memory_outlined,
+        present && selected ? Icons.memory_rounded : Icons.memory_outlined,
       ),
-      trailing: selected
-          ? Icon(Icons.check_circle, size: 20, color: c.accent)
-          : const NexusChevron(),
-      onTap: onTap,
+      trailing: !canRun
+          ? null
+          : (present && selected
+                ? Icon(Icons.check_circle, size: 20, color: c.accent)
+                : const NexusChevron()),
+      onTap: canRun ? onTap : null,
     );
+    return canRun ? row : Opacity(opacity: 0.55, child: row);
   }
 }
 
@@ -1359,6 +1059,7 @@ class _BrainProgress extends StatelessWidget {
     required this.label,
     required this.megabytes,
     this.barKey = kNexusBrainProgress,
+    this.onCancel,
   });
 
   /// 0 to 1, from [Llm.download] through [OnDeviceAiService.download].
@@ -1370,6 +1071,9 @@ class _BrainProgress extends StatelessWidget {
   /// The filled part's key. Two downloads share this widget, and a test that
   /// cannot say which bar it measured has measured neither.
   final Key barKey;
+
+  /// Stops the fetch. Null draws no Cancel button.
+  final VoidCallback? onCancel;
 
   @override
   Widget build(BuildContext context) {
@@ -1401,6 +1105,26 @@ class _BrainProgress extends StatelessWidget {
               Text('$percent%', style: NexusType.rowMeta(c)),
             ],
           ),
+          if (onCancel != null) ...<Widget>[
+            const SizedBox(height: 4),
+            Align(
+              alignment: Alignment.centerRight,
+              child: OutlinedButton(
+                key: const ValueKey<String>('settings-cancel-download'),
+                onPressed: onCancel,
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(100, 44),
+                  foregroundColor: c.danger,
+                  side: BorderSide(color: c.danger.withValues(alpha: 0.6)),
+                  textStyle: const TextStyle(
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                child: const Text('Cancel'),
+              ),
+            ),
+          ],
           const SizedBox(height: 10),
           ClipRRect(
             borderRadius: const BorderRadius.all(NexusLayout.tile),

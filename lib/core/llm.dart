@@ -100,6 +100,51 @@ const kDesktopModel = LlmModel(
   bytes: 1117320736,
 );
 
+/// SmolLM2 360M Instruct, Q8_0 — 369 MiB from Hugging Face. The smallest model
+/// in the gallery, for quick chat on a phone with little free memory.
+const kSmolLmModel = LlmModel(
+  name: 'smollm2-360m-instruct-q8_0',
+  url: 'https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct-GGUF/resolve/'
+      '593b5a2e04c8f3e4ee880263f93e0bd2901ad47f/'
+      'smollm2-360m-instruct-q8_0.gguf',
+  sha256: '48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201',
+  bytes: 386404992,
+);
+
+/// Llama 3.2 3B Instruct, Q4_K_M — 1.88 GiB from Hugging Face. Too big for this
+/// class of phone, so the gallery lists it greyed out at the end.
+const kLlama3bModel = LlmModel(
+  name: 'llama-3.2-3b-instruct-q4_k_m',
+  url: 'https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/'
+      '5ab33fa94d1d04e903623ae72c95d1696f09f9e8/'
+      'Llama-3.2-3B-Instruct-Q4_K_M.gguf',
+  sha256: '6c1a2b41161032677be168d354123594c0e6e67d2b9227c84f296ad037c728ff',
+  bytes: 2019377696,
+);
+
+/// Dolphin 3.0 Llama 3.2 1B, Q4_K_M — 771 MiB, a real uncensored fine-tune by
+/// cognitivecomputations, quantized by bartowski. The base card links to the
+/// Dolphin uncensored-model series; commit and hash are pinned.
+const kDolphinLlamaModel = LlmModel(
+  name: 'dolphin3.0-llama3.2-1b-q4_k_m',
+  url: 'https://huggingface.co/bartowski/Dolphin3.0-Llama3.2-1B-GGUF/resolve/'
+      '617f94be9dfb802a3fa0ec64b12d7d085482a308/'
+      'Dolphin3.0-Llama3.2-1B-Q4_K_M.gguf',
+  sha256: '7ed39ee0638e18d3e47bf12e60e917c792ca5332606a72bd1882ab1f62a13a7a',
+  bytes: 807697440,
+);
+
+/// Dolphin 3.0 Qwen 2.5 0.5B, Q4_K_M — 380 MiB, the smallest uncensored model
+/// in the gallery, quantized by bartowski from cognitivecomputations' release.
+const kDolphinQwenModel = LlmModel(
+  name: 'dolphin3.0-qwen2.5-0.5b-q4_k_m',
+  url: 'https://huggingface.co/bartowski/Dolphin3.0-Qwen2.5-0.5B-GGUF/resolve/'
+      '2a4428efa5a7377c4404d0b9ff16ce41e52047b8/'
+      'Dolphin3.0-Qwen2.5-0.5B-Q4_K_M.gguf',
+  sha256: '6a53689e2cb91027fdc9e366142eba8e35f56c14ee353e0a4d64de981efbfffa',
+  bytes: 397811008,
+);
+
 /// Below this much physical memory a machine gets the small model even if it
 /// is a desktop: 1.5B Q4_K_M plus its context wants about 1.6 GB of RAM while
 /// it is loaded, and a machine with less cannot hold it next to its own work.
@@ -327,6 +372,21 @@ class Llm {
   Future<bool>? _fetching;
   Timer? _idle;
   Future<void> _tail = Future.value();
+
+  /// Fetches in flight, by their target file path, so the gallery's Cancel
+  /// button can stop the one the user is watching.
+  static final Map<String, Llm> _activeDownloads = <String, Llm>{};
+
+  /// Stops the download writing to [path], if one is running in this process.
+  static void cancelDownloadForPath(String path) {
+    final Llm? running = _activeDownloads[path];
+    if (running == null) return;
+    running._cancelRequested = true;
+    running._downloadClient?.close(force: true);
+  }
+
+  bool _cancelRequested = false;
+  HttpClient? _downloadClient;
 
   Llm({
     required this.model,
@@ -658,9 +718,13 @@ class Llm {
     if (_disposed) return false;
     final part = File('${target.path}.part');
     _status = LlmStatus.downloading;
+    _cancelRequested = false;
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+    _downloadClient = client;
+    _activeDownloads[target.path] = this;
     try {
       debugPrint('LLM: fetching ${model.name} (${model.megabytes} MB)');
+      if (_cancelRequested) throw StateError('download cancelled');
       final request = await client.getUrl(Uri.parse(model.url));
       final response = await request.close();
       if (response.statusCode != 200) {
@@ -676,6 +740,7 @@ class Llm {
       onProgress?.call(0);
       try {
         await for (final chunk in response) {
+          if (_cancelRequested) throw StateError('download cancelled');
           sink.add(chunk);
           digest.add(chunk);
           received += chunk.length;
@@ -716,9 +781,18 @@ class Llm {
       return true;
     } on Object catch (e) {
       debugPrint('LLM: no model download ($e)');
+      // Nothing half-written is kept after a failure or a cancel: the next
+      // status check must see either a complete model or none at all.
+      try {
+        if (part.existsSync()) part.deleteSync();
+      } on Object catch (_) {}
       _status = LlmStatus.unavailable;
       return false;
     } finally {
+      if (identical(_activeDownloads[target.path], this)) {
+        _activeDownloads.remove(target.path);
+      }
+      _downloadClient = null;
       client.close(force: true);
     }
   }

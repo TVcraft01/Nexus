@@ -58,7 +58,10 @@ class LocalBrain {
     String? baseUrl,
     this.preferredModels = kPreferredModels,
     this.tagsTimeout = const Duration(seconds: 3),
-    this.chatTimeout = const Duration(seconds: 90),
+    // Thinking models such as Qwen3 on a CPU can spend 60-110 s on one short
+    // reply. The phone waits longer than this (HiveRouter.meshTimeout), so the
+    // PC always gets to send either the answer or its own failure.
+    this.chatTimeout = const Duration(seconds: 150),
   }) : baseUrl =
            (baseUrl ?? Platform.environment['NEXUS_OLLAMA_URL'] ??
                'http://127.0.0.1:11434').replaceAll(RegExp(r'/+$'), '');
@@ -85,6 +88,7 @@ class LocalBrain {
     double temperature = 0.7,
     int maxTokens = 300,
   }) async {
+    final Stopwatch clock = Stopwatch()..start();
     final model = await availableModel();
     if (model == null) return (text: null, reachable: false);
     final messages = [
@@ -102,7 +106,14 @@ class LocalBrain {
           for (final turn in messages) {'role': turn.role, 'content': turn.content},
         ],
         'stream': false,
-        'options': {'temperature': temperature, 'num_predict': maxTokens},
+        'options': {
+          'temperature': temperature,
+          'num_predict': maxTokens,
+          // The app only keeps a short conversation and one prompt. 2048
+          // tokens saves about 275 MB of KV cache on a small PC, which keeps
+          // Ollama clear of memory-pressure kills while it answers.
+          'num_ctx': 2048,
+        },
       }));
       final response = await request.close().timeout(chatTimeout);
       if (response.statusCode != 200) {
@@ -115,13 +126,19 @@ class LocalBrain {
       final content = ((body['message'] as Map<String, dynamic>?)?['content']
               as String?)
           ?.trim();
+      debugPrint(
+        'BRAIN: Ollama replied in ${clock.elapsedMilliseconds}ms '
+        '(${content?.length ?? 0} chars)',
+      );
       if (content == null || content.isEmpty) {
         debugPrint('BRAIN: Ollama returned an empty reply');
         return (text: null, reachable: true);
       }
       return (text: content, reachable: true);
     } on Object catch (e) {
-      debugPrint('BRAIN: no local brain ($e)');
+      debugPrint(
+        'BRAIN: no local brain after ${clock.elapsedMilliseconds}ms ($e)',
+      );
       return (text: null, reachable: false);
     }
   }

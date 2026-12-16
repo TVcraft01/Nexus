@@ -107,6 +107,7 @@ class ChatEntry {
     this.visionText,
     this.visionLabels = const <String>[],
     this.reasoning,
+    this.sourceLabel,
   });
 
   /// What was said, exactly as it was said. Never empty on the way in: an empty
@@ -169,6 +170,10 @@ class ChatEntry {
   /// as conversation history — see `_historyBefore` in `main_ui.dart`.
   final String? reasoning;
 
+  /// The paired device that answered, when the reply came over the mesh.
+  /// Null for a local answer and for every line written before phase A.
+  final String? sourceLabel;
+
   Map<String, Object?> toJson() => <String, Object?>{
     'text': text,
     'mine': mine,
@@ -187,6 +192,8 @@ class ChatEntry {
     if (visionLabels.isNotEmpty) 'visionLabels': visionLabels,
     if (reasoning != null && reasoning!.trim().isNotEmpty)
       'reasoning': reasoning,
+    if (sourceLabel != null && sourceLabel!.trim().isNotEmpty)
+      'sourceLabel': sourceLabel,
   };
 
   /// Every image path, with the legacy single [imagePath] folded in.
@@ -263,6 +270,10 @@ class ChatEntry {
       visionText: vision is String && vision.trim().isNotEmpty ? vision : null,
       visionLabels: visionLabels,
       reasoning: reasoning,
+      sourceLabel: raw['sourceLabel'] is String &&
+              (raw['sourceLabel'] as String).trim().isNotEmpty
+          ? (raw['sourceLabel'] as String).trim()
+          : null,
     );
   }
 
@@ -774,6 +785,8 @@ ChatEntry _rewritten(ChatEntry entry, String text) => ChatEntry(
   attachmentName: entry.attachmentName,
   visionText: entry.visionText,
   visionLabels: entry.visionLabels,
+  reasoning: entry.reasoning,
+  sourceLabel: entry.sourceLabel,
 );
 
 /// Applies the one-time history cleanups to [entries], returning the cleaned

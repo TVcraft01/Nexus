@@ -255,19 +255,60 @@ class CommandInterpreter {
     Map<String, String> candidates,
   ) {
     if (normalizedInput.length < 6) return null;
+    final List<String> inputDigits = RegExp(
+      r'\d+',
+    ).allMatches(normalizedInput).map((RegExpMatch m) => m.group(0)!).toList();
+    final List<String> inputTokens = normalizedInput.split(' ');
     String? bestMeaning;
     var bestScore = 0.0;
     for (final entry in candidates.entries) {
-      final score = phraseSimilarity(
-        normalizedInput,
-        normalizePhrase(entry.key),
-      );
-      if (score > bestScore) {
+      final candidate = normalizePhrase(entry.key);
+      if (candidate == normalizedInput) continue;
+      // A different number is a different request (10 minutes is not 5).
+      final List<String> candidateDigits = RegExp(
+        r'\d+',
+      ).allMatches(candidate).map((RegExpMatch m) => m.group(0)!).toList();
+      if (inputDigits.isNotEmpty &&
+          candidateDigits.join(',') != inputDigits.join(',')) {
+        continue;
+      }
+      final score = phraseSimilarity(normalizedInput, candidate);
+      final charScore =
+          1 -
+          _levenshtein(normalizedInput, candidate) /
+              math.max(normalizedInput.length, candidate.length);
+      var eligible = false;
+      if (charScore >= 0.85 && score >= 0.68) {
+        // A close spelling of the whole phrase ("what time is is", "tex mom
+        // saying hi").
+        eligible = true;
+      } else if (charScore >= 0.74) {
+        // Same word count, each word a near spelling of the candidate's word
+        // ("flashlite on" -> "flashlight on"). This rejects free chat that
+        // only shares filler words ("tell me a story" is not "tell me a
+        // joke").
+        final List<String> candidateTokens = candidate.split(' ');
+        if (inputTokens.length == candidateTokens.length) {
+          var allClose = true;
+          for (var i = 0; i < inputTokens.length; i++) {
+            final String a = inputTokens[i];
+            final String b = candidateTokens[i];
+            final double tokenScore =
+                1 - _levenshtein(a, b) / math.max(a.length, b.length);
+            if (tokenScore < 0.69) {
+              allClose = false;
+              break;
+            }
+          }
+          if (allClose) eligible = true;
+        }
+      }
+      if (eligible && score > bestScore) {
         bestScore = score;
         bestMeaning = entry.value;
       }
     }
-    if (bestMeaning == null || bestScore < 0.68) return null;
+    if (bestMeaning == null) return null;
     return (bestMeaning, bestScore);
   }
 

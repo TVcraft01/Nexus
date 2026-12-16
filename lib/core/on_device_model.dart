@@ -58,7 +58,7 @@ final LlmModel kOnDeviceLlmModel = LlmModel(
   bytes: kPhoneModel.bytes,
 );
 
-/// The two models this app offers, in the order the manager lists them.
+/// The models this app offers, in the order the manager lists them.
 ///
 /// Two rather than one because the small model is not the right model for every
 /// job: 470 MB answers a question in a couple of seconds on a phone, and a 0.5B
@@ -73,14 +73,44 @@ enum OnDeviceModelChoice {
   qwen(
     id: 'qwen2.5-0.5b',
     label: 'Qwen 2.5 0.5B',
-    blurb: 'Fastest. Basic chat & commands.',
+    blurb: 'Fast and simple. Good for chat and phone commands.',
     fileName: kOnDeviceModelFileName,
   ),
   llama(
     id: 'llama-3.2-1b',
     label: 'Llama 3.2 1B',
-    blurb: 'Smarter. Unlocks Artifacts & Reasoning.',
+    blurb: 'Smarter and slower. Better at following instructions.',
     fileName: 'llama-3.2-1b-instruct-q4_k_m.gguf',
+  ),
+  smollm(
+    id: 'smollm2-360m',
+    label: 'SmolLM2 360M',
+    blurb: 'Smallest and fastest. Good for short chat.',
+    fileName: 'smollm2-360m-instruct-q8_0.gguf',
+  ),
+  qwen15(
+    id: 'qwen2.5-1.5b',
+    label: 'Qwen 2.5 1.5B',
+    blurb: 'Smarter answers. Needs more memory than most phones have.',
+    fileName: 'qwen2.5-1.5b-instruct-q4_k_m.gguf',
+  ),
+  llama3b(
+    id: 'llama-3.2-3b',
+    label: 'Llama 3.2 3B',
+    blurb: 'Best answers here. Too big for most phones.',
+    fileName: 'llama-3.2-3b-instruct-q4_k_m.gguf',
+  ),
+  dolphinLlama(
+    id: 'dolphin3.0-llama3.2-1b',
+    label: 'Dolphin 3.0 Llama 1B',
+    blurb: 'Uncensored fine-tune of Llama 3.2 1B. Answers more freely.',
+    fileName: 'dolphin3.0-llama3.2-1b-q4_k_m.gguf',
+  ),
+  dolphinQwen(
+    id: 'dolphin3.0-qwen2.5-0.5b',
+    label: 'Dolphin 3.0 Qwen 0.5B',
+    blurb: 'Uncensored fine-tune of Qwen 2.5 0.5B. Answers more freely.',
+    fileName: 'dolphin3.0-qwen2.5-0.5b-q4_k_m.gguf',
   );
 
   const OnDeviceModelChoice({
@@ -114,6 +144,26 @@ enum OnDeviceModelChoice {
   LlmModel get weights => switch (this) {
     OnDeviceModelChoice.qwen => kOnDeviceLlmModel,
     OnDeviceModelChoice.llama => kLlamaModel,
+    OnDeviceModelChoice.smollm => kSmolLmModel,
+    OnDeviceModelChoice.qwen15 => kDesktopModel,
+    OnDeviceModelChoice.llama3b => kLlama3bModel,
+    OnDeviceModelChoice.dolphinLlama => kDolphinLlamaModel,
+    OnDeviceModelChoice.dolphinQwen => kDolphinQwenModel,
+  };
+
+  /// How good the answers are expected to be on this phone. Higher is better.
+  ///
+  /// The gallery sorts runnable models by this, best first, so a stronger
+  /// model that still fits and runs at usable speed comes before a weaker tiny
+  /// one. Too-big models are greyed and listed after the runnable ones.
+  int get qualityRank => switch (this) {
+    OnDeviceModelChoice.llama => 100,
+    OnDeviceModelChoice.dolphinLlama => 95,
+    OnDeviceModelChoice.qwen => 80,
+    OnDeviceModelChoice.dolphinQwen => 75,
+    OnDeviceModelChoice.smollm => 50,
+    OnDeviceModelChoice.qwen15 => 110,
+    OnDeviceModelChoice.llama3b => 120,
   };
 
   /// The download's size in bytes — what the picker and the progress row quote.
@@ -121,6 +171,10 @@ enum OnDeviceModelChoice {
 
   /// That size in megabytes, rounded up, the way every other row says it.
   int get megabytes => weights.megabytes;
+
+  /// The memory the model wants while loaded: weights plus room for the KV
+  /// cache and compute buffers. Used to decide if this phone can hold it.
+  int get workingSetBytes => (bytes * 3) ~/ 2;
 
   /// The choice a stored [id] names, or null for anything else — a preference
   /// written by a build that had a model this one does not.
@@ -363,6 +417,17 @@ class OnDeviceModel {
     } finally {
       // This Llm exists only to fetch; nothing was asked of a runtime.
       await llm.dispose();
+    }
+  }
+
+  /// Stops a download running for this model, if any. The fetch deletes its
+  /// `.part` file and reports false; the model stays not downloaded.
+  Future<void> cancelDownload() async {
+    try {
+      final modelFile = await file();
+      Llm.cancelDownloadForPath(modelFile.path);
+    } on Object catch (e) {
+      debugPrint('MODEL: could not cancel the download ($e)');
     }
   }
 

@@ -371,6 +371,22 @@ class VisionModelFiles {
     return true;
   }
 
+  /// Stops the download running for this pair, if any. The active file's fetch
+  /// removes its `.part` and returns false; the gallery removes any first file
+  /// that had already finished.
+  Future<void> cancelDownload() async {
+    try {
+      for (final File file in <File>[
+        await weightsFile(),
+        await projectorFile(),
+      ]) {
+        Llm.cancelDownloadForPath(file.path);
+      }
+    } on Object catch (error) {
+      debugPrint('VISION: could not cancel the download ($error)');
+    }
+  }
+
   /// Deletes both files (and any `.part` a killed download left), answering how
   /// many bytes that freed. Missing is not an error.
   Future<int> delete() async {
