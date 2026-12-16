@@ -17,6 +17,7 @@ import '../core/command_service.dart';
 import '../core/conversation.dart';
 import '../core/conversation_engine.dart';
 import '../core/device_actions.dart';
+import '../core/device_permissions.dart';
 import '../core/distributed_brain.dart';
 import '../core/dream.dart';
 import '../core/location_reminders.dart';
@@ -109,6 +110,11 @@ class AssistantViewState extends State<AssistantView> {
   late final CommandService _service;
   String? _reply; // outcome shown on whichever plan card is open
   bool _sending = false;
+
+  /// The permission that stopped the last remote action with "not allowed yet".
+  /// Shown on the plan card as an Ask button that sends a permission request to
+  /// that device.
+  String? _deniedPermission;
 
   /// The phrases this user asks most (their habits), mined from the same
   /// log pass. When a real routine exists (asked twice or more) the static
@@ -1268,6 +1274,7 @@ class AssistantViewState extends State<AssistantView> {
     setState(() {
       _sending = true;
       _reply = null;
+      _deniedPermission = null;
     });
     try {
       final outcome = await action();
@@ -1295,6 +1302,9 @@ class AssistantViewState extends State<AssistantView> {
     await _runAction(() async {
       final reply = await widget.mesh.sendAgentRequest(request.target, request);
       if (reply == null) return 'Could not reach $deviceName.';
+      if (reply.permission != null && mounted) {
+        setState(() => _deniedPermission = reply.permission);
+      }
       // One voice for the outcome: the status's own vocabulary says what
       // happened in the device's name, preferring whatever the device said
       // and never falling back to a fragment with no reason behind it.
@@ -3345,6 +3355,17 @@ class AssistantViewState extends State<AssistantView> {
         const SizedBox(height: 10),
         _remoteReplyView(_reply!),
       ],
+      if (_deniedPermission != null) ...[
+        const SizedBox(height: 10),
+        OutlinedButton.icon(
+          key: const ValueKey<String>('permission-ask-button'),
+          onPressed: _sending
+              ? null
+              : () => _askPermission(request, deviceName, _deniedPermission!),
+          icon: const Icon(Icons.lock_open_rounded, size: 16),
+          label: Text('Ask $deviceName for permission'),
+        ),
+      ],
       const SizedBox(height: 10),
       FilledButton.icon(
         onPressed: _sending ? null : () => _sendAgentRequest(request),
@@ -3352,6 +3373,33 @@ class AssistantViewState extends State<AssistantView> {
         label: Text(_sending ? 'Sending…' : 'Send to $deviceName'),
       ),
     ]);
+  }
+
+  /// Asks a paired device for the permission that stopped the last action.
+  Future<void> _askPermission(
+    AgentRequest request,
+    String deviceName,
+    String wire,
+  ) async {
+    final NexusPermission? permission = permissionFromWire(wire);
+    if (permission == null) return;
+    final bool sent = await widget.mesh.requestPermission(
+      request.target,
+      permission,
+      reason: 'to run ${_describeAction(request).toLowerCase()} for you',
+    );
+    if (!mounted) return;
+    if (sent) setState(() => _deniedPermission = null);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          sent
+              ? 'Asked $deviceName for permission. It can allow it on its '
+                    'Devices tab.'
+              : 'Could not reach $deviceName to ask.',
+        ),
+      ),
+    );
   }
 
   Widget _remoteReplyView(String reply) {

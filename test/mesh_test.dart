@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus/core/agent_contract.dart';
 import 'package:nexus/core/command_service.dart';
 import 'package:nexus/core/capability_probe.dart';
+import 'package:nexus/core/device_permissions.dart';
 import 'package:nexus/core/resource_map.dart';
 import 'package:nexus/core/identity.dart';
 import 'package:nexus/core/memory.dart';
@@ -64,6 +65,11 @@ void main() {
       ..clipboardSync = true
       ..pairingEnabled = true
       ..fileShare = true;
+    // These tests cover the file transport itself, so both sides grant each
+    // other read-files up front; the permission guard has its own tests in
+    // device_permissions_test.dart.
+    storeA.grantPermission('device-b', NexusPermission.readFiles);
+    storeB.grantPermission('device-a', NexusPermission.readFiles);
     await storeA.save();
     await storeB.save();
 

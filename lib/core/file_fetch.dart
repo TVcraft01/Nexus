@@ -13,6 +13,7 @@
 // A fake mesh drives the tests, so the success path is proven by bytes
 // actually landing at the save path rather than by a promise that they did.
 import 'answers.dart';
+import 'device_permissions.dart' show kNexusNotAllowedYet;
 
 /// One file found on a paired device, in the fetch's own vocabulary so core
 /// never depends on the mesh's `FileEntry`.
@@ -95,6 +96,13 @@ Future<FileFetchResult> fetchFile({
       // fails is skipped — the device is still there and the rest of the
       // tree may still hold the file.
       if (depth == 0) {
+        // A device that is there but has not allowed file access yet is not
+        // unreachable: say that instead, because its message offers the way
+        // to ask for the permission.
+        final String? why = mesh.lastFileError;
+        if (why != null && why.startsWith(kNexusNotAllowedYet)) {
+          return FileFetchResult(false, why);
+        }
         return FileFetchResult(false, FileFetchWords.unreachable(peerName));
       }
       continue;

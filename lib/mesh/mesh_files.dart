@@ -151,6 +151,19 @@ mixin _MeshFiles on _MeshBase {
       await _sendFileError(peer, req, 'File sharing is off on this device.');
       return;
     }
+    if (!store.hasPermission(msg.from, NexusPermission.readFiles)) {
+      await _queuePermissionRequest(
+        msg.from,
+        NexusPermission.readFiles,
+        reason: 'to read files on this device',
+      );
+      await _sendFileError(
+        peer,
+        req,
+        _notAllowedYet(NexusPermission.readFiles),
+      );
+      return;
+    }
     final path = msg.payload['path'] as String? ?? '';
     final root = await _servedRoot();
     final resolved = _resolveServedPath(path, root);
@@ -248,6 +261,19 @@ mixin _MeshFiles on _MeshBase {
     if (peer == null || req is! String) return;
     if (!store.fileShare) {
       await _sendFileError(peer, req, 'File sharing is off on this device.');
+      return;
+    }
+    if (!store.hasPermission(msg.from, NexusPermission.readFiles)) {
+      await _queuePermissionRequest(
+        msg.from,
+        NexusPermission.readFiles,
+        reason: 'to read files on this device',
+      );
+      await _sendFileError(
+        peer,
+        req,
+        _notAllowedYet(NexusPermission.readFiles),
+      );
       return;
     }
     final path = msg.payload['path'] as String? ?? '';
@@ -451,6 +477,19 @@ mixin _MeshFiles on _MeshBase {
       await _sendFileError(peer, req, 'File sharing is off on this device.');
       return;
     }
+    if (!store.hasPermission(msg.from, NexusPermission.readFiles)) {
+      await _queuePermissionRequest(
+        msg.from,
+        NexusPermission.readFiles,
+        reason: 'to read files on this device',
+      );
+      await _sendFileError(
+        peer,
+        req,
+        _notAllowedYet(NexusPermission.readFiles),
+      );
+      return;
+    }
     var push = _incomingPushes[req];
     if (push == null) {
       final name = (msg.payload['name'] as String?) ?? '';
@@ -648,6 +687,19 @@ mixin _MeshFiles on _MeshBase {
       await _sendFileError(peer, req, 'File sharing is off on this device.');
       return;
     }
+    if (!store.hasPermission(msg.from, NexusPermission.readFiles)) {
+      await _queuePermissionRequest(
+        msg.from,
+        NexusPermission.readFiles,
+        reason: 'to read files on this device',
+      );
+      await _sendFileError(
+        peer,
+        req,
+        _notAllowedYet(NexusPermission.readFiles),
+      );
+      return;
+    }
     final operation = msg.payload['operation'] as String?;
     final source = msg.payload['source'] as String? ?? '';
     final destination = msg.payload['destination'] as String? ?? '';
@@ -788,6 +840,19 @@ mixin _MeshFiles on _MeshBase {
     if (peer == null || req is! String) return;
     if (!store.fileShare) {
       await _sendFileError(peer, req, 'File sharing is off on this device.');
+      return;
+    }
+    if (!store.hasPermission(msg.from, NexusPermission.readFiles)) {
+      await _queuePermissionRequest(
+        msg.from,
+        NexusPermission.readFiles,
+        reason: 'to read files on this device',
+      );
+      await _sendFileError(
+        peer,
+        req,
+        _notAllowedYet(NexusPermission.readFiles),
+      );
       return;
     }
     final path = msg.payload['path'] as String? ?? '';

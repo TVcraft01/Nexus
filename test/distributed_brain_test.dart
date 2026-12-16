@@ -9,6 +9,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus/core/brain.dart';
 import 'package:nexus/core/distributed_brain.dart';
+import 'package:nexus/core/device_permissions.dart';
 import 'package:nexus/core/identity.dart';
 import 'package:nexus/core/store.dart';
 import 'package:nexus/core/tiny_brain.dart';
@@ -106,6 +107,9 @@ void main() {
       ..port = 53231
       ..clipboardSync = true
       ..pairingEnabled = true;
+    // This file tests the delegated question itself; the PC allows the phone
+    // to share its AI model, and the permission guard has its own tests.
+    storeA.grantPermission('brain-phone', NexusPermission.shareAiModel);
     await storeA.save();
     await storeB.save();
     final brain = peerBrain ?? _FakePeerBrain();

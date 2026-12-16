@@ -15,6 +15,7 @@ import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus/core/crypto.dart';
+import 'package:nexus/core/device_permissions.dart';
 import 'package:nexus/core/identity.dart';
 import 'package:nexus/core/identity_seed_store.dart';
 import 'package:nexus/core/protocol.dart';
@@ -111,6 +112,10 @@ Future<void> _pairOffline(_Node host, _Node guest) async {
     address: '127.0.0.1',
     port: host.store.port,
   );
+  // These tests are about the socket and the keys; the guest allows the host
+  // to read files so the guard does not get in their way.
+  guest.store.grantPermission(host.id, NexusPermission.readFiles);
+  await guest.store.save();
 }
 
 Future<void> _waitFor(
@@ -233,6 +238,10 @@ void main() {
         port: a.store.port,
       );
 
+      // Allow read-files so the wrong key is what refuses the transfer, not
+      // the permission guard.
+      c.store.grantPermission(a.id, NexusPermission.readFiles);
+      await c.store.save();
       final source = File('${tmp.path}/secret.txt');
       await source.writeAsString('not for you');
 
