@@ -388,6 +388,9 @@ mixin _MeshRelay on _MeshBase {
             trusted: proven,
           );
         }
+        if (proven && _paired.containsKey(msg.from)) {
+          await _notePeerIrohTicket(msg.from, payload['iroh']);
+        }
         final pong = await _signedPresence(
           NexusMessage(
             type: NexusMessage.pong,
@@ -399,6 +402,7 @@ mixin _MeshRelay on _MeshBase {
               'appVersion': appVersion,
               'port': store.port,
               'ips': await _myIps(),
+              'iroh': irohLink?.ticket ?? '',
               'serial': _serialAnnouncement(),
               NexusMessage.caps: await _capabilityAnnouncement(),
               'brain': brain != null,
@@ -450,6 +454,9 @@ mixin _MeshRelay on _MeshBase {
             ips: ips,
             trusted: proven,
           );
+        }
+        if (proven && _paired.containsKey(msg.from)) {
+          await _notePeerIrohTicket(msg.from, payload['iroh']);
         }
 
       case NexusMessage.pairRequest:

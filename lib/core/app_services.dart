@@ -178,9 +178,19 @@ Future<AppServices> startAppServices({
   // that must work even when this fails. A bind that fails (no native library,
   // no keyring) leaves the mesh exactly as it was and the Settings row says so
   // in one sentence.
+  // The PC keeps one fixed local UDP port for iroh, chosen once and stored,
+  // so a firewall rule for that port stays valid and its ticket is stable
+  // across restarts. Phones dial out and keep a random port.
+  final bool fixedPortHost =
+      Platform.isLinux || Platform.isWindows || Platform.isMacOS;
+  if (fixedPortHost && store.irohFixedPort == 0) {
+    store.irohFixedPort = kIrohFixedPort;
+    await store.save();
+  }
   final IrohLink iroh = IrohLink(
     IrohFlutterEndpoint.bind,
     enabled: store.irohReach,
+    fixedPort: fixedPortHost ? store.irohFixedPort : 0,
   );
   mesh.attachIroh(iroh);
   if (iroh.enabled) {

@@ -1283,6 +1283,7 @@ abstract class _MeshBase extends ChangeNotifier
                 'appVersion': appVersion,
                 'port': store.port,
                 'ips': own,
+                'iroh': irohLink?.ticket ?? '',
                 'chatSync': store.chatSyncEnabled,
               },
               id: _newId(),
@@ -1732,6 +1733,21 @@ abstract class _MeshBase extends ChangeNotifier
     if (verified) _verified[id] = now;
   }
 
+  /// Keeps a paired peer's direct ticket current. Only a proven presence
+  /// frame may change it, because the ticket says where to dial; a stranger
+  /// must not be able to point it at another host. The ticket is public.
+  Future<void> _notePeerIrohTicket(String id, Object? raw) async {
+    if (raw is! String) return;
+    final String value = raw.trim();
+    if (value.isEmpty || !value.startsWith('${IrohTicket.scheme}?t=')) return;
+    final PairedDevice? peer = _paired[id];
+    if (peer == null || peer.irohTicket == value) return;
+    peer.irohTicket = value;
+    store.upsertPaired(peer.toJson());
+    await store.save();
+    notifyListeners();
+  }
+
   Future<void> _learnAddress(
     String id,
     String address,
@@ -1917,6 +1933,7 @@ abstract class _MeshBase extends ChangeNotifier
             'appVersion': appVersion,
             'port': store.port,
             'ips': await _myIps(),
+            'iroh': irohLink?.ticket ?? '',
             'serial': _serialAnnouncement(),
             NexusMessage.caps: await _capabilityAnnouncement(),
             'brain': brain != null,

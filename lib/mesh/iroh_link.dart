@@ -47,6 +47,13 @@ const String kNexusIrohAlpn = 'nexus/mesh/1';
 /// writes a frame at once; five seconds is many times what that takes.
 const Duration kIrohFirstStreamTimeout = Duration(seconds: 5);
 
+/// The fixed local UDP port the PC side uses for its iroh endpoint. It is
+/// stored once in the PC store (`irohFixedPort`) and documented, so a firewall
+/// allow rule for this one port stays valid and the ticket stays the same
+/// across restarts. A small forwarder listens on this port and passes packets
+/// to the endpoint's own socket, which iroh binds on a random port.
+const int kIrohFixedPort = 51823;
+
 /// What the anywhere link is doing, in the words the Settings row needs.
 enum IrohStatus {
   /// The user turned it off. Nothing is bound and nothing is dialled.
@@ -121,12 +128,23 @@ abstract class IrohEndpoint {
   Future<void> close();
 }
 
+/// Optional capability: an endpoint that can publish a ticket with its IPv4
+/// direct addresses on one fixed port, and name the local IPv4 port of its own
+/// socket for the forwarder. Fake endpoints in tests do not need it.
+abstract class IrohFixedPortEndpoint {
+  /// The local port of the endpoint's IPv4 socket, or null when unknown.
+  int? get localIpv4Port;
+
+  /// A ticket listing only the IPv4 direct addresses, all on [port].
+  String ticketOnPort(int port);
+}
+
 /// The real endpoint: iroh's QUIC stack through the Flutter plugin.
 ///
 /// Nothing here is logged. The secret key is bytes in memory, the ticket is
 /// public, and a failure says what kind of failure it was without printing
 /// either.
-class IrohFlutterEndpoint implements IrohEndpoint {
+class IrohFlutterEndpoint implements IrohEndpoint, IrohFixedPortEndpoint {
   IrohFlutterEndpoint._(this._endpoint);
 
   final iroh.Endpoint _endpoint;
@@ -158,6 +176,34 @@ class IrohFlutterEndpoint implements IrohEndpoint {
   String get shortCode {
     final String z32 = _endpoint.addr.id.toZ32();
     return IrohTicket.shortCodeFor(z32);
+  }
+
+  @override
+  int? get localIpv4Port {
+    for (final String socket in _endpoint.boundSockets) {
+      if (socket.startsWith('[')) continue;
+      final int colon = socket.lastIndexOf(':');
+      if (colon <= 0) continue;
+      final int? port = int.tryParse(socket.substring(colon + 1));
+      if (port != null && port > 0) return port;
+    }
+    return null;
+  }
+
+  @override
+  String ticketOnPort(int port) {
+    final iroh.EndpointAddr addr = _endpoint.addr;
+    final List<String> fixed = <String>[];
+    for (final String entry in addr.ipAddrs) {
+      if (entry.startsWith('[')) continue;
+      final int colon = entry.lastIndexOf(':');
+      if (colon <= 0) continue;
+      final String host = entry.substring(0, colon);
+      if (host.isEmpty || host.contains(':')) continue;
+      fixed.add('$host:$port');
+    }
+    if (fixed.isEmpty) return ticket;
+    return IrohTicket.encode(iroh.EndpointAddr(addr.id, ipAddrs: fixed));
   }
 
   @override
@@ -323,6 +369,7 @@ class IrohLink extends ChangeNotifier {
     this._bindEndpoint, {
     this.enabled = true,
     this.attachTimeout = const Duration(seconds: 10),
+    this.fixedPort = 0,
   });
 
   /// The native bind, behind a function so a test can hand over a fake
@@ -331,6 +378,16 @@ class IrohLink extends ChangeNotifier {
 
   /// How long a dial may take before it counts as no route.
   final Duration attachTimeout;
+
+  /// The fixed local UDP port to publish and forward on. 0 keeps the endpoint
+  /// on its random port (Android, and tests that do not test the forwarder).
+  final int fixedPort;
+
+  IrohUdpRelay? _relay;
+  bool _fixedPortActive = false;
+
+  /// The fixed UDP port in use, or null when the endpoint kept a random port.
+  int? get fixedLocalPort => _fixedPortActive ? fixedPort : null;
 
   IrohStatus _status = IrohStatus.off;
   IrohStatus get status => _status;
@@ -362,8 +419,44 @@ class IrohLink extends ChangeNotifier {
   final List<Socket> _shims = <Socket>[];
   Future<void>? _starting;
 
+  /// Runs the fixed-port forwarder when this link has one and the endpoint
+  /// supports it. A busy port leaves the endpoint on its random port: the link
+  /// still works, and the ticket simply carries the random port.
+  Future<void> _maybeStartFixedPort(IrohEndpoint endpoint) async {
+    if (fixedPort <= 0 || fixedPort > 65535) return;
+    if (endpoint is! IrohFixedPortEndpoint) return;
+    final IrohFixedPortEndpoint fixed = endpoint as IrohFixedPortEndpoint;
+    final int? local = fixed.localIpv4Port;
+    if (local == null || local <= 0) return;
+    if (local == fixedPort) {
+      _fixedPortActive = true;
+      return;
+    }
+    final IrohUdpRelay relay = IrohUdpRelay(
+      fixedPort: fixedPort,
+      localPort: local,
+    );
+    if (await relay.start()) {
+      _relay = relay;
+      _fixedPortActive = true;
+    } else {
+      debugPrint(
+        'NEXUS iroh: fixed UDP port $fixedPort is busy; keeping a random port',
+      );
+    }
+  }
+
   /// Where a peer's frames come from, when the LAN has no route.
-  String get ticket => _endpoint?.ticket ?? '';
+  String get ticket {
+    final IrohEndpoint? endpoint = _endpoint;
+    if (endpoint == null) return '';
+    if (_fixedPortActive &&
+        fixedPort > 0 &&
+        endpoint is IrohFixedPortEndpoint) {
+      return (endpoint as IrohFixedPortEndpoint).ticketOnPort(fixedPort);
+    }
+    return endpoint.ticket;
+  }
 
   /// The readable half of the ticket, for the pairing sheet.
   String get shortCode => _endpoint?.shortCode ?? '';
@@ -397,6 +490,7 @@ class IrohLink extends ChangeNotifier {
           return;
         }
         _endpoint = endpoint;
+        await _maybeStartFixedPort(endpoint);
         _status = IrohStatus.ready;
         _acceptLoop(endpoint);
       } catch (error) {
@@ -557,6 +651,10 @@ class IrohLink extends ChangeNotifier {
   Future<void> _closeEndpoint() async {
     final IrohEndpoint? endpoint = _endpoint;
     _endpoint = null;
+    final IrohUdpRelay? relay = _relay;
+    _relay = null;
+    _fixedPortActive = false;
+    await relay?.close();
     for (final StreamSubscription<List<int>> pump in _pumps) {
       await pump.cancel();
     }
@@ -573,4 +671,123 @@ class IrohLink extends ChangeNotifier {
     unawaited(_closeEndpoint());
     super.dispose();
   }
+}
+
+/// Forwards UDP for one iroh endpoint on a fixed local port.
+///
+/// The endpoint itself binds a random port. This listens on [fixedPort] and
+/// gives each remote peer its own loopback socket to the endpoint, so the
+/// endpoint sees a normal UDP peer and replies through the same path. The
+/// ticket advertises [fixedPort] only, so the port a firewall must allow never
+/// changes and the ticket stays stable across restarts.
+class IrohUdpRelay {
+  IrohUdpRelay({
+    required this.fixedPort,
+    required this.localPort,
+    this.idleTimeout = const Duration(seconds: 180),
+  });
+
+  final int fixedPort;
+  final int localPort;
+  final Duration idleTimeout;
+
+  RawDatagramSocket? _external;
+  final Map<String, _RelayFlow> _flows = <String, _RelayFlow>{};
+  bool _closed = false;
+
+  bool get running => _external != null;
+
+  /// Binds [fixedPort]. Returns false when that port is already in use.
+  Future<bool> start() async {
+    if (_external != null) return true;
+    final RawDatagramSocket socket;
+    try {
+      socket = await RawDatagramSocket.bind(
+        InternetAddress.anyIPv4,
+        fixedPort,
+        reuseAddress: false,
+      );
+    } on SocketException {
+      return false;
+    }
+    if (_closed) {
+      socket.close();
+      return false;
+    }
+    _external = socket;
+    socket.listen((RawSocketEvent event) {
+      if (event != RawSocketEvent.read) return;
+      Datagram? datagram;
+      while ((datagram = socket.receive()) != null) {
+        unawaited(_forwardToEndpoint(datagram!));
+      }
+    });
+    return true;
+  }
+
+  Future<void> _forwardToEndpoint(Datagram datagram) async {
+    if (_closed) return;
+    final String key = '${datagram.address.address}:${datagram.port}';
+    _RelayFlow? flow = _flows[key];
+    if (flow == null) {
+      final RawDatagramSocket upstream;
+      try {
+        upstream = await RawDatagramSocket.bind(
+          InternetAddress.loopbackIPv4,
+          0,
+        );
+      } catch (_) {
+        return;
+      }
+      if (_closed) {
+        upstream.close();
+        return;
+      }
+      flow = _RelayFlow(datagram.address, datagram.port, upstream);
+      _flows[key] = flow;
+      final _RelayFlow created = flow;
+      upstream.listen((RawSocketEvent event) {
+        if (event != RawSocketEvent.read) return;
+        Datagram? reply;
+        while ((reply = upstream.receive()) != null) {
+          created.last = DateTime.now();
+          _external?.send(reply!.data, created.peerAddress, created.peerPort);
+        }
+      });
+    }
+    flow.last = DateTime.now();
+    flow.upstream.send(datagram.data, InternetAddress.loopbackIPv4, localPort);
+    _prune();
+  }
+
+  void _prune() {
+    final DateTime cutoff = DateTime.now().subtract(idleTimeout);
+    final List<String> dead = <String>[];
+    _flows.forEach((String key, _RelayFlow flow) {
+      if (flow.last.isBefore(cutoff)) dead.add(key);
+    });
+    for (final String key in dead) {
+      _flows.remove(key)?.upstream.close();
+    }
+  }
+
+  Future<void> close() async {
+    _closed = true;
+    for (final _RelayFlow flow in _flows.values) {
+      flow.upstream.close();
+    }
+    _flows.clear();
+    final RawDatagramSocket? socket = _external;
+    _external = null;
+    socket?.close();
+  }
+}
+
+class _RelayFlow {
+  _RelayFlow(this.peerAddress, this.peerPort, this.upstream);
+
+  final InternetAddress peerAddress;
+  final int peerPort;
+  final RawDatagramSocket upstream;
+  DateTime last = DateTime.now();
 }

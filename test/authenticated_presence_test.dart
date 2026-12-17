@@ -19,6 +19,7 @@ import 'package:nexus/core/crypto.dart';
 import 'package:nexus/core/identity.dart';
 import 'package:nexus/core/protocol.dart';
 import 'package:nexus/core/store.dart';
+import 'package:nexus/mesh/iroh_link.dart';
 import 'package:nexus/mesh/mesh_service.dart';
 
 /// One frame to [port] over a plain TCP connection — a stranger's entire
@@ -785,6 +786,47 @@ void main() {
       await h.b.stop();
     });
 
+    test('paired peers refresh each other’s direct ticket in presence', () async {
+      final h = await _pair(portA: 53480, portB: 53481);
+      const String ticketA = 'nexus://iroh?t=pc-ticket-aaaaaaaaaaaaaaaa';
+      const String ticketB = 'nexus://iroh?t=phone-ticket-bbbbbbbbbbbbbb';
+      final IrohLink linkA = IrohLink(
+        (List<int> _) async => _TicketEndpoint(ticketA),
+      );
+      final IrohLink linkB = IrohLink(
+        (List<int> _) async => _TicketEndpoint(ticketB),
+      );
+      addTearDown(linkA.dispose);
+      addTearDown(linkB.dispose);
+      await linkA.start(<int>[1]);
+      await linkB.start(<int>[2]);
+      h.a.attachIroh(linkA);
+      h.b.attachIroh(linkB);
+      await h.a.beat();
+      await h.b.beat();
+
+      await _waitFor(
+        () =>
+            h.a.pairedDevices.singleWhere((d) => d.id == 'device-b').irohTicket ==
+                ticketB &&
+            h.b.pairedDevices.singleWhere((d) => d.id == 'device-a').irohTicket ==
+                ticketA,
+        timeout: const Duration(seconds: 10),
+      );
+      expect(
+        h.a.store.pairedDevices.singleWhere((d) => d['id'] == 'device-b')['irohTicket'],
+        ticketB,
+        reason: 'the refreshed ticket is saved in the store',
+      );
+      expect(
+        h.b.store.pairedDevices.singleWhere((d) => d['id'] == 'device-a')['irohTicket'],
+        ticketA,
+      );
+
+      await h.a.stop();
+      await h.b.stop();
+    });
+
     test('a legitimate peer still refreshes its own route', () async {
       // A peer that moves: it connects from a new address and announces a new
       // port. Its own proof must still move the route — otherwise the fix
@@ -821,6 +863,30 @@ void main() {
       await h.b.stop();
     });
   });
+}
+
+/// A fake endpoint with one fixed public ticket, for presence tests.
+class _TicketEndpoint implements IrohEndpoint {
+  _TicketEndpoint(this.ticket);
+
+  @override
+  final String ticket;
+
+  @override
+  String get shortCode => 'AAAA-BBBB-CCCC';
+
+  @override
+  Future<IrohPipe> dial(String ticket) => throw UnimplementedError();
+
+  @override
+  Future<IrohPipe> dialAlpn(String ticket, String alpn) =>
+      throw UnimplementedError();
+
+  @override
+  Future<IrohInbound?> accept() async => null;
+
+  @override
+  Future<void> close() async {}
 }
 
 /// A ping built exactly as the peer's own heartbeat builds one, proof included
