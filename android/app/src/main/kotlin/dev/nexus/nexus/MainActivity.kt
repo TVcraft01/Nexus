@@ -436,6 +436,13 @@ class MainActivity : FlutterActivity() {
                     } else {
                         result.error("NO_PATH", "No APK path provided", null)
                     }
+                } else if (call.method == "splitHeadless") {
+                    // Debug-only Model split lab runner: Dart checks kDebugMode
+                    // and reads these launch extras.
+                    result.success(mapOf(
+                        "role" to (intent?.getStringExtra("nexus_split_lab_role") ?: ""),
+                        "dir" to (intent?.getStringExtra("nexus_split_lab_dir") ?: "")
+                    ))
                 } else {
                     result.notImplemented()
                 }

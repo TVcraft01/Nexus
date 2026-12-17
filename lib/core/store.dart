@@ -145,6 +145,25 @@ class NexusStore {
 
   set irohReach(bool value) => _settings()['irohReach'] = value;
 
+  /// Whether the Model split lab is on. OFF on a fresh install: the lab is an
+  /// opt-in experiment and normal chat never routes through it.
+  bool get splitLabEnabled =>
+      ((_data['settings'] as Map<String, dynamic>?)?['splitLabEnabled']
+          as bool?) ??
+      false;
+
+  set splitLabEnabled(bool value) => _settings()['splitLabEnabled'] = value;
+
+  /// The last local gate verdict from the split lab, as JSON. Empty until a
+  /// lab run has recorded one. Nothing in normal chat reads it.
+  String get splitLabLastGate =>
+      ((_data['settings'] as Map<String, dynamic>?)?['splitLabLastGate']
+          as String?) ??
+      '';
+
+  set splitLabLastGate(String value) =>
+      _settings()['splitLabLastGate'] = value;
+
   /// Whether this device may pair with new devices. OFF on a fresh install:
   /// pairing is explicit and user-controlled — showing a QR / typing a code
   /// is consent, but nothing pairs silently and no inbound request is

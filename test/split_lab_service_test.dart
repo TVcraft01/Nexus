@@ -1,0 +1,672 @@
+// The split lab service over a fake iroh switchboard: paired devices, real
+// sealing, split ALPN on the same endpoint, permission guard and every
+// rejection path. Only the QUIC transport is faked; no native library needed.
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:nexus/core/crypto.dart' show deriveSplitKey;
+import 'package:nexus/core/device_permissions.dart';
+import 'package:nexus/core/identity.dart';
+import 'package:nexus/core/store.dart';
+import 'package:nexus/mesh/iroh_link.dart';
+import 'package:nexus/mesh/mesh_service.dart';
+import 'package:nexus/split/reference_model.dart';
+import 'package:nexus/split/split_lab_service.dart';
+import 'package:nexus/split/split_metrics.dart';
+import 'package:nexus/split/split_protocol.dart';
+
+/// In-memory byte pipe that reports a close to the far end too.
+class _Pipe implements IrohPipe {
+  final StreamController<List<int>> _in =
+      StreamController<List<int>>(sync: true);
+  _Pipe? _peer;
+  bool _closed = false;
+
+  @override
+  Future<void> write(List<int> bytes) async {
+    final _Pipe? peer = _peer;
+    if (_closed || peer == null || peer._closed || peer._in.isClosed) return;
+    peer._in.add(List<int>.of(bytes));
+  }
+
+  @override
+  Stream<List<int>> get incoming => _in.stream;
+
+  @override
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    final _Pipe? peer = _peer;
+    if (peer != null && !peer._closed) {
+      peer._closed = true;
+      if (!peer._in.isClosed) unawaited(peer._in.close());
+    }
+    // Do not wait for a listener: an unlistened controller's close future
+    // never completes, and the far side must see the close at once.
+    if (!_in.isClosed) unawaited(_in.close());
+  }
+
+  static (IrohPipe, IrohPipe) pair() {
+    final _Pipe a = _Pipe();
+    final _Pipe b = _Pipe();
+    a._peer = b;
+    b._peer = a;
+    return (a, b);
+  }
+}
+
+class _FakeNetwork {
+  final Map<String, _FakeEndpoint> byTicket = <String, _FakeEndpoint>{};
+  int binds = 0;
+  int dials = 0;
+
+  Future<IrohEndpoint> bind(List<int> secret) async {
+    binds++;
+    final String id = secret
+        .take(7)
+        .map((int b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+    final _FakeEndpoint endpoint = _FakeEndpoint(this, id);
+    byTicket[endpoint.ticket] = endpoint;
+    return endpoint;
+  }
+}
+
+class _FakeEndpoint implements IrohEndpoint {
+  _FakeEndpoint(this._net, this._id);
+
+  final _FakeNetwork _net;
+  final String _id;
+  final List<IrohInbound> _ready = <IrohInbound>[];
+  final List<Completer<IrohInbound?>> _waiters = <Completer<IrohInbound?>>[];
+  bool closed = false;
+
+  @override
+  String get ticket => 'ticket:$_id';
+
+  @override
+  String get shortCode => IrohTicket.shortCodeFor(_id);
+
+  @override
+  Future<IrohPipe> dial(String ticket) => dialAlpn(ticket, kNexusIrohAlpn);
+
+  @override
+  Future<IrohPipe> dialAlpn(String ticket, String alpn) async {
+    _net.dials++;
+    final _FakeEndpoint? target = _net.byTicket[ticket];
+    if (target == null || target.closed) {
+      throw const SocketException('no such endpoint');
+    }
+    final (IrohPipe mine, IrohPipe theirs) = _Pipe.pair();
+    target._deliver(IrohInbound(alpn, theirs));
+    return mine;
+  }
+
+  void _deliver(IrohInbound inbound) {
+    if (_waiters.isNotEmpty) {
+      _waiters.removeAt(0).complete(inbound);
+    } else {
+      _ready.add(inbound);
+    }
+  }
+
+  @override
+  Future<IrohInbound?> accept() {
+    if (_ready.isNotEmpty) {
+      return Future<IrohInbound?>.value(_ready.removeAt(0));
+    }
+    if (closed) return Future<IrohInbound?>.value(null);
+    final Completer<IrohInbound?> waiter = Completer<IrohInbound?>();
+    _waiters.add(waiter);
+    return waiter.future;
+  }
+
+  @override
+  Future<void> close() async {
+    closed = true;
+    for (final Completer<IrohInbound?> waiter in _waiters) {
+      if (!waiter.isCompleted) waiter.complete(null);
+    }
+    _waiters.clear();
+  }
+}
+
+/// A raw peer that speaks the sealed split protocol over an iroh pipe, so a
+/// test can send bad frames and read the stage's replies.
+class _RawPeer {
+  _RawPeer(this.pipe, this.key) {
+    _sub = pipe.incoming.listen(_onChunk, onDone: _onDone);
+  }
+
+  final IrohPipe pipe;
+  final List<int> key;
+  final SplitFrameDecoder _decoder = SplitFrameDecoder();
+  final List<SplitMessage> received = <SplitMessage>[];
+  final Completer<void> _closed = Completer<void>();
+  late final StreamSubscription<List<int>> _sub;
+  Future<void> _chain = Future<void>.value();
+  bool done = false;
+
+  Future<void> get closed => _closed.future;
+
+  void _onChunk(List<int> chunk) {
+    try {
+      _decoder.add(chunk);
+    } catch (_) {
+      return;
+    }
+    while (true) {
+      final Uint8List? body;
+      try {
+        body = _decoder.takeFrame();
+      } catch (_) {
+        return;
+      }
+      if (body == null) break;
+      _chain = _chain.then((_) async {
+        try {
+          final SplitMessage msg = await SplitWire.open(body!, key);
+          received.add(msg);
+        } catch (_) {
+          // Ignore unreadable frames in this test helper.
+        }
+      });
+    }
+  }
+
+  void _onDone() {
+    done = true;
+    if (!_closed.isCompleted) _closed.complete();
+  }
+
+  Future<void> send(SplitMessage message) async {
+    final Uint8List body = await SplitWire.seal(message, key);
+    await pipe.write(SplitWire.encodeFrameBody(body));
+  }
+
+  Future<void> sendRaw(List<int> bytes) async {
+    await pipe.write(bytes);
+  }
+
+  Future<SplitMessage> waitFor(
+    bool Function(SplitMessage message) test, {
+    Duration timeout = const Duration(seconds: 3),
+  }) async {
+    final Stopwatch watch = Stopwatch()..start();
+    while (watch.elapsed < timeout) {
+      await _chain;
+      for (final SplitMessage msg in received) {
+        if (test(msg)) return msg;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    fail('no matching message within $timeout; got ${received.map((m) => m.type.wireName).toList()}');
+  }
+
+  Future<void> cancel() => _sub.cancel();
+}
+
+Future<int> _freePort() async {
+  final ServerSocket probe = await ServerSocket.bind(
+    InternetAddress.loopbackIPv4,
+    0,
+  );
+  final int port = probe.port;
+  await probe.close();
+  return port;
+}
+
+class _Labs {
+  _Labs({
+    required this.net,
+    required this.linkPc,
+    required this.linkPhone,
+    required this.storePc,
+    required this.storePhone,
+    required this.meshPc,
+    required this.meshPhone,
+    required this.labPc,
+    required this.labPhone,
+    required this.tmp,
+  });
+
+  final _FakeNetwork net;
+  final IrohLink linkPc;
+  final IrohLink linkPhone;
+  final NexusStore storePc;
+  final NexusStore storePhone;
+  final MeshService meshPc;
+  final MeshService meshPhone;
+  final SplitLabService labPc;
+  final SplitLabService labPhone;
+  final Directory tmp;
+
+  Future<void> close() async {
+    labPc.dispose();
+    labPhone.dispose();
+    await meshPc.stop();
+    await meshPhone.stop();
+    linkPc.dispose();
+    linkPhone.dispose();
+    try {
+      await tmp.delete(recursive: true);
+    } catch (_) {}
+  }
+}
+
+Future<_Labs> _buildLabs({bool enabled = true, bool grant = true}) async {
+  final Directory tmp = await Directory.systemTemp.createTemp('nexus_split_lab');
+  final _FakeNetwork net = _FakeNetwork();
+  final IrohLink linkPc = IrohLink(net.bind);
+  final IrohLink linkPhone = IrohLink(net.bind);
+  await linkPc.start(await irohSecretForSeed(List<int>.filled(32, 31)));
+  await linkPhone.start(await irohSecretForSeed(List<int>.filled(32, 32)));
+
+  final int pcPort = await _freePort();
+  final int phonePort = await _freePort();
+  final NexusStore storePc = NexusStore(explicitPath: '${tmp.path}/pc.json')
+    ..port = pcPort;
+  final NexusStore storePhone =
+      NexusStore(explicitPath: '${tmp.path}/phone.json')..port = phonePort;
+  storePc.upsertPaired(<String, dynamic>{
+    'id': 'phone-1',
+    'name': 'Phone',
+    'platform': 'android',
+    'address': '127.0.0.1',
+    'addresses': <String>['127.0.0.1'],
+    'port': phonePort,
+    'pairingSecret': 'shared-secret',
+    'irohTicket': linkPhone.ticket,
+  });
+  storePhone.upsertPaired(<String, dynamic>{
+    'id': 'pc-1',
+    'name': 'PC',
+    'platform': 'linux',
+    'address': '127.0.0.1',
+    'addresses': <String>['127.0.0.1'],
+    'port': pcPort,
+    'pairingSecret': 'shared-secret',
+    'irohTicket': linkPc.ticket,
+  });
+  // Never implied by shareAiModel: grant it only when asked.
+  if (grant) storePc.grantPermission('phone-1', NexusPermission.runSplitModels);
+  await storePc.save();
+  await storePhone.save();
+
+  final MeshService meshPc = MeshService(
+    identity: DeviceInfo(id: 'pc-1', name: 'PC', platform: 'linux'),
+    store: storePc,
+    connectTimeout: const Duration(milliseconds: 200),
+    heartbeatInterval: const Duration(seconds: 10),
+  );
+  final MeshService meshPhone = MeshService(
+    identity: DeviceInfo(id: 'phone-1', name: 'Phone', platform: 'android'),
+    store: storePhone,
+    connectTimeout: const Duration(milliseconds: 200),
+    heartbeatInterval: const Duration(seconds: 10),
+  );
+  meshPc.attachIroh(linkPc);
+  meshPhone.attachIroh(linkPhone);
+  await meshPc.start();
+  await meshPhone.start();
+
+  final SplitLabService labPc = SplitLabService(mesh: meshPc, iroh: linkPc);
+  final SplitLabService labPhone =
+      SplitLabService(mesh: meshPhone, iroh: linkPhone);
+  if (enabled) {
+    await labPc.setEnabled(true);
+    await labPhone.setEnabled(true);
+  }
+  return _Labs(
+    net: net,
+    linkPc: linkPc,
+    linkPhone: linkPhone,
+    storePc: storePc,
+    storePhone: storePhone,
+    meshPc: meshPc,
+    meshPhone: meshPhone,
+    labPc: labPc,
+    labPhone: labPhone,
+    tmp: tmp,
+  );
+}
+
+Future<_RawPeer> _dialSplitRaw(
+  _Labs labs, {
+  required List<int> key,
+}) async {
+  final IrohPipe pipe = await labs.linkPhone.endpoint!.dialAlpn(
+    labs.linkPc.ticket,
+    kSplitAlpn,
+  );
+  return _RawPeer(pipe, key);
+}
+
+Future<List<int>> _pairKey() => deriveSplitKey(
+  pairingSecret: 'shared-secret',
+  myId: 'phone-1',
+  peerId: 'pc-1',
+);
+
+void main() {
+  test('store defaults the lab off', () async {
+    final Directory tmp = await Directory.systemTemp.createTemp('nexus_split_off');
+    final NexusStore store = NexusStore(explicitPath: '${tmp.path}/s.json');
+    expect(store.splitLabEnabled, isFalse);
+    expect(store.splitLabLastGate, isEmpty);
+    await tmp.delete(recursive: true);
+  });
+
+  test('full reference flow runs between two paired lab services', () async {
+    final _Labs labs = await _buildLabs();
+    try {
+      expect(labs.net.binds, 2, reason: 'one iroh endpoint per device, no second port');
+      expect(labs.linkPc.relaysDisabled, isTrue);
+      expect(labs.linkPhone.relaysDisabled, isTrue);
+      final SplitRunResult result = await labs.labPhone.runOnPeer('pc-1');
+      expect(result.ok, isTrue, reason: result.errorCode);
+      expect(result.tokens, isNotEmpty);
+      expect(result.tokens, result.oneDeviceTokens);
+      expect(result.matchedOneDevice, isTrue);
+      expect(result.metrics.runs, 1);
+      expect(result.metrics.failures, 0);
+      expect(result.metrics.bytesPerToken, greaterThan(0));
+      expect(labs.labPhone.lastGate, isNotNull);
+      expect(labs.storePhone.splitLabLastGate, isNotEmpty);
+
+      final PcReferenceResult pc = await labs.labPhone.runOnOneDevice();
+      expect(pc.tokens, result.tokens);
+      expect(labs.labPhone.lastPcMatched, isTrue);
+      expect(labs.net.binds, 2, reason: 'the lab never opens a second listener');
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('default off: no handler, no dial, disabled result', () async {
+    final _Labs labs = await _buildLabs(enabled: false);
+    try {
+      expect(labs.storePc.splitLabEnabled, isFalse);
+      expect(labs.storePhone.splitLabEnabled, isFalse);
+      expect(labs.linkPc.onSplitInbound, isNull);
+      expect(labs.linkPhone.onSplitInbound, isNull);
+      final SplitRunResult result = await labs.labPhone.runOnPeer('pc-1');
+      expect(result.ok, isFalse);
+      expect(result.errorCode, SplitErrorCode.disabled);
+      expect(result.failureAction, SplitFailureAction.fallbackToPhaseA);
+      expect(labs.net.dials, 0);
+
+      // A split dial while the serving lab is off is closed at the link.
+      final IrohPipe pipe = await labs.linkPhone.endpoint!.dialAlpn(
+        labs.linkPc.ticket,
+        kSplitAlpn,
+      );
+      final Completer<void> done = Completer<void>();
+      pipe.incoming.listen((_) {}, onDone: () {
+        if (!done.isCompleted) done.complete();
+      });
+      await done.future.timeout(const Duration(seconds: 2));
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('changing the switch installs and removes the split handler', () async {
+    final _Labs labs = await _buildLabs(enabled: false);
+    try {
+      await labs.labPc.setEnabled(true);
+      expect(labs.linkPc.onSplitInbound, isNotNull);
+      await labs.labPc.setEnabled(false);
+      expect(labs.linkPc.onSplitInbound, isNull);
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('shareAiModel alone does not satisfy the split permission', () async {
+    final _Labs labs = await _buildLabs(grant: false);
+    try {
+      labs.storePc.grantPermission('phone-1', NexusPermission.shareAiModel);
+      final SplitRunResult denied = await labs.labPhone.runOnPeer('pc-1');
+      expect(denied.ok, isFalse);
+      expect(denied.errorCode, SplitErrorCode.permissionRequired);
+      expect(denied.tokensBeforeFailure, 0);
+      expect(denied.failureAction, SplitFailureAction.fallbackToPhaseA);
+      expect(denied.metrics.fallbacks, 1);
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('granting the split permission lets the next run pass', () async {
+    final _Labs labs = await _buildLabs(grant: false);
+    try {
+      final SplitRunResult denied = await labs.labPhone.runOnPeer('pc-1');
+      expect(denied.errorCode, SplitErrorCode.permissionRequired);
+      labs.storePc.grantPermission('phone-1', NexusPermission.runSplitModels);
+      final SplitRunResult ok = await labs.labPhone.runOnPeer('pc-1');
+      expect(ok.ok, isTrue, reason: ok.errorCode);
+      expect(ok.matchedOneDevice, isTrue);
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('plaintext frames are refused and the link stays usable', () async {
+    final _Labs labs = await _buildLabs();
+    try {
+      final IrohPipe pipe = await labs.linkPhone.endpoint!.dialAlpn(
+        labs.linkPc.ticket,
+        kSplitAlpn,
+      );
+      final Completer<void> done = Completer<void>();
+      pipe.incoming.listen((_) {}, onDone: () {
+        if (!done.isCompleted) done.complete();
+      });
+      final Map<String, dynamic> plain = SplitMessage.prepare(
+        sessionId: newSplitSessionId(),
+        seq: 0,
+        modelHash: 'm',
+        tokenizerHash: 't',
+        layerCut: kRefLayerCut,
+        tensor: ReferenceModel.specTensor(),
+        maxTokens: 4,
+      ).toJson();
+      await pipe.write(
+        SplitWire.encodeFrameBody(Uint8List.fromList(utf8.encode(jsonEncode(plain)))),
+      );
+      await done.future.timeout(const Duration(seconds: 2));
+
+      final SplitRunResult ok = await labs.labPhone.runOnPeer('pc-1');
+      expect(ok.ok, isTrue, reason: ok.errorCode);
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('an unpaired device with the wrong key is refused', () async {
+    final _Labs labs = await _buildLabs();
+    try {
+      final _RawPeer raw = await _dialSplitRaw(
+        labs,
+        key: List<int>.filled(32, 99),
+      );
+      try {
+        await raw.send(
+          SplitMessage.health(
+            sessionId: newSplitSessionId(),
+            seq: 0,
+            nonce: 'x',
+          ),
+        );
+        await raw.closed.timeout(const Duration(seconds: 2));
+        expect(raw.received, isEmpty);
+      } finally {
+        await raw.cancel();
+      }
+      final SplitRunResult ok = await labs.labPhone.runOnPeer('pc-1');
+      expect(ok.ok, isTrue, reason: ok.errorCode);
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('an oversized frame closes the split connection', () async {
+    final _Labs labs = await _buildLabs();
+    try {
+      final _RawPeer raw = await _dialSplitRaw(labs, key: await _pairKey());
+      try {
+        final Uint8List header = Uint8List(4);
+        ByteData.sublistView(header).setUint32(0, kSplitMaxFrameBytes + 10);
+        await raw.sendRaw(header);
+        await raw.closed.timeout(const Duration(seconds: 2));
+      } finally {
+        await raw.cancel();
+      }
+      final SplitRunResult ok = await labs.labPhone.runOnPeer('pc-1');
+      expect(ok.ok, isTrue, reason: ok.errorCode);
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('model mismatch is refused before any tensor is sent', () async {
+    final _Labs labs = await _buildLabs();
+    try {
+      final ReferenceModel model = await ReferenceModel.load();
+      final _RawPeer raw = await _dialSplitRaw(labs, key: await _pairKey());
+      try {
+        final String session = newSplitSessionId();
+        await raw.send(
+          SplitMessage.prepare(
+            sessionId: session,
+            seq: 0,
+            modelHash: 'wrong-model',
+            tokenizerHash: model.tokenizerHash,
+            layerCut: kRefLayerCut,
+            tensor: ReferenceModel.specTensor(),
+            maxTokens: 4,
+          ),
+        );
+        final SplitMessage error = await raw.waitFor(
+          (m) => m.type == SplitMessageType.error && m.sessionId == session,
+        );
+        expect(error.code, SplitErrorCode.modelMismatch);
+      } finally {
+        await raw.cancel();
+        await raw.pipe.close();
+      }
+      final SplitRunResult ok = await labs.labPhone.runOnPeer('pc-1');
+      expect(ok.ok, isTrue, reason: ok.errorCode);
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('revoking the permission mid-session stops the next step', () async {
+    final _Labs labs = await _buildLabs();
+    try {
+      final ReferenceModel model = await ReferenceModel.load();
+      final _RawPeer raw = await _dialSplitRaw(labs, key: await _pairKey());
+      try {
+        final String session = newSplitSessionId();
+        await raw.send(
+          SplitMessage.prepare(
+            sessionId: session,
+            seq: 0,
+            modelHash: model.modelHash,
+            tokenizerHash: model.tokenizerHash,
+            layerCut: kRefLayerCut,
+            tensor: ReferenceModel.specTensor(),
+            maxTokens: 4,
+          ),
+        );
+        await raw.waitFor(
+          (m) => m.type == SplitMessageType.ready && m.sessionId == session,
+        );
+        await raw.send(
+          SplitMessage.prefill(
+            sessionId: session,
+            seq: 1,
+            tensor: SplitTensor(<int>[1, kRefDim], Float32List(kRefDim)),
+          ),
+        );
+        await raw.waitFor(
+          (m) => m.type == SplitMessageType.token && m.pos == 0,
+        );
+        labs.storePc.revokePermission('phone-1', NexusPermission.runSplitModels);
+        await raw.send(
+          SplitMessage.step(
+            sessionId: session,
+            seq: 2,
+            pos: 1,
+            tensor: SplitTensor(<int>[kRefDim], Float32List(kRefDim)),
+          ),
+        );
+        final SplitMessage error = await raw.waitFor(
+          (m) => m.type == SplitMessageType.error,
+        );
+        expect(error.code, SplitErrorCode.permissionRevoked);
+      } finally {
+        await raw.cancel();
+        await raw.pipe.close();
+      }
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('duplicate and reordered tensors are refused over the real wire', () async {
+    final _Labs labs = await _buildLabs();
+    try {
+      final ReferenceModel model = await ReferenceModel.load();
+      final _RawPeer raw = await _dialSplitRaw(labs, key: await _pairKey());
+      try {
+        final String session = newSplitSessionId();
+        await raw.send(
+          SplitMessage.prepare(
+            sessionId: session,
+            seq: 0,
+            modelHash: model.modelHash,
+            tokenizerHash: model.tokenizerHash,
+            layerCut: kRefLayerCut,
+            tensor: ReferenceModel.specTensor(),
+            maxTokens: 4,
+          ),
+        );
+        await raw.waitFor(
+          (m) => m.type == SplitMessageType.ready && m.sessionId == session,
+        );
+        await raw.send(
+          SplitMessage.prefill(
+            sessionId: session,
+            seq: 1,
+            tensor: SplitTensor(<int>[1, kRefDim], Float32List(kRefDim)),
+          ),
+        );
+        await raw.waitFor((m) => m.type == SplitMessageType.token);
+        expect(raw.received.where((m) => m.type == SplitMessageType.ready).length, 1);
+        await raw.send(
+          SplitMessage.step(
+            sessionId: session,
+            seq: 2,
+            pos: 2,
+            tensor: SplitTensor(<int>[kRefDim], Float32List(kRefDim)),
+          ),
+        );
+        final SplitMessage error = await raw.waitFor(
+          (m) => m.type == SplitMessageType.error,
+        );
+        expect(error.code, SplitErrorCode.reorderedFrame);
+      } finally {
+        await raw.cancel();
+        await raw.pipe.close();
+      }
+    } finally {
+      await labs.close();
+    }
+  });
+}

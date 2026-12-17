@@ -822,6 +822,11 @@ abstract class _MeshBase extends ChangeNotifier
 
   List<PairedDevice> get pairedDevices => _paired.values.toList();
 
+  /// Re-reads the paired rows from the store. Used after a caller writes a
+  /// pairing record directly (the headless Model split lab does this between
+  /// its two processes).
+  void reloadPairedDevices() => _loadPaired();
+
   /// Probed local and static platform capabilities for a device snapshot.
   @visibleForTesting
   Future<Set<String>> debugLocalCapabilities() => _localCapabilities();

@@ -63,6 +63,24 @@ Future<Uint8List> deriveSessionKey({
   return Uint8List.fromList(await key.extractBytes());
 }
 
+/// The per-pair key for the Model split lab. Domain-separated from the mesh
+/// session key and the control key, so a split frame can never be replayed as
+/// a channel frame or a control signature.
+Future<Uint8List> deriveSplitKey({
+  required String pairingSecret,
+  required String myId,
+  required String peerId,
+}) async {
+  final ids = [myId, peerId]..sort();
+  final hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
+  final key = await hkdf.deriveKey(
+    secretKey: SecretKey(_bytes(pairingSecret)),
+    nonce: _bytes(ids.join('|')),
+    info: _bytes('nexus/split/v1'),
+  );
+  return Uint8List.fromList(await key.extractBytes());
+}
+
 /// The per-pair key that signs control requests — a ping, a trackpad
 /// movement.
 ///
