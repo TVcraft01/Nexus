@@ -29,6 +29,7 @@ import '../mesh/bridge.dart';
 import '../mesh/iroh_link.dart';
 import '../mesh/mesh_service.dart';
 import '../mesh/offline_pairing.dart' show PairingIdentity;
+import '../split/split_lab_service.dart';
 import 'identity_seed_store.dart';
 import 'agent/agent_dashboard.dart';
 import 'agent/agent_records.dart' show AgentDefinition;
@@ -64,6 +65,7 @@ class AppServices {
     required this.identity,
     required this.mesh,
     this.iroh,
+    this.splitLab,
     this.agents,
     this.agentService,
     this.dashboard,
@@ -79,6 +81,10 @@ class AppServices {
   /// The anywhere link (iroh): null on a launch that never made one. It is the
   /// last route the mesh tries, never the first — see [MeshService.attachIroh].
   final IrohLink? iroh;
+
+  /// The Model split lab, default off. It shares the iroh endpoint with the
+  /// mesh on its own ALPN and is never used by normal chat.
+  final SplitLabService? splitLab;
 
   /// Agent definitions and the opt-in usage log, on this device's disk.
   final AgentStore? agents;
@@ -135,6 +141,7 @@ Future<AppServices> startAppServices({
   ToolRegistry? agentTools,
   bool? startAgentDashboard,
   bool? startBridge,
+  List<int>? irohSecret,
 }) async {
   final NexusStore store = NexusStore(
     explicitPath: dataDir == null
@@ -177,8 +184,9 @@ Future<AppServices> startAppServices({
   );
   mesh.attachIroh(iroh);
   if (iroh.enabled) {
-    await iroh.start(await irohSecretForThisDevice());
+    await iroh.start(irohSecret ?? await irohSecretForThisDevice());
   }
+  final SplitLabService splitLab = SplitLabService(mesh: mesh, iroh: iroh);
 
   // Agent definitions are data, so they are read before anything can run: a
   // launch that restored no agents would show an empty dashboard and quietly
@@ -334,6 +342,7 @@ Future<AppServices> startAppServices({
     identity: identity,
     mesh: mesh,
     iroh: iroh,
+    splitLab: splitLab,
     agents: agents,
     agentService: agentService,
     dashboard: dashboard,
@@ -392,6 +401,7 @@ Future<AgentOutcome> _nothingToRunYet(AgentDefinition agent) async =>
 /// Android foreground service and the listening socket on 51820 — and leaves
 /// the process able to start again.
 Future<void> stopAppServices(AppServices services) async {
+  services.splitLab?.dispose();
   services.iroh?.dispose();
   await services.bridge?.stop();
   await services.dashboard?.stop();

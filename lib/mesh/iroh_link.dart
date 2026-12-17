@@ -32,6 +32,8 @@ import 'package:cryptography/cryptography.dart' show Sha256;
 import 'package:flutter/foundation.dart' show ChangeNotifier, debugPrint;
 import 'package:iroh_flutter/iroh_flutter.dart' as iroh;
 
+import '../split/split_protocol.dart' show kSplitAlpn;
+
 
 /// The one ALPN this app speaks on iroh. A peer that speaks something else is
 /// refused by iroh itself, before a byte of ours is read.
@@ -70,9 +72,8 @@ String irohStatusSentence(IrohStatus status) {
     case IrohStatus.starting:
       return 'Starting the peer-to-peer link…';
     case IrohStatus.ready:
-      return 'On. End-to-end encrypted, and a direct link is tried first. A '
-          'relay only forwards bytes it cannot read, and only when a direct '
-          'link cannot be made.';
+      return 'On. Encrypted, direct on your local network. Relays and hosted '
+          'discovery are off.';
     case IrohStatus.unavailable:
       return 'This device could not start the peer-to-peer link, so paired '
           'devices can reach it only on your local network.';
@@ -89,6 +90,14 @@ abstract class IrohPipe {
   Future<void> close();
 }
 
+/// One accepted iroh connection: the agreed ALPN and its first stream.
+class IrohInbound {
+  const IrohInbound(this.alpn, this.pipe);
+
+  final String alpn;
+  final IrohPipe pipe;
+}
+
 /// The endpoint behind the link. A test replaces it with pipes that never
 /// touch the native library; the app uses [IrohFlutterEndpoint].
 abstract class IrohEndpoint {
@@ -102,8 +111,12 @@ abstract class IrohEndpoint {
 
   Future<IrohPipe> dial(String ticket);
 
+  /// Dials [ticket] on a named ALPN. The split lab uses its own ALPN on the
+  /// same endpoint, so it never opens a second listening port.
+  Future<IrohPipe> dialAlpn(String ticket, String alpn);
+
   /// The next peer that dialled us, or null once the endpoint is closed.
-  Future<IrohPipe?> accept();
+  Future<IrohInbound?> accept();
 
   Future<void> close();
 }
@@ -123,12 +136,17 @@ class IrohFlutterEndpoint implements IrohEndpoint {
   /// stored identity seed).
   static Future<IrohFlutterEndpoint> bind(List<int> secret) async {
     await iroh.Iroh.init();
-    final endpoint = await iroh.Endpoint.bind(
+    // Direct local only: no relays and no hosted DNS/pkarr discovery. The
+    // ticket still carries the endpoint's direct addresses, so a paired peer
+    // dials it on the LAN without asking any hosted service where it is.
+    final endpoint = await iroh.Endpoint.bindWithAddressLookup(
+      resolve: (iroh.EndpointId _) async => null,
       secretKey: iroh.SecretKey.fromBytes(secret),
-      alpns: <List<int>>[utf8.encode(kNexusIrohAlpn)],
-      // iroh's own production relays: used only when a direct link cannot be
-      // punched, and they forward bytes they cannot read.
-      relayMode: iroh.RelayMode.n0Default,
+      alpns: <List<int>>[
+        utf8.encode(kNexusIrohAlpn),
+        utf8.encode(kSplitAlpn),
+      ],
+      relayMode: iroh.RelayMode.disabled,
     );
     return IrohFlutterEndpoint._(endpoint);
   }
@@ -143,20 +161,26 @@ class IrohFlutterEndpoint implements IrohEndpoint {
   }
 
   @override
-  Future<IrohPipe> dial(String ticket) async {
+  Future<IrohPipe> dial(String ticket) => _dial(ticket, kNexusIrohAlpn);
+
+  @override
+  Future<IrohPipe> dialAlpn(String ticket, String alpn) => _dial(ticket, alpn);
+
+  Future<IrohPipe> _dial(String ticket, String alpn) async {
     final connection = await _endpoint.connect(
       IrohTicket.decode(ticket),
-      utf8.encode(kNexusIrohAlpn),
+      utf8.encode(alpn),
     );
     final (send, recv) = await connection.openBi();
     return _QuicPipe(send, recv);
   }
 
   @override
-  Future<IrohPipe?> accept() async {
+  Future<IrohInbound?> accept() async {
     if (_closed) return null;
     final connection = await _endpoint.accept();
     if (connection == null) return null;
+    final String alpn = utf8.decode(connection.alpn);
     // A connection that sends no stream is let go here, not waited on: the
     // loop that called this is the only one the link has, and a silent peer
     // must not be able to hold it. The throw is caught by `_acceptLoop`, which
@@ -173,7 +197,7 @@ class IrohFlutterEndpoint implements IrohEndpoint {
             );
           },
         );
-    return _QuicPipe(send, recv);
+    return IrohInbound(alpn, _QuicPipe(send, recv));
   }
 
   @override
@@ -328,6 +352,11 @@ class IrohLink extends ChangeNotifier {
   /// in, so the frames on it take the same path as a LAN connection.
   void Function(Socket socket)? onInbound;
 
+  /// Set by the split lab: called with the raw pipe for a connection that
+  /// asked for the split ALPN on this same endpoint. Null when the lab is off,
+  /// in which case such a connection is closed at once.
+  void Function(IrohPipe pipe)? onSplitInbound;
+
   /// The pipes and sockets this link owns, so a close is a close.
   final List<StreamSubscription<List<int>>> _pumps = <StreamSubscription<List<int>>>[];
   final List<Socket> _shims = <Socket>[];
@@ -421,13 +450,46 @@ class IrohLink extends ChangeNotifier {
     }
   }
 
+  /// Dial a paired peer on the split ALPN over this same endpoint. Returns
+  /// null when the lab is off, the link is not ready, or there is no direct
+  /// route in time. No relay and no hosted discovery is ever consulted.
+  Future<IrohPipe?> dialSplit(String peerTicket) async {
+    if (!enabled || _status != IrohStatus.ready) return null;
+    final IrohEndpoint? endpoint = _endpoint;
+    if (endpoint == null || peerTicket.isEmpty) return null;
+    try {
+      return await endpoint
+          .dialAlpn(peerTicket, kSplitAlpn)
+          .timeout(attachTimeout);
+    } on TimeoutException {
+      debugPrint('NEXUS iroh: no direct split route in time');
+      return null;
+    } catch (error) {
+      debugPrint('NEXUS iroh: split dial failed (${error.runtimeType})');
+      return null;
+    }
+  }
+
+  /// Whether this link refuses relays and hosted discovery. Constant true:
+  /// the endpoint is bound with RelayMode.disabled and a null address lookup.
+  bool get relaysDisabled => true;
+
   void _acceptLoop(IrohEndpoint endpoint) {
     unawaited(() async {
       while (enabled && identical(_endpoint, endpoint)) {
         try {
-          final IrohPipe? pipe = await endpoint.accept();
-          if (pipe == null) return;
-          final Socket socket = await _attach(pipe);
+          final IrohInbound? inbound = await endpoint.accept();
+          if (inbound == null) return;
+          if (inbound.alpn == kSplitAlpn) {
+            final void Function(IrohPipe)? handler = onSplitInbound;
+            if (handler == null) {
+              await inbound.pipe.close();
+            } else {
+              handler(inbound.pipe);
+            }
+            continue;
+          }
+          final Socket socket = await _attach(inbound.pipe);
           onInbound?.call(socket);
         } catch (error) {
           debugPrint('NEXUS iroh: inbound failed ($error)');

@@ -173,7 +173,12 @@ import 'mesh/file_transfer_service.dart'
         ReceivedFile,
         kFileTransferPort;
 import 'mesh/chat_sync_bridge.dart';
-import 'mesh/iroh_link.dart' show IrohLink;
+import 'mesh/iroh_link.dart' show IrohLink, IrohStatus;
+import 'mesh/mesh_service.dart' as mesh_svc show PairedDevice;
+import 'split/reference_model.dart';
+import 'split/split_lab_service.dart';
+import 'split/split_headless.dart';
+import 'split/split_metrics.dart';
 import 'mesh/mesh_lifecycle.dart' show MeshLifecycleObserver;
 import 'mesh/mesh_service.dart'
     show
@@ -216,6 +221,7 @@ part 'ui/live_mode_page.dart';
 part 'ui/model_gallery_page.dart';
 part 'ui/permissions_page.dart';
 part 'ui/settings_tab.dart';
+part 'ui/split_lab_page.dart';
 
 // ---------------------------------------------------------------------------
 // Tokens
@@ -1011,6 +1017,17 @@ void main() async {
   // user's eyes. Both reads are one file, and the model's is still not awaited
   // by the brain — see `OnDeviceAiService._warmChoice`.
   WidgetsFlutterBinding.ensureInitialized();
+  // The hidden Model split lab runner: debug-only on Android via ADB intent
+  // extras, environment-driven on Linux for the two-process lab test. Normal
+  // launches never take this branch.
+  final String? splitRole = await splitHeadlessRequest();
+  if (splitRole != null) {
+    final int code = await runSplitLabHeadless(
+      role: splitRole,
+      dir: Platform.environment['NEXUS_SPLIT_LAB_DIR'] ?? '',
+    );
+    exit(code);
+  }
   // The lines the app already writes to `debugPrint` are also kept in memory,
   // where the hidden Developer Logs tab can show them.
   LogService.install();

@@ -1,7 +1,9 @@
 # Nexus model split — phase B design
 
-Status: **design only, not built**. Phase A (task routing) is implemented in
-this build. Phase B is a research step, not a promised feature.
+Status: **first opt-in lab built** (the "Model split lab" screen, default off).
+Phase A (task routing) is unchanged and is still the only chat path. The full
+design below is the phase B target; the built lab is the small first version
+described at the end under "First version: Model split lab".
 
 ## What phase A does
 
@@ -191,14 +193,105 @@ order:
    with a half sentence. Otherwise keep phase A: one device answers, the reply
    comes back with a label, and the mesh stays simple.
 
+## First version: Model split lab
+
+A default-off screen under Settings → AI opens the lab. Normal chat, the fast
+path and Phase A never route through it; a guard test scans the hot files and
+also checks that `fastPathAction` and `fastPathReply` stay local.
+
+- **One boundary.** The phone is coordinator: it tokenizes the prompt, runs the
+  embedding and the first layers, and owns the final text. The PC is the last
+  stage: it runs the remaining layers, the output projection and sampling, and
+  returns one token at a time, never full logits.
+- **Reference model.** A tiny deterministic model (24-word vocabulary, hidden
+  size 16, 2 prefix + 2 suffix layers, float32) is split across the two sides.
+  The split result is compared with the one-device result. It proves messages,
+  encryption, permissions, ordering, timeouts and failure paths over the real
+  link; it does not answer chat.
+- **Messages.** Versioned JSON frames, sealed with a per-pair HKDF key
+  (`nexus/split/v1`) inside length-prefixed frames capped at 64 KiB:
+  `split.prepare`, `split.ready`, `split.prefill`, `split.step`, `split.token`,
+  `split.abort`, `split.error`, `split.health`. Every message carries the
+  random session id and a strict sequence number; tensors carry shape, type
+  (`f32` only) and strict token position. A session pins model hash, tokenizer
+  hash and layer cut.
+- **State machines.** Pure-Dart coordinator and stage: one request in flight,
+  hard deadlines (health 2 s, prepare 5 s, prefill 8 s, step 5 s, idle 20 s),
+  size caps, duplicate/late/reordered frame rejection, and no retry that can
+  send a step twice.
+- **Permission.** New per-device permission `Help run split AI models`
+  (`runSplitModels`). It is not implied by `Share this device's AI model`. The
+  serving device checks it before `split.prepare` and again before each step,
+  so revoking it mid-session stops the next step.
+- **Direct iroh only.** Split traffic uses its own ALPN `nexus/split/1` on the
+  **same** iroh endpoint as the mesh — no second listening port. The endpoint
+  is bound with `RelayMode.disabled` and a null address lookup, so iroh relays
+  and hosted discovery are off. Before this change the iroh code on this branch
+  used `RelayMode.n0Default`, which left relays on; the lab commit turned them
+  off and the Settings sentence now says so. `IrohLink.relaysDisabled` is
+  `true` and is checked before a dial.
+- **Failures.** No mid-answer reconnect. A failure before the first token falls
+  back to Phase A; a failure after the first token stops and offers
+  "Try on the PC". The lab screen shows the last failure code and that action.
+- **Measurements.** Local numeric only: prepare time, prefill time, time between
+  tokens, RTT and jitter, bytes per token, aborts, fallbacks, PC offers, runs.
+  No prompt text, token text or tensor values are logged.
+- **Gate before real chat.** `evaluateSplitGate` promotes only when the split
+  fits while the PC alone cannot, or the full answer is at least 20% faster
+  than the PC-only baseline with a failure rate at or below 5%. Otherwise it
+  keeps Phase A and records the reason in `store.splitLabLastGate`.
+
+### Tests and runners
+
+- `test/split_protocol_test.dart`: message round-trips, f32 only, tensor caps,
+  bad version/type/session, sealed envelope, plaintext refusal, wrong key,
+  oversized frames, split/partial frames.
+- `test/split_reference_model_test.dart`: stable hashes, tokenizer, split result
+  equals one-device result.
+- `test/split_state_machine_test.dart`: full reference flow, health, missing
+  and revoked permission, model/tokenizer/layer-cut/spec mismatch, duplicate,
+  late and reordered frames, timeout before and after the first token,
+  disconnect before and after the first token, idle stage timeout, late frame
+  for an old session.
+- `test/split_metrics_test.dart`: failure policy, summary contains numbers only,
+  every gate rule.
+- `test/split_guard_test.dart`: hot files have no split hook; fast path stays
+  local and synchronous.
+- `test/split_lab_service_test.dart`: two lab services over a fake iroh
+  switchboard — default off, full flow, missing permission (`shareAiModel`
+  alone is not enough), grant, plaintext, unpaired wrong key, oversized frame,
+  model mismatch, revocation mid-session, reordered tensor, one endpoint each.
+- `test/split_lab_page_test.dart`: the screen is default off; flipping the
+  switch opts in and saves.
+- Real iroh: `test/iroh_real_link_test.dart` loads the native library and
+  moves bytes both ways.
+- Two-process Linux: `tool/split_lab_e2e.sh` starts two real app processes
+  (`NEXUS_SPLIT_LAB_ROLE=stage|coord`, shared temporary `NEXUS_SPLIT_LAB_DIR`),
+  writes each endpoint's ticket to the temp folder, pairs the two lab stores
+  over the real iroh endpoint and runs the reference split across processes.
+  Result on this PC: `ok=true`, `matched=true`, 6 tokens, prepare 12 ms,
+  prefill 4 ms, token intervals 3 ms, RTT 3–4 ms, jitter 0 ms, 866.7 bytes per
+  token, 0 aborts/fallbacks, one-device result identical; the gate keeps
+  Phase A because the PC-only baseline was 0 ms and the split took 31 ms.
+- Phone headless runner: debug-only. `MainActivity` returns intent extras
+  `nexus_split_lab_role` / `nexus_split_lab_dir` through a method channel, and
+  Dart ignores them unless `kDebugMode` is true. The phone uses its real store,
+  lab switch and paired devices; it prints counts and error codes only. If the
+  runner is blocked while the phone is locked, unlock the phone once, keep
+  Nexus open and on the charger, and keep the PC reachable with the lab switch
+  on both devices and "Help run split AI models" granted on the PC.
+
 ## Honest status
 
-- Phase A is implemented and testable on the phone and PC.
-- Phase B is **not implemented**. No layer-splitting code, tensor frames or
-  stage runtime exist in this build.
-- The numbers above are estimates from tensor shapes, not measurements from a
-  Nexus prototype. They must be replaced by real measurements before any
-  performance claim is made.
-- The likely outcome on Wi-Fi is that pipeline splitting helps only for models
-  too large for one device and only on a stable, low-jitter link. For everyday
-  chat, phase A's whole-question routing is simpler, faster and easier to trust.
+- Phase A is implemented and testable on the phone and PC, unchanged.
+- The first phase B lab is built and default off. It uses a tiny reference
+  model; it does not split a real GGUF model and does not answer chat.
+- iroh now runs direct-local only on both mesh and split ALPNs: relays and
+  hosted discovery are disabled, and the Settings status sentence says so.
+- Reference-model measurements above come from the two-process Linux run. The
+  tensor-shape estimates earlier in this document are not measurements; replace
+  them only with real runs on the target phone and PC.
+- The likely outcome on Wi-Fi is still that pipeline splitting helps only for
+  models too large for one device and only on a stable, low-jitter link. For
+  everyday chat, phase A's whole-question routing is simpler, faster and easier
+  to trust.

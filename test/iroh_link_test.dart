@@ -10,6 +10,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus/core/brain.dart';
+import 'package:nexus/core/device_permissions.dart';
 import 'package:nexus/core/identity.dart';
 import 'package:nexus/core/store.dart';
 import 'package:nexus/mesh/iroh_link.dart';
@@ -74,8 +75,8 @@ class _FakeEndpoint implements IrohEndpoint {
 
   final _FakeNetwork _net;
   final String _id;
-  final List<IrohPipe> _ready = <IrohPipe>[];
-  final List<Completer<IrohPipe?>> _waiters = <Completer<IrohPipe?>>[];
+  final List<IrohInbound> _ready = <IrohInbound>[];
+  final List<Completer<IrohInbound?>> _waiters = <Completer<IrohInbound?>>[];
   bool closed = false;
 
   /// How many upcoming accepts fail with a [TimeoutException], the way the real
@@ -89,36 +90,39 @@ class _FakeEndpoint implements IrohEndpoint {
   String get shortCode => IrohTicket.shortCodeFor(_id);
 
   @override
-  Future<IrohPipe> dial(String ticket) async {
+  Future<IrohPipe> dial(String ticket) => dialAlpn(ticket, kNexusIrohAlpn);
+
+  @override
+  Future<IrohPipe> dialAlpn(String ticket, String alpn) async {
     _net.dials++;
     final _FakeEndpoint? target = _net.byTicket[ticket];
     if (target == null || target.closed) {
       throw const SocketException('no such endpoint');
     }
     final (IrohPipe mine, IrohPipe theirs) = _Pipe.pair();
-    target._deliver(theirs);
+    target._deliver(IrohInbound(alpn, theirs));
     return mine;
   }
 
-  void _deliver(IrohPipe pipe) {
+  void _deliver(IrohInbound inbound) {
     if (_waiters.isNotEmpty) {
-      _waiters.removeAt(0).complete(pipe);
+      _waiters.removeAt(0).complete(inbound);
     } else {
-      _ready.add(pipe);
+      _ready.add(inbound);
     }
   }
 
   @override
-  Future<IrohPipe?> accept() {
+  Future<IrohInbound?> accept() {
     if (stallNext > 0) {
       stallNext--;
-      return Future<IrohPipe?>.error(
+      return Future<IrohInbound?>.error(
         TimeoutException('no stream from an accepted peer'),
       );
     }
-    if (_ready.isNotEmpty) return Future<IrohPipe?>.value(_ready.removeAt(0));
-    if (closed) return Future<IrohPipe?>.value(null);
-    final Completer<IrohPipe?> waiter = Completer<IrohPipe?>();
+    if (_ready.isNotEmpty) return Future<IrohInbound?>.value(_ready.removeAt(0));
+    if (closed) return Future<IrohInbound?>.value(null);
+    final Completer<IrohInbound?> waiter = Completer<IrohInbound?>();
     _waiters.add(waiter);
     return waiter.future;
   }
@@ -126,7 +130,7 @@ class _FakeEndpoint implements IrohEndpoint {
   @override
   Future<void> close() async {
     closed = true;
-    for (final Completer<IrohPipe?> waiter in _waiters) {
+    for (final Completer<IrohInbound?> waiter in _waiters) {
       if (!waiter.isCompleted) waiter.complete(null);
     }
     _waiters.clear();
@@ -386,6 +390,7 @@ void main() {
         'pairingSecret': 'shared-secret',
         if (useIroh) 'irohTicket': linkA.ticket,
       });
+      storeA.grantPermission('device-b', NexusPermission.shareAiModel);
       await storeA.save();
       await storeB.save();
 

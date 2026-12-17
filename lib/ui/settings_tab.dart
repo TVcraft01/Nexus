@@ -877,6 +877,28 @@ class _SettingsTabState extends State<SettingsTab> {
               ),
             ),
           ],
+          // Default-off lab: an opt-in experiment with its own switch on the
+          // page. Normal chat, the fast path and Phase A never use it.
+          if (widget.mesh != null && widget.services?.splitLab != null) ...<Widget>[
+            const NexusSectionLabel('Model split lab'),
+            NexusRow(
+              key: kNexusSplitLabRow,
+              title: kSplitLabTitle,
+              subtitle: widget.services!.splitLab!.enabled
+                  ? 'On — opt-in test of split AI across your devices'
+                  : 'Off — opt-in test; normal chat stays on Phase A',
+              leading: const NexusIconTile(Icons.science_outlined),
+              trailing: const NexusChevron(),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (BuildContext routeContext) => SplitLabPage(
+                    mesh: widget.mesh!,
+                    lab: widget.services!.splitLab!,
+                  ),
+                ),
+              ),
+            ),
+          ],
           // The one piece of the system turn the user owns. It is not a chat
           // message and it is not memory: a name or a language asked for here
           // applies to every answer, including the first one after a restart.
