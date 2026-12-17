@@ -276,10 +276,21 @@ also checks that `fastPathAction` and `fastPathReply` stay local.
 - Phone headless runner: debug-only. `MainActivity` returns intent extras
   `nexus_split_lab_role` / `nexus_split_lab_dir` through a method channel, and
   Dart ignores them unless `kDebugMode` is true. The phone uses its real store,
-  lab switch and paired devices; it prints counts and error codes only. If the
-  runner is blocked while the phone is locked, unlock the phone once, keep
-  Nexus open and on the charger, and keep the PC reachable with the lab switch
-  on both devices and "Help run split AI models" granted on the PC.
+  lab switch and paired devices; it prints counts and error codes only.
+- Phone test on this Samsung A25 (Android 16): a debug APK was signed with the
+  release key so `adb install -r` kept the app data, then installed over the
+  release app. With the screen off and the phone dozing, `am start` with
+  `--es nexus_split_lab_role coord` started the runner. Android did not block
+  the start. The runner printed `SPLIT_HEADLESS phone labEnabled=false
+  iroh=ready` and `blocked: Model split lab is off on this phone`, because the
+  lab switch is default off and was never turned on for this install. It did
+  not reach pairing or the split. The release APK was then reinstalled with
+  `adb install -r`, and the data was kept (first install time unchanged).
+- To run the phone side for real: turn on the Model split lab switch in
+  Settings on the phone and on the PC, pair the PC over direct iroh (Reach this
+  device from anywhere), and grant "Help run split AI models" on the PC. If
+  Android later blocks a start while the phone is locked, unlock the phone
+  once, keep Nexus open and on the charger, and keep the PC reachable.
 
 ## Honest status
 

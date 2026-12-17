@@ -40,7 +40,8 @@ val noReleaseKey =
 android {
     namespace = "dev.nexus.nexus"
     compileSdk = flutter.compileSdkVersion
-    ndkVersion = flutter.ndkVersion
+    // iroh_flutter builds its Rust crate with NDK 29 for 16 KB page alignment.
+    ndkVersion = "29.0.14206865"
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
