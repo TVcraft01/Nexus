@@ -23,6 +23,7 @@ import 'package:nexus/core/device_actions.dart';
 import 'package:nexus/core/device_capabilities.dart';
 import 'package:nexus/core/fast_path.dart' show kNoWeatherText;
 import 'package:nexus/core/file_link.dart';
+import 'package:nexus/core/huggingface_catalog.dart';
 import 'package:nexus/core/llm.dart';
 import 'package:nexus/core/local_ai_service.dart';
 import 'package:nexus/core/local_library.dart';
@@ -30,6 +31,7 @@ import 'package:nexus/core/log_service.dart';
 import 'package:nexus/core/memory_service.dart';
 import 'package:nexus/core/mic_access.dart';
 import 'package:nexus/core/model_capabilities.dart';
+import 'package:nexus/core/model_gallery_state.dart';
 import 'package:nexus/core/ollama_service.dart';
 import 'package:nexus/core/on_device_ai_service.dart';
 import 'package:nexus/core/on_device_model.dart';
@@ -1076,11 +1078,52 @@ void main() {
     await tester.pump();
     await tester.pump();
     await tester.scrollUntilVisible(
-      find.text('AI status'),
+      find.byKey(kNexusModelGalleryRow),
       200,
       scrollable: find.byType(Scrollable).first,
     );
     await tester.pump();
+  }
+
+  /// The model gallery on its own, with a fixed catalog and a temp folder, so
+  /// the download, use and delete rows can be walked without a socket or a
+  /// real model file.
+  Future<void> pumpGallery(
+    WidgetTester tester,
+    OnDeviceAiService onDevice, {
+    VlmVisionService? vision,
+    int? ramBytes = 8 * 1024 * 1024 * 1024,
+    bool visionSupported = true,
+  }) async {
+    tester.view.physicalSize = const Size(1170, 2532);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    final Directory visionDir = Directory.systemTemp.createTempSync(
+      'nexus_gallery_vision',
+    );
+    addTearDown(() {
+      if (visionDir.existsSync()) visionDir.deleteSync(recursive: true);
+    });
+    final VlmVisionService eyes =
+        vision ??
+        VlmVisionService.test(
+          filesFor: (VisionModelPair pair) =>
+              VisionModelFiles(pair, directory: () async => visionDir),
+        );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: NexusTheme.light(),
+        home: ModelGalleryPage(
+          onDevice: onDevice,
+          vision: eyes,
+          ramProbe: () async => ramBytes,
+          pcPeers: const <PairedDevice>[],
+          catalogLoader: () async => HuggingFaceCatalog.saved(),
+          visionSupportedOverride: visionSupported,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
   }
 
   testWidgets('the Brain section reports the model on this device', (
@@ -1098,51 +1141,20 @@ void main() {
 
     await pumpBrainSettings(tester, onDevice);
 
-    // The phone has the model: the status says so, and the row that frees the
-    // space is there instead of a download button.
-    expect(find.text('Qwen 2.5 0.5B — ready'), findsOneWidget);
-    expect(find.text('Delete model'), findsOneWidget);
-    expect(find.text('Download model'), findsNothing);
-
-    // The title is the danger colour, so the row is recognisable as destructive
-    // before it is read.
-    final Text title = tester.widget<Text>(find.text('Delete model'));
-    expect(title.style?.color, NexusUiColors.light.danger);
+    // The phone has the model: the AI section names it and its size, and the
+    // one way to manage models is the gallery button.
     expect(
-      NexusUiColors.light.danger,
-      isNot(NexusUiColors.light.textStrong),
-      reason: 'a destructive row must not look like every other row',
+      find.text(
+        '${OnDeviceModelChoice.qwen.label} — '
+        '${OnDeviceModelChoice.qwen.megabytes} MB',
+      ),
+      findsOneWidget,
     );
-
-    // It asks first, and it says what the megabytes cost: a model that goes away
-    // takes offline answers with it.
-    await tester.tap(find.text('Delete model'));
-    await tester.pumpAndSettle();
-    expect(find.text(kNexusDeleteModelTitle), findsOneWidget);
-    expect(find.textContaining('free up 1 MB'), findsOneWidget);
-    expect(find.textContaining('not be able to chat offline'), findsOneWidget);
-
-    // Backing out leaves the file alone — the default answer to "are you sure"
-    // has to be no.
-    await tester.tap(find.text('Cancel'));
-    await tester.pumpAndSettle();
-    expect(File('${dir.path}/$kOnDeviceModelFileName').existsSync(), isTrue);
-    expect(find.text('Qwen 2.5 0.5B — ready'), findsOneWidget);
-
-    // Confirming does it.
-    await tester.tap(find.text('Delete model'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(kNexusConfirmAction));
-    await tester.pump();
-    await tester.pump();
-
-    // The file is gone, and the row that asked for it is gone with it: the
-    // next question falls back to the PC, which with no PC on this network is
-    // exactly what the status reports.
-    expect(File('${dir.path}/$kOnDeviceModelFileName').existsSync(), isFalse);
-    expect(find.text('Qwen 2.5 0.5B — ready'), findsNothing);
-    expect(find.text('No model installed'), findsOneWidget);
-    expect(find.text('Download model'), findsOneWidget);
+    expect(find.text('Current chat model'), findsOneWidget);
+    expect(find.byKey(kNexusModelGalleryRow), findsOneWidget);
+    expect(find.text(kModelGalleryTitle), findsOneWidget);
+    expect(find.text('Delete model'), findsNothing);
+    expect(find.text('Download model'), findsNothing);
   });
 
   testWidgets('the download row shows real progress, then the model arrives', (
@@ -1159,33 +1171,45 @@ void main() {
       ),
     );
 
-    await pumpBrainSettings(tester, onDevice);
-    await tester.tap(find.text('Download model'));
+    await pumpGallery(tester, onDevice);
+    final Finder download = find.byKey(
+      const ValueKey<String>('download-qwen2.5-0.5b'),
+    );
+    await tester.scrollUntilVisible(
+      download,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.tap(download);
     await tester.pump();
+    await tester.pump(const Duration(milliseconds: 10));
 
     // Mid-download: the bar is on screen and a quarter full, which is the one
     // thing a 470 MB wait has to show the user.
-    expect(find.byKey(kNexusBrainProgress), findsOneWidget);
     expect(
-      tester
-          .widget<FractionallySizedBox>(find.byKey(kNexusBrainProgress))
-          .widthFactor,
-      closeTo(0.25, 0.001),
+      find.byKey(const ValueKey<String>('model-progress-qwen2.5-0.5b')),
+      findsOneWidget,
     );
     expect(
-      find.text('25% of ${kPhoneModel.megabytes} MB — keep Nexus open'),
+      find.text(
+        '25% of ${OnDeviceModelChoice.qwen.megabytes} MB — keep Nexus open',
+      ),
       findsOneWidget,
     );
 
     await tester.pumpAndSettle();
 
-    // Done: the file is there, the bar is gone, and the rows are the ones a
-    // device that owns its model shows.
+    // Done: the file is there, the bar is gone, and the row says Downloaded.
     expect(File('${dir.path}/$kOnDeviceModelFileName').existsSync(), isTrue);
-    expect(find.byKey(kNexusBrainProgress), findsNothing);
-    expect(find.text('Qwen 2.5 0.5B — ready'), findsOneWidget);
-    expect(find.text('Delete model'), findsOneWidget);
-    expect(find.text('Download model'), findsNothing);
+    expect(
+      find.byKey(const ValueKey<String>('model-progress-qwen2.5-0.5b')),
+      findsNothing,
+    );
+    expect(find.text('Downloaded · in use'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey<String>('delete-qwen2.5-0.5b')),
+      findsOneWidget,
+    );
   });
 
   testWidgets(
@@ -1196,37 +1220,38 @@ void main() {
         if (dir.existsSync()) dir.deleteSync(recursive: true);
       });
       File('${dir.path}/$kOnDeviceModelFileName').writeAsBytesSync(<int>[7]);
+      File('${dir.path}/${OnDeviceModelChoice.llama.fileName}')
+          .writeAsBytesSync(<int>[7]);
       final OnDeviceAiService onDevice = OnDeviceAiService(
         model: OnDeviceModel(directory: () async => dir),
       );
 
-      await pumpBrainSettings(tester, onDevice);
+      await pumpGallery(tester, onDevice);
 
       // Both choices are listed, by the names the task names them.
       expect(find.text('Qwen 2.5 0.5B'), findsOneWidget);
       expect(find.text('Llama 3.2 1B'), findsOneWidget);
       expect(modelChoice.choice, OnDeviceModelChoice.qwen);
+      expect(find.text('Downloaded · in use'), findsOneWidget);
 
-      // The 1B is not downloaded, but it can still be chosen: selecting it is a
-      // decision, and the Download row below is how it is honoured.
-      await tester.tap(find.text('Llama 3.2 1B'));
-      await tester.pumpAndSettle();
-
-      expect(modelChoice.choice, OnDeviceModelChoice.llama);
+      // The 1B is downloaded too; choosing it moves the in-use mark.
+      final Finder useLlama = find.byKey(
+        const ValueKey<String>('use-llama-3.2-1b'),
+      );
       await tester.scrollUntilVisible(
-        find.text('Download model'),
+        useLlama,
         200,
         scrollable: find.byType(Scrollable).first,
       );
+      await tester.tap(useLlama);
+      await tester.pumpAndSettle();
+
+      expect(modelChoice.choice, OnDeviceModelChoice.llama);
+      expect(find.text('Downloaded · in use'), findsOneWidget);
       expect(
-        find.textContaining('Llama 3.2 1B — ${kLlamaModel.megabytes} MB'),
+        find.byKey(const ValueKey<String>('use-qwen2.5-0.5b')),
         findsOneWidget,
-        reason: 'the download row is about the model that is selected',
-      );
-      expect(
-        find.text('Delete model'),
-        findsNothing,
-        reason: 'the selected model is not on this device',
+        reason: 'the other downloaded model can be chosen back',
       );
     },
   );
@@ -1256,9 +1281,12 @@ void main() {
       ),
     );
 
-    await pumpBrainSettings(tester, onDevice, vision: vision);
+    await pumpGallery(tester, onDevice, vision: vision);
+    final Finder download = find.byKey(
+      const ValueKey<String>('download-smolvlm-500m'),
+    );
     await tester.scrollUntilVisible(
-      find.text(kVisionSmallLabel),
+      download,
       200,
       scrollable: find.byType(Scrollable).first,
     );
@@ -1266,9 +1294,12 @@ void main() {
     // Nothing downloaded: the row itself is the download, and it says so.
     expect(find.text(kVisionSmallLabel), findsOneWidget);
     expect(find.text(kVisionLargeLabel), findsOneWidget);
-    expect(find.text('Delete SmolVLM 500M'), findsNothing);
+    expect(
+      find.byKey(const ValueKey<String>('delete-smolvlm-500m')),
+      findsNothing,
+    );
 
-    await tester.tap(find.text(kVisionSmallLabel));
+    await tester.tap(download);
     await tester.pumpAndSettle();
 
     // Both halves, in order: the weights then the projector.
@@ -1281,18 +1312,25 @@ void main() {
       File('${dir.path}/${kVisionSmall.projectorFileName}').existsSync(),
       isTrue,
     );
-    expect(find.text('Delete SmolVLM 500M'), findsOneWidget);
+    final Finder delete = find.byKey(
+      const ValueKey<String>('delete-smolvlm-500m'),
+    );
+    await tester.scrollUntilVisible(
+      delete,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(delete, findsOneWidget);
     expect(
-      find.text('Delete Moondream2 1.8B'),
+      find.byKey(const ValueKey<String>('delete-moondream2-1.8b')),
       findsNothing,
       reason: 'only the downloaded model has something to delete',
     );
 
-    await tester.tap(find.text('Delete SmolVLM 500M'));
+    await tester.tap(delete);
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(kNexusConfirmAction));
-    await tester.pump();
-    await tester.pump();
+    await tester.pumpAndSettle();
 
     expect(
       File('${dir.path}/${kVisionSmall.weightsFileName}').existsSync(),
@@ -1302,7 +1340,10 @@ void main() {
       File('${dir.path}/${kVisionSmall.projectorFileName}').existsSync(),
       isFalse,
     );
-    expect(find.text('Delete SmolVLM 500M'), findsNothing);
+    expect(
+      find.byKey(const ValueKey<String>('delete-smolvlm-500m')),
+      findsNothing,
+    );
   });
 
   testWidgets('the download fetches the selected model under its own name', (
@@ -1320,13 +1361,16 @@ void main() {
     );
     await modelChoice.select(OnDeviceModelChoice.llama);
 
-    await pumpBrainSettings(tester, onDevice);
+    await pumpGallery(tester, onDevice);
+    final Finder download = find.byKey(
+      const ValueKey<String>('download-llama-3.2-1b'),
+    );
     await tester.scrollUntilVisible(
-      find.text('Download model'),
+      download,
       200,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.tap(find.text('Download model'));
+    await tester.tap(download);
     await tester.pumpAndSettle();
 
     expect(
@@ -1338,7 +1382,10 @@ void main() {
       isFalse,
       reason: 'the small model was never downloaded',
     );
-    expect(find.text('Delete model'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey<String>('delete-llama-3.2-1b')),
+      findsOneWidget,
+    );
   });
 
   testWidgets('Delete removes the selected model and leaves the other one', (
@@ -1358,17 +1405,19 @@ void main() {
     );
     await modelChoice.select(OnDeviceModelChoice.llama);
 
-    await pumpBrainSettings(tester, onDevice);
+    await pumpGallery(tester, onDevice);
+    final Finder delete = find.byKey(
+      const ValueKey<String>('delete-llama-3.2-1b'),
+    );
     await tester.scrollUntilVisible(
-      find.text('Delete model'),
+      delete,
       200,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.tap(find.text('Delete model'));
+    await tester.tap(delete);
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(kNexusConfirmAction));
-    await tester.pump();
-    await tester.pump();
+    await tester.pumpAndSettle();
 
     expect(
       File('${dir.path}/${OnDeviceModelChoice.llama.fileName}').existsSync(),
@@ -1380,7 +1429,11 @@ void main() {
       isTrue,
       reason: 'the other model is not the user\'s answer to this question',
     );
-    expect(modelChoice.choice, OnDeviceModelChoice.llama);
+    expect(
+      modelChoice.choice,
+      OnDeviceModelChoice.qwen,
+      reason: 'the remaining downloaded model becomes the chat model',
+    );
   });
 
   testWidgets('a download that cannot start says so, and keeps no file', (
@@ -1394,19 +1447,27 @@ void main() {
       model: OnDeviceModel(directory: () async => dir),
     );
 
-    await pumpBrainSettings(tester, onDevice);
-    expect(find.text('Download model'), findsOneWidget);
+    await pumpGallery(tester, onDevice);
+    final Finder download = find.byKey(
+      const ValueKey<String>('download-qwen2.5-0.5b'),
+    );
+    await tester.scrollUntilVisible(
+      download,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(download, findsOneWidget);
 
     // The test binding refuses every HTTP request, which is the honest shape of
     // a phone with no connection — the same failure a user gets on a plane.
-    await tester.tap(find.text('Download model'));
+    await tester.tap(download);
     await tester.pumpAndSettle();
 
-    expect(find.text('Download failed'), findsOneWidget);
-    expect(find.textContaining('nothing was kept'), findsOneWidget);
+    expect(find.textContaining('Download failed'), findsOneWidget);
+    expect(find.textContaining('Nothing was kept'), findsOneWidget);
     expect(File('${dir.path}/$kOnDeviceModelFileName').existsSync(), isFalse);
     expect(
-      find.text('Download model'),
+      find.byKey(const ValueKey<String>('download-qwen2.5-0.5b')),
       findsOneWidget,
       reason: 'the row stays, so the user can try again',
     );
@@ -2318,7 +2379,7 @@ void main() {
       await tester.pump();
       await tester.pump();
       await tester.scrollUntilVisible(
-        find.text('AI status'),
+        find.byKey(kNexusModelGalleryRow),
         200,
         scrollable: find.byType(Scrollable).first,
       );
@@ -2326,8 +2387,8 @@ void main() {
     }
 
     await pumpAt(0);
-    expect(find.text('Download model'), findsOneWidget);
-    expect(find.text('Delete model'), findsNothing);
+    expect(find.text(kNoModelInstalledLabel), findsOneWidget);
+    expect(find.byKey(kNexusModelGalleryRow), findsOneWidget);
 
     // The model lands while the screen is still open — a download finishing in
     // the background is exactly that — and the next visit to the tab is the
@@ -2336,8 +2397,14 @@ void main() {
         .writeAsBytesSync(List<int>.filled(4096, 7));
     await pumpAt(1);
 
-    expect(find.text('Delete model'), findsOneWidget);
-    expect(find.text('Download model'), findsNothing);
+    expect(
+      find.text(
+        '${OnDeviceModelChoice.qwen.label} — '
+        '${OnDeviceModelChoice.qwen.megabytes} MB',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text(kNoModelInstalledLabel), findsNothing);
   });
 
   testWidgets('the About row names the build, not an empty shell', (
@@ -3190,18 +3257,21 @@ void main() {
 
     await pumpBrainSettings(tester, onDevice);
 
-    // The status row stays — "where do the answers come from" still has an
-    // answer on this device — and the download half of the section is replaced
-    // by one sentence naming the other way to get one.
-    expect(find.text('AI status'), findsOneWidget);
-    expect(find.text(kNoOnDeviceAiText), findsOneWidget);
-    expect(find.text('Download model'), findsNothing);
-    expect(find.text('Delete model'), findsNothing);
-    expect(find.byKey(kNexusBrainProgress), findsNothing);
+    // The AI section still says where answers come from, and the gallery is
+    // where the phone's limits are explained.
+    expect(find.text(kNoModelInstalledLabel), findsOneWidget);
+    expect(find.byKey(kNexusModelGalleryRow), findsOneWidget);
 
-    // The sentence about needing a download is gone with the button: the status
-    // detail may not point at what is not on screen.
-    expect(find.textContaining('Download the model below'), findsNothing);
+    await pumpGallery(tester, onDevice, visionSupported: false);
+    expect(find.text('Cannot run on this phone'), findsWidgets);
+    expect(
+      find.byKey(const ValueKey<String>('download-qwen2.5-0.5b')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey<String>('delete-qwen2.5-0.5b')),
+      findsNothing,
+    );
   });
 
   testWidgets('an iPhone gets no Voice section, and no dead switches', (
@@ -3230,9 +3300,9 @@ void main() {
     expect(find.text('Speak replies'), findsNothing);
 
     // Nothing else was taken with it: the page is still Settings, with the
-    // Brain section it came for.
+    // AI section it came for.
     expect(find.text('Settings'), findsOneWidget);
-    expect(find.text('AI status'), findsOneWidget);
+    expect(find.byKey(kNexusModelGalleryRow), findsOneWidget);
   });
 
   testWidgets('a refused microphone leaves the button inert and says why', (

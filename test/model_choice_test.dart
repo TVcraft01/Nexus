@@ -263,6 +263,12 @@ void main() {
       );
 
       await choice.select(OnDeviceModelChoice.qwen);
+      expect(
+        await brain.isModelPresent(),
+        isTrue,
+        reason: 'the 1B is still on disk and can answer for the selected 0.5B',
+      );
+      File('${dir.path}/llama-3.2-1b-instruct-q4_k_m.gguf').deleteSync();
       expect(await brain.isModelPresent(), isFalse);
     });
 

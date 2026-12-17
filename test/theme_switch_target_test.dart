@@ -6,20 +6,32 @@
 // inert rather than one that looks broken, so the locked row carries a hint
 // line, and these tests hold both facts: the hint, and the hit area.
 
+import 'dart:io' show Directory;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:nexus/core/on_device_model.dart';
 import 'package:nexus/core/onboarding.dart';
 import 'package:nexus/core/paired_devices.dart';
 import 'package:nexus/main_ui.dart';
 
 void main() {
+  late Directory modelsRoot;
+
   setUp(() {
     PairedDevices.override = () => PairedDevices(seed: <PairedDevice>[]);
     Onboarding.debugOverride = true;
+    modelsRoot = Directory.systemTemp.createTempSync('nexus_theme_models');
+    OnDeviceModel.debugDirectoryOverride = () async => modelsRoot;
+    ModelChoice.override = () => ModelChoice(store: MemoryModelChoiceStore());
   });
   tearDown(() {
     PairedDevices.override = null;
     Onboarding.debugOverride = null;
+    OnDeviceModel.debugDirectoryOverride = null;
+    ModelChoice.override = null;
+    ModelChoice.debugReset();
+    if (modelsRoot.existsSync()) modelsRoot.deleteSync(recursive: true);
   });
 
   Future<void> openSettings(WidgetTester tester) async {
