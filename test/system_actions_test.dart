@@ -594,11 +594,19 @@ void main() {
 
       expect(actions, isA<SystemActions>());
 
-      await withPhone.execute(
+      final SystemActionOutcome torchOn = await withPhone.execute(
         SystemActionCall.tryParse('{"action":"set_flashlight","state":"on"}')!,
       );
       expect(phone.calls.last.$1, AgentActions.flashlightToggle);
       expect(phone.calls.last.$2, <String, dynamic>{'mode': 'on'});
+      expect(torchOn.message, 'Flashlight on.');
+
+      final SystemActionOutcome torchOff = await withPhone.execute(
+        SystemActionCall.tryParse('{"action":"set_flashlight","state":"off"}')!,
+      );
+      expect(phone.calls.last.$1, AgentActions.flashlightToggle);
+      expect(phone.calls.last.$2, <String, dynamic>{'mode': 'off'});
+      expect(torchOff.message, 'Flashlight off.');
 
       await withPhone.execute(
         SystemActionCall.tryParse(
@@ -723,6 +731,25 @@ void main() {
         )).message,
         'Volume set to 40%.',
       );
+    });
+
+    test('a torch toggle reports the state the phone actually reached', () async {
+      final _Recorder phone = _Recorder()
+        ..reply = const ActionResult(
+          true,
+          'Flashlight off.',
+          data: {'state': 'off'},
+        );
+      final DeviceSystemActions actions = DeviceSystemActions(backend: phone);
+
+      final SystemActionOutcome outcome = await actions.execute(
+        const SystemActionCall('set_flashlight', {'state': 'toggle'}),
+      );
+
+      expect(phone.calls.single.$1, AgentActions.flashlightToggle);
+      expect(phone.calls.single.$2, <String, dynamic>{'mode': 'toggle'});
+      expect(outcome.ok, isTrue);
+      expect(outcome.message, 'Flashlight off.');
     });
 
     test('the line it puts in the thread is the short one for the three it '

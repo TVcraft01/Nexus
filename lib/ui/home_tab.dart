@@ -17,6 +17,7 @@ class HomeTab extends StatefulWidget {
     this.wide = false,
     this.cramped = false,
     this.onOpenSettings,
+    this.mesh,
   });
 
   /// True when the window has no room for chrome beside an open keyboard.
@@ -50,6 +51,10 @@ class HomeTab extends StatefulWidget {
   /// lock dialog a small model shows. Null in a widget test that pumps this tab
   /// on its own, and the dialog then offers only the way out.
   final VoidCallback? onOpenSettings;
+
+  /// The mesh this app runs with, so reminders can be stored and shared. Null
+  /// in a widget test that pumps this tab on its own.
+  final MeshService? mesh;
 
   /// Test seam for the silent launch check. The app never sets it; a widget
   /// test supplies a canned release instead of reaching GitHub.
@@ -512,22 +517,67 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// True while a session is live: exactly what the button reads.
   bool get _listening => _micSession != null;
 
-  /// Which brain would answer right now, for the one line above the composer.
-  /// Null until the first check lands; the note says something true either way.
+  /// Which brain would answer right now, for the top pill and header.
+  /// Null until the first check lands.
   AiStatus? _brain;
 
-  /// What the composer says the answer comes from: the same three states the
-  /// Settings row reports, said in the second person. The line used to promise
-  /// the PC — which was true when the PC was the only brain, and became a lie
-  /// the moment the model was on the phone.
-  String get _brainNote {
-    final AiStatus? brain = _brain;
-    if (brain == null) return 'Checking…';
-    return switch (brain.source) {
-      AiSource.onDevice => '${brain.model ?? 'This phone'} — ready',
-      AiSource.pc => 'PC (Ollama) — ready',
-      AiSource.none => kNoModelInstalledLabel,
-    };
+  /// The last on/off action that succeeded in this chat, so "turn it off"
+  /// knows what "it" refers to.
+  SystemActionCall? _lastAction;
+
+  static const Set<String> _followUpActions = <String>{
+    'set_flashlight',
+    'set_wifi',
+    'set_bluetooth',
+    'play_music',
+    'pause_music',
+  };
+
+  void _rememberAction(SystemActionCall call, bool ok) {
+    if (ok && _followUpActions.contains(call.action)) _lastAction = call;
+  }
+
+  /// Reminders made here: the engine owns the list and the tick; this screen
+  /// wires it to the store, the mesh, and the thread.
+  final ReminderEngine _reminderEngine = ReminderEngine();
+  final ReminderAlarms _reminderAlarms = ReminderAlarms();
+
+  void _wireReminders() {
+    final MeshService? mesh = widget.mesh;
+    if (mesh == null) return;
+    _reminderEngine
+      ..onPersist = (List<Reminder> list) {
+        mesh.store.agentReminders = <String>[
+          for (final Reminder r in list) jsonEncode(r.toJson()),
+        ];
+        unawaited(mesh.store.save());
+        unawaited(_reminderAlarms.sync(list));
+      }
+      ..onBroadcast = (Reminder reminder) {
+        unawaited(mesh.broadcastReminder(jsonEncode(reminder.toJson())));
+      }
+      ..onFired = _onReminderFired
+      ..seed(mesh.store.agentReminders);
+    mesh.onReminderReceived = _reminderEngine.adopt;
+    unawaited(_reminderAlarms.sync(_reminderEngine.reminders));
+    _reminderEngine.start();
+    unawaited(
+      Future<void>.microtask(() {
+        if (mounted) _reminderEngine.check();
+      }),
+    );
+  }
+
+  void _onReminderFired(Reminder reminder) {
+    if (!mounted) return;
+    unawaited(_reminderAlarms.notifyNow(reminder));
+    setState(
+      () => _thread.add(
+        NexusMockMessage('Reminder: ${reminder.text}.', system: true),
+      ),
+    );
+    _persistThread();
+    _scrollToLatest();
   }
 
   Future<void> _readBrain() async {
@@ -639,6 +689,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // question they wanted to ask.
     unawaited(_checkStartupUpdate());
     ChatLog.instance.addListener(_onChatLog);
+    _wireReminders();
     _receivedFiles = FileTransferService.instance.incoming.listen(
       _onFileReceived,
     );
@@ -814,6 +865,9 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     _hiveNotices = null;
     HiveRouter.compute.removeListener(_onHiveCompute);
     ModelChoice.instance.removeListener(_onModelChoiceChanged);
+    _reminderEngine.dispose();
+    _reminderAlarms.reset();
+    widget.mesh?.onReminderReceived = null;
     _hiveWatch?.cancel();
     _hiveWatch = null;
     _message
@@ -896,6 +950,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       }
       return;
     }
+    final Stopwatch sendClock = Stopwatch()..start();
     // The only other haptic: the send. A message leaving the composer is the
     // one moment in the thread that deserves a tick under the thumb.
     unawaited(HapticFeedback.lightImpact());
@@ -959,6 +1014,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
           const SystemActionCall('get_time'),
           _thread.length - 1,
           spoken: spoken,
+          clock: sendClock,
         ),
       );
       return;
@@ -970,6 +1026,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     final String? canned = fastPathReply(read);
     if (canned != null) {
       _sayLocally(canned, _thread.length - 1, spoken: spoken);
+      debugPrint('FAST: reply in ${sendClock.elapsedMilliseconds}ms');
       return;
     }
     // Arithmetic is the shell's too, and for a sharper reason than the clock:
@@ -1017,9 +1074,17 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // Strict commands — call, timer, flashlight — are the shell's, not the
     // model's. This is the Siri fast path: recognised before a single token is
     // generated, executed through the same native channel as any other action.
-    final SystemActionCall? known = fastPathAction(read);
+    final SystemActionCall? known =
+        followUpAction(read, _lastAction) ?? fastPathAction(read);
     if (known != null) {
-      unawaited(_runAction(known, _thread.length - 1, spoken: spoken));
+      unawaited(
+        _runAction(
+          known,
+          _thread.length - 1,
+          spoken: spoken,
+          clock: sendClock,
+        ),
+      );
       return;
     }
     // A command the interpreter understood but could not finish — "set a
@@ -1028,6 +1093,38 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // prose that asks nothing. The answer arrives on the next send and is read
     // as the other half of this sentence.
     final InterpretResult half = _commands.interpret(read);
+    // A reminder is a strict command too: the engine and its alarm are local,
+    // so waiting for a model to translate "remind me to … at 6pm" is another
+    // delay with nothing behind it.
+    if (half.outcome == InterpretOutcome.matched &&
+        half.command?.action == AgentActions.reminderSet) {
+      final String raw = half.command!.arguments['text'] as String? ?? '';
+      final (String, DateTime)? split = const Reminders().splitTime(
+        raw,
+        Reminders.now(),
+      );
+      if (split == null) {
+        _sayLocally(
+          'I\'ll remind you — but when? Try "remind me to buy milk at 6pm" '
+          'or "remind me to stretch in 20 minutes".',
+          _thread.length - 1,
+          spoken: spoken,
+        );
+      } else {
+        _reminderEngine.register(split.$1, split.$2);
+        _sayLocally(
+          'Reminder set for ${reminderClockLabel(split.$2)} — I\'ll tell you '
+          'then.',
+          _thread.length - 1,
+          spoken: spoken,
+        );
+      }
+      debugPrint(
+        'FAST: reminder ${split == null ? 'needs time' : split.$1} in '
+        '${sendClock.elapsedMilliseconds}ms',
+      );
+      return;
+    }
     // What Nexus can do is the capability registry's answer, not the model's.
     // Asked on this PC, the 1B listed a flashlight, Bluetooth and a volume
     // control — things a Linux desktop has no executor for — because the
@@ -1576,6 +1673,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   void _loadThreadFrom(ChatLog log) {
     bool repaired = false;
     setState(() {
+      _lastAction = null;
       _liked.clear();
       _disliked.clear();
       _thread
@@ -1618,7 +1716,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         entry.filePath != null) {
       return entry.text;
     }
-    final String text = nexusReadableText(entry.text).trim();
+    // Old replies can be nothing but control tags (the raw `</thought>`
+    // lines a previous build saved). Strip them here too, so a restored
+    // thread never shows an empty bubble where an answer used to be.
+    final String text = stripControlTags(nexusReadableText(entry.text)).trim();
     if (text.isEmpty) {
       onRepair();
       return kNexusNoAnswerText;
@@ -2134,10 +2235,12 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     SystemActionCall call,
     int index, {
     required bool spoken,
+    Stopwatch? clock,
   }) => _runActions(
     NexusActionIntercept('', <SystemActionCall>[call]),
     index,
     spoken: spoken,
+    clock: clock,
   );
 
   /// Runs every action [intercept] found, and puts [intercept]'s prose — if any
@@ -2157,6 +2260,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     required bool spoken,
     String? reasoning,
     String? sourceLabel,
+    Stopwatch? clock,
   }) async {
     final String prose = intercept.text.trim();
     if (!mounted || index >= _thread.length) return;
@@ -2187,10 +2291,17 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       final SystemActionOutcome outcome = await SystemActions.current.execute(
         call,
       );
+      _rememberAction(call, outcome.ok);
       LogService.instance.log(
         'ACTION: ${call.action} ${outcome.ok ? 'ok' : 'failed'} — '
         '${outcome.message}',
       );
+      if (clock != null) {
+        debugPrint(
+          'FAST: ${call.action} ${outcome.ok ? 'ok' : 'failed'} in '
+          '${clock.elapsedMilliseconds}ms — ${outcome.message}',
+        );
+      }
       if (!mounted) return;
       lines.add((outcome.message, outcome.ok));
     }
@@ -2962,12 +3073,14 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // here too, before the model is asked. "Play some music" said into the
     // room must open a player or say it could not — never come back as the
     // model claiming it did, which is exactly what it wrote on the A25.
-    final SystemActionCall? known = fastPathAction(prompt);
+    final SystemActionCall? known =
+        followUpAction(prompt, _lastAction) ?? fastPathAction(prompt);
     if (known != null) {
       if (_leavesTheApp(known)) _holdLiveForAction();
       final SystemActionOutcome outcome = await SystemActions.current.execute(
         known,
       );
+      _rememberAction(known, outcome.ok);
       if (!mounted || !_liveOpen || turn != _liveTurns) return;
       setState(() {
         _liveThinking = false;
@@ -3105,7 +3218,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       if (intercept.calls.any(_leavesTheApp)) _holdLiveForAction();
       final List<SystemActionOutcome> outcomes = <SystemActionOutcome>[];
       for (final SystemActionCall call in intercept.calls) {
-        outcomes.add(await SystemActions.current.execute(call));
+        final SystemActionOutcome outcome = await SystemActions.current
+            .execute(call);
+        _rememberAction(call, outcome.ok);
+        outcomes.add(outcome);
         if (!mounted || !_liveOpen || turn != _liveTurns) return;
       }
       final String prose = intercept.text.trim();
@@ -3877,8 +3993,6 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                 controller: _message,
                 focusNode: _focus,
                 hasText: _hasText,
-                brainNote: _brainNote,
-                onOpenGallery: () => unawaited(_openModelGallery()),
                 onSend: _send,
                 listening: _listening,
                 micEnabled: _micUsable,
@@ -3912,6 +4026,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   void _newChat({bool incognito = false}) {
     if (!widget.wide) Navigator.of(context).pop();
     _clarification = null;
+    _lastAction = null;
     ChatLog.instance.newChat(incognito: incognito);
   }
 

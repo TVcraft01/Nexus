@@ -54,29 +54,32 @@ class LlamaCppBackend implements TextGenerationBackend {
     unawaited(ModelChoice.instance.ensureLoaded());
   }
 
+  /// The model file this brain can actually run: the selected one when it is
+  /// on disk, otherwise the other downloaded model. The selection stays as the
+  /// user's download choice.
+  Future<OnDeviceModelChoice> _resolvedChoice() async {
+    _warmChoice();
+    final OnDeviceModelChoice selected = _deviceModel.choice;
+    if (await _deviceModel.withChoice(selected).isPresent()) return selected;
+    for (final OnDeviceModelChoice other in OnDeviceModelChoice.values) {
+      if (other != selected &&
+          await _deviceModel.withChoice(other).isPresent()) {
+        return other;
+      }
+    }
+    return selected;
+  }
+
   Future<Llm> _current() async {
     final Llm? fixed = _fixedEngine;
     if (fixed != null) return fixed;
-    _warmChoice();
-    OnDeviceModelChoice choice = _deviceModel.choice;
+    final OnDeviceModelChoice choice = await _resolvedChoice();
     final Llm? engine = _engine;
     if (engine != null && _engineChoice == choice) return engine;
-    // The selected file may be missing while the other downloaded model is
-    // really on disk. Answer from the file that exists instead of claiming no
-    // model is installed; the selection stays as the user's download choice.
-    if (!await _deviceModel.withChoice(choice).isPresent()) {
-      for (final OnDeviceModelChoice other in OnDeviceModelChoice.values) {
-        if (other != choice &&
-            await _deviceModel.withChoice(other).isPresent()) {
-          choice = other;
-          break;
-        }
-      }
-    }
     _engine = null;
     _engineChoice = null;
     if (engine != null) await engine.dispose();
-    await _ensureMemoryForLoad();
+    await _ensureMemoryForLoad(choice);
     final Llm built = Llm(
       model: _deviceModel.withChoice(choice).model,
       modelsDir: _deviceModel.directoryFor,
@@ -86,28 +89,34 @@ class LlamaCppBackend implements TextGenerationBackend {
     return built;
   }
 
-  Future<void> _ensureMemoryForLoad() async {
+  Future<void> _ensureMemoryForLoad(OnDeviceModelChoice choice) async {
     final int? free = await OnDeviceAiService.availableMemory();
     if (free == null) return;
-    final int onDisk = await _deviceModel.sizeBytes();
-    final int bytes = onDisk > 0 ? onDisk : _deviceModel.model.bytes;
+    final OnDeviceModel target = _deviceModel.withChoice(choice);
+    final int onDisk = await target.sizeBytes();
+    final int bytes = onDisk > 0 ? onDisk : target.model.bytes;
     final int needed = (bytes * kModelMemoryHeadroom).round();
     if (free >= needed) return;
     debugPrint(
-      'AI: ${_deviceModel.label} needs $needed bytes, $free available — '
+      'AI: ${target.label} needs $needed bytes, $free available — '
       'refusing to load it',
     );
     throw InsufficientMemoryException(
-      label: _deviceModel.label,
+      label: target.label,
       neededBytes: needed,
       freeBytes: free,
     );
   }
 
-  /// True when the model file is available on disk.
+  /// True when a model file is available on disk — the selected one or any
+  /// other model the picker has already downloaded.
   Future<bool> isModelPresent() async {
     _warmChoice();
-    return _deviceModel.isPresent();
+    if (await _deviceModel.isPresent()) return true;
+    for (final OnDeviceModelChoice other in OnDeviceModelChoice.values) {
+      if (await _deviceModel.withChoice(other).isPresent()) return true;
+    }
+    return false;
   }
 
   /// Downloads the model file, reporting progress from 0.0 to 1.0.
@@ -135,8 +144,10 @@ class LlamaCppBackend implements TextGenerationBackend {
   /// Completes a prompt and returns the whole answer string.
   Future<String> complete(String prompt) async {
     _warmChoice();
-    if (!await _deviceModel.isPresent()) throw const ModelNotFoundException();
-    if (_engine == null) await _ensureMemoryForLoad();
+    if (!await isModelPresent()) throw const ModelNotFoundException();
+    // Check the memory guard before the engine, even with a fixed engine: a
+    // model that does not fit must be refused before it can load.
+    if (_engine == null) await _ensureMemoryForLoad(await _resolvedChoice());
     final Llm llm = await _current();
     final String capable = nexusSystemWithCapabilities(system);
     final String clocked = includeClock
@@ -175,8 +186,8 @@ class LlamaCppBackend implements TextGenerationBackend {
     List<AiTurn>? history,
   }) async* {
     _warmChoice();
-    if (!await _deviceModel.isPresent()) throw const ModelNotFoundException();
-    if (_engine == null) await _ensureMemoryForLoad();
+    if (!await isModelPresent()) throw const ModelNotFoundException();
+    if (_engine == null) await _ensureMemoryForLoad(await _resolvedChoice());
     final Llm llm = await _current();
     final String capable = nexusSystemWithCapabilities(system);
     final String clocked = includeClock

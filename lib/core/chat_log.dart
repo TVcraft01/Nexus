@@ -32,7 +32,8 @@ import 'package:path_provider/path_provider.dart'
     show getApplicationDocumentsDirectory;
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'thought.dart' show NexusThoughtSplit, splitNexusThought;
+import 'thought.dart'
+    show NexusThoughtSplit, splitNexusThought, stripControlTags;
 
 /// What a stored answer is replaced with when it is one of the old
 /// key-value hallucinations.
@@ -289,13 +290,23 @@ class ChatEntry {
     // live screen uses, so a reopened conversation has a collapsed grey bubble
     // instead of the assistant narrating its thoughts. Only the assistant's
     // own lines: the user's words and the shell's notices are never parsed.
-    if (!mine && !system && reasoning == null) {
+    if (!mine && !system) {
       final NexusThoughtSplit split = splitNexusThought(loadedText);
       final String thought = split.reasoning.trim();
-      if (thought.isNotEmpty) {
+      if (reasoning == null && thought.isNotEmpty) {
         reasoning = thought;
-        final String answer = split.answer.trim();
-        if (answer.isNotEmpty) loadedText = answer;
+      }
+      final String answer = split.answer.trim();
+      if (answer.isNotEmpty) {
+        loadedText = answer;
+      } else {
+        // A reply that was only control tags has no words left; keep the
+        // cleaned (empty) text so no raw tag can survive in the log.
+        loadedText = stripControlTags(loadedText).trim();
+      }
+      if (reasoning != null) {
+        final String cleanedReasoning = stripControlTags(reasoning).trim();
+        reasoning = cleanedReasoning.isEmpty ? null : cleanedReasoning;
       }
     }
     final Object? vision = raw['visionText'];

@@ -227,6 +227,21 @@ abstract class LocalAiService {
   });
 }
 
+/// A brain that knows whether a model file is ready on this device. The
+/// on-device brain implements it; the router asks before it considers any
+/// paired device, so a phone with its own model answers locally.
+abstract class LocalModelPresence {
+  Future<bool> isModelPresent();
+}
+
+/// True when [device] can answer from a model file on this phone.
+Future<bool> _hasLocalModel(LocalAiService device) async {
+  if (device is LocalModelPresence) {
+    return (device as LocalModelPresence).isModelPresent();
+  }
+  return false;
+}
+
 /// A brain that can name the device that answered. [HiveRouter] implements
 /// this when it delegates to a paired device; every other brain keeps the
 /// plain [LocalAiService.generateResponseStream] contract.
@@ -251,7 +266,8 @@ abstract class SourceAwareAiService {
 /// When both fail, the error is [OllamaException] carrying
 /// [kNexusOllamaUnreachableText] — the one sentence the shell already knows how
 /// to show as a red notice.
-class FallbackAiService implements LocalAiService, TextGenerationBackend {
+class FallbackAiService
+    implements LocalAiService, TextGenerationBackend, LocalModelPresence {
   const FallbackAiService({required this.onDevice, required this.pc});
 
   @override
@@ -263,6 +279,9 @@ class FallbackAiService implements LocalAiService, TextGenerationBackend {
 
   /// The PC's Ollama. Asked only when [onDevice] could not answer.
   final LocalAiService pc;
+
+  @override
+  Future<bool> isModelPresent() => _hasLocalModel(onDevice);
 
   @override
   Future<String> generateResponse(String prompt) async {
@@ -387,14 +406,12 @@ const String kNexusPcDisconnectedPill =
 /// phone has no model of its own. The wording is also a gallery link: the
 /// error bubble opens Model gallery when [isNoModelMessage] sees it.
 const String kNexusNoPairedDeviceText =
-    'No paired device is reachable. Open Model gallery to download a model '
-    'for this phone.';
+    'No model on this phone, and no paired device is reachable.';
 
 /// What the chat shows when a paired device is online but its brain could not
 /// answer (no model, Ollama stopped, or an empty reply).
 const String kNexusPairedDeviceNoAnswerText =
-    'The paired device could not answer. Open Model gallery to download a '
-    'model for this phone.';
+    'The paired device could not answer, and no model is on this phone.';
 
 /// The one-time banner for a PC that just made the small model unnecessary.
 const String kNexusPcConnectedBanner =
@@ -418,7 +435,11 @@ const String kNexusPcConnectedBanner =
 /// it. The screen is told through [notices] so it can say which machine answered
 /// — a pill for the switch, a banner for the upgrade.
 class HiveRouter
-    implements LocalAiService, TextGenerationBackend, SourceAwareAiService {
+    implements
+        LocalAiService,
+        TextGenerationBackend,
+        SourceAwareAiService,
+        LocalModelPresence {
   HiveRouter({
     required this.onDevice,
     required this.pc,
@@ -436,12 +457,16 @@ class HiveRouter
   Stream<String> generateStream(String prompt, {List<AiTurn>? history}) =>
       generateResponseStream(prompt, history: history ?? const <AiTurn>[]);
 
-  /// The device's own model. The route when no PC answers, and the route back
-  /// when one stops.
+  /// The device's own model. The route whenever it has a model ready; the
+  /// paired PC is only asked when this phone has no model to answer with.
   final LocalAiService onDevice;
 
-  /// The PC's Ollama. Asked first whenever [refresh] says it is reachable.
+  /// The PC's Ollama. Asked only when the phone has no local model and
+  /// [refresh] says it is reachable.
   final LocalAiService pc;
+
+  @override
+  Future<bool> isModelPresent() => _hasLocalModel(onDevice);
 
   /// The running mesh on a phone. When set, the paired PC is asked through
   /// the existing encrypted brain RPC (and its permission guard) instead of
@@ -526,6 +551,13 @@ class HiveRouter
 
   Future<bool> _check() async {
     _checkedAt = DateTime.now();
+    // A model on this phone answers first. The paired PC is a fallback only
+    // for a phone that has no model at all.
+    if (await _hasLocalModel(onDevice)) {
+      _target = null;
+      _setOnline(false);
+      return false;
+    }
     if (mesh != null) {
       final bool online = _meshBrainPeers().isNotEmpty;
       _target = null;
@@ -770,6 +802,25 @@ class HiveRouter
   }) async* {
     final mesh_service.MeshService? m = mesh;
     if (m != null) {
+      // A model on this phone answers first. Another device is asked only
+      // when this phone has no model at all: the paired PC is not allowed to
+      // delay or replace an answer the phone can already give locally.
+      _setOnline(false);
+      try {
+        await for (final String piece in onDevice.generateResponseStream(
+          prompt,
+          history: history,
+        )) {
+          yield piece;
+        }
+        return;
+      } on ModelNotFoundException {
+        // No model file on this phone: a paired device may answer instead.
+      } on InsufficientMemoryException {
+        // Too big for this phone is the user's decision to make; the shell
+        // switches to a smaller model or says why.
+        rethrow;
+      }
       final List<String> peers = _meshBrainPeers();
       _setOnline(peers.isNotEmpty);
       bool sawPeer = false;
@@ -806,28 +857,13 @@ class HiveRouter
           return;
         }
       }
-      // No paired brain answered. A phone with its own model still answers
-      // locally; a phone without one gets the honest no-peer sentence.
-      //
-      // The loop is explicit on purpose: an async* `yield*` does not let a
-      // surrounding catch see errors from the delegated stream, so a missing
-      // model would escape as the old on-device line instead of the no-peer
-      // sentence. `await for` keeps the error inside this try.
-      try {
-        await for (final String piece in onDevice.generateResponseStream(
-          prompt,
-          history: history,
-        )) {
-          yield piece;
-        }
-        return;
-      } on ModelNotFoundException {
-        throw OllamaException(
-          sawPeer
-              ? kNexusPairedDeviceNoAnswerText
-              : kNexusNoPairedDeviceText,
-        );
-      }
+      // No paired brain answered and this phone has no model: one plain line.
+      _setOnline(false);
+      throw OllamaException(
+        sawPeer
+            ? kNexusPairedDeviceNoAnswerText
+            : kNexusNoPairedDeviceText,
+      );
     }
     final LocalAiService? target = await _pcForThisAnswer();
     if (target != null) {
