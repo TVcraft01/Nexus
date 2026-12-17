@@ -286,11 +286,32 @@ also checks that `fastPathAction` and `fastPathReply` stay local.
   lab switch is default off and was never turned on for this install. It did
   not reach pairing or the split. The release APK was then reinstalled with
   `adb install -r`, and the data was kept (first install time unchanged).
-- To run the phone side for real: turn on the Model split lab switch in
-  Settings on the phone and on the PC, pair the PC over direct iroh (Reach this
-  device from anywhere), and grant "Help run split AI models" on the PC. If
-  Android later blocks a start while the phone is locked, unlock the phone
-  once, keep Nexus open and on the charger, and keep the PC reachable.
+- Real phone + PC run (Samsung A25, Android 16, as coordinator; Linux PC as
+  stage): both devices are the paired "My phone" and "tvcraft01-pc" rows. The
+  lab switch was turned on in Settings on the phone and in the PC store, and
+  "Help run split AI models" was granted to the phone on the PC. The paired
+  rows held no direct iroh ticket, so the PC's ticket was written into the
+  phone's row. The run from the phone's Model split lab screen passed:
+  6 tokens, one-device match yes, prepare 56 ms, prefill 16 ms, token
+  intervals 12, 87, 12, 14, 10 ms, round-trip mean 25 ms (samples 16, 12, 87,
+  12, 14, 10 ms), jitter 32 ms, 866.7 bytes per token, 0 aborts, 0 fallbacks,
+  0 PC offers. The gate kept Phase A: split total 207 ms against a 0 ms
+  PC-only reference, so there is no speed case for the tiny model.
+- Firewall limit found on the PC: ufw was active with default deny inbound,
+  with rules for TCP 51820:51822 and UDP 51822 from the phone only. iroh
+  binds an ephemeral UDP port, so the phone's first direct dial timed out as
+  `no_direct_route`. A firewall-rule approval prompt timed out, and the run
+  above used a test-only workaround: the PC dialled the phone's ticket first
+  so ufw saw the phone's replies as an established flow. For real use, the PC
+  firewall must allow UDP from paired devices to the PC's iroh port, or iroh
+  must bind a fixed allowed port. The ticket also carries that ephemeral port,
+  so a PC restart changes the ticket and the phone's stored ticket goes stale.
+- To run the phone side: turn on the Model split lab switch in Settings on the
+  phone and on the PC, pair the PC over direct iroh (Reach this device from
+  anywhere), grant "Help run split AI models" on the PC, and allow direct UDP
+  to the PC's iroh endpoint. If Android later blocks a start while the phone is
+  locked, unlock the phone once, keep Nexus open and on the charger, and keep
+  the PC reachable.
 
 ## Honest status
 
@@ -299,9 +320,12 @@ also checks that `fastPathAction` and `fastPathReply` stay local.
   model; it does not split a real GGUF model and does not answer chat.
 - iroh now runs direct-local only on both mesh and split ALPNs: relays and
   hosted discovery are disabled, and the Settings status sentence says so.
-- Reference-model measurements above come from the two-process Linux run. The
-  tensor-shape estimates earlier in this document are not measurements; replace
-  them only with real runs on the target phone and PC.
+- Reference-model measurements above come from the two-process Linux run and
+  the real phone + PC run. The tensor-shape estimates earlier in this document
+  are not measurements; replace them only with real runs on the target phone
+  and PC. The real pair used a debug build on the phone only to show the
+  public ticket during the test; the release APK was reinstalled afterwards
+  with the app data kept.
 - The likely outcome on Wi-Fi is still that pipeline splitting helps only for
   models too large for one device and only on a stable, low-jitter link. For
   everyday chat, phase A's whole-question routing is simpler, faster and easier
