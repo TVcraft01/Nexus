@@ -926,6 +926,11 @@ class DocumentsChatLogStore implements ChatLogStore, ChatSessionStore {
     return legacy;
   }
 
+  /// Waits for every queued save to finish. The app never needs this before
+  /// closing; tests use it before removing their temporary folder so a late
+  /// write cannot collide with cleanup.
+  Future<void> flush() => _writeQueue;
+
   @override
   Future<void> writeSessions(
     List<ChatSession> sessions,

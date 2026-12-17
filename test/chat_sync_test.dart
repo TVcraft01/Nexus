@@ -50,10 +50,15 @@ Future<void> _waitFor(
 void main() {
   group('the chat log sync model', () {
     late Directory tmp;
+    final List<DocumentsChatLogStore> stores = <DocumentsChatLogStore>[];
     setUp(() async {
       tmp = await Directory.systemTemp.createTemp('nexus_chat_model_');
+      stores.clear();
     });
     tearDown(() async {
+      for (final DocumentsChatLogStore store in stores) {
+        await store.flush();
+      }
       if (tmp.existsSync()) await tmp.delete(recursive: true);
     });
 
@@ -61,6 +66,7 @@ void main() {
       final DocumentsChatLogStore store = DocumentsChatLogStore(
         directory: () async => Directory('${tmp.path}/$name'),
       );
+      stores.add(store);
       final ChatLog chat = ChatLog(store: store, sessions: store);
       await chat.attach();
       return chat;
@@ -70,6 +76,7 @@ void main() {
       final DocumentsChatLogStore store = DocumentsChatLogStore(
         directory: () async => Directory('${tmp.path}/legacy'),
       );
+      stores.add(store);
       await store.writeSessions(
         <ChatSession>[
           ChatSession(
@@ -100,7 +107,7 @@ void main() {
       first.renameSession('chat-old', 'Renamed');
       first.togglePinned('chat-old');
       first.setLocalOnly('chat-old', true);
-      await Future<void>.delayed(const Duration(milliseconds: 80));
+      await store.flush();
 
       final ChatLog second = ChatLog(store: store, sessions: store);
       await second.attach();
@@ -173,12 +180,13 @@ void main() {
       final DocumentsChatLogStore store = DocumentsChatLogStore(
         directory: () async => dir,
       );
+      stores.add(store);
       final ChatLog chat = ChatLog(store: store, sessions: store);
       await chat.attach();
       chat.save(const <ChatEntry>[ChatEntry('bye', mine: true)]);
       final String id = chat.activeSessionId!;
       chat.deleteSessions(<String>[id]);
-      await Future<void>.delayed(const Duration(milliseconds: 80));
+      await store.flush();
 
       final ChatLog next = ChatLog(store: store, sessions: store);
       await next.attach();
