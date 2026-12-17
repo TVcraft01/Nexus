@@ -142,7 +142,17 @@ class _NexusChatBubbleState extends State<NexusChatBubble> {
   /// behind the words, which is what makes a long answer read as a page rather
   /// than as a very tall card.
   Widget _theirs(NexusUiColors c) {
-    final String? reasoning = widget.reasoning?.trim();
+    // Strip control tags again here: a restored or streamed answer can reach
+    // the bubble without passing through the splitter on the way to the paint.
+    final String text = stripControlTags(
+      widget.text,
+      streaming: widget.thinking,
+    );
+    final String cleanedReasoning = stripControlTags(
+      widget.reasoning ?? '',
+      streaming: widget.thinking,
+    ).trim();
+    final String? reasoning = cleanedReasoning.isEmpty ? null : cleanedReasoning;
     final bool showActions = !widget.thinking && _actionsOpen;
     return Align(
       alignment: Alignment.centerLeft,
@@ -171,10 +181,10 @@ class _NexusChatBubbleState extends State<NexusChatBubble> {
                     behavior: HitTestBehavior.opaque,
                     child: Padding(
                       padding: const EdgeInsets.symmetric(vertical: 2),
-                      child: widget.thinking && widget.text == kNexusThinking
+                      child: widget.thinking && text == kNexusThinking
                           ? const _ThinkingWithTimer()
                           : Text(
-                              widget.text,
+                              text,
                               style: widget.thinking
                                   ? NexusType.bubble(c).copyWith(
                                       color: c.textMuted,
@@ -222,7 +232,7 @@ class _NexusChatBubbleState extends State<NexusChatBubble> {
                         ? Padding(
                             padding: const EdgeInsets.only(top: 2),
                             child: _MessageActions(
-                              text: widget.text,
+                              text: text,
                               liked: widget.liked,
                               disliked: widget.disliked,
                               onLike: widget.onLike,
@@ -1823,8 +1833,8 @@ class NexusErrorBubble extends StatelessWidget {
   /// Cap on the notice, the same cap a bubble gets.
   final double maxWidth;
 
-  /// When set, the whole notice is a link: the no-model failure opens the
-  /// model gallery. It is underlined and accent-coloured so it looks tappable.
+  /// When set, a separate plain-text action labelled "Open Model gallery"
+  /// opens the model gallery. The notice text itself stays plain and readable.
   final VoidCallback? onTap;
 
   @override
@@ -1834,7 +1844,9 @@ class NexusErrorBubble extends StatelessWidget {
     final Color wash = dark ? kNexusErrorWashDark : kNexusErrorWash;
     final Color ink = dark ? kNexusErrorInkDark : kNexusErrorInk;
     final Color rim = dark ? kNexusErrorRimDark : kNexusErrorRim;
-    final Widget body = Align(
+    final String shown = stripControlTags(text);
+    final VoidCallback? tap = onTap;
+    return Align(
       alignment: Alignment.centerLeft,
       child: ConstrainedBox(
         constraints: BoxConstraints(maxWidth: maxWidth),
@@ -1847,7 +1859,7 @@ class NexusErrorBubble extends StatelessWidget {
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
               decoration: BoxDecoration(
                 color: wash,
-                border: Border.all(color: onTap != null ? c.accent : rim),
+                border: Border.all(color: rim),
                 borderRadius: const BorderRadius.only(
                   topLeft: NexusLayout.bubble,
                   topRight: NexusLayout.bubble,
@@ -1860,50 +1872,48 @@ class NexusErrorBubble extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
                   Icon(
-                    onTap != null
-                        ? Icons.open_in_new_rounded
-                        : Icons.warning_amber_rounded,
+                    Icons.warning_amber_rounded,
                     size: NexusLayout.icon,
-                    color: onTap != null ? c.accent : ink,
+                    color: ink,
                   ),
                   const SizedBox(width: 9),
                   Flexible(
                     child: Text(
-                      text,
+                      shown,
                       style: NexusType.bubble(c).copyWith(
-                        color: onTap != null ? c.accent : ink,
-                        fontWeight: onTap != null
-                            ? FontWeight.w600
-                            : FontWeight.w400,
-                        decoration: onTap != null
-                            ? TextDecoration.underline
-                            : TextDecoration.none,
-                        decorationColor: onTap != null ? c.accent : ink,
+                        color: ink,
+                        fontWeight: FontWeight.w400,
+                        decoration: TextDecoration.none,
                       ),
                     ),
                   ),
                 ],
               ),
             ),
+            if (tap != null)
+              TextButton(
+                key: const ValueKey<String>('nexus-error-link'),
+                onPressed: tap,
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(48, 36),
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  foregroundColor: c.accent,
+                ),
+                child: Text(
+                  'Open Model gallery',
+                  style: NexusType.rowMeta(c).copyWith(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: c.accent,
+                    decoration: TextDecoration.none,
+                  ),
+                ),
+              ),
             // Copy only. The absence of the speaker is the point: a failure is
             // not something the assistant said, so there is nothing to replay.
-            _MessageActions(text: text, speak: false),
+            _MessageActions(text: shown, speak: false),
           ],
-        ),
-      ),
-    );
-    final VoidCallback? tap = onTap;
-    if (tap == null) return body;
-    return Semantics(
-      button: true,
-      label: '$text. Opens Model gallery.',
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          key: const ValueKey<String>('nexus-error-link'),
-          onTap: tap,
-          borderRadius: const BorderRadius.all(NexusLayout.bubble),
-          child: body,
         ),
       ),
     );

@@ -29,6 +29,7 @@ import 'package:nexus/core/local_library.dart';
 import 'package:nexus/core/log_service.dart';
 import 'package:nexus/core/memory_service.dart';
 import 'package:nexus/core/mic_access.dart';
+import 'package:nexus/core/model_capabilities.dart';
 import 'package:nexus/core/ollama_service.dart';
 import 'package:nexus/core/on_device_ai_service.dart';
 import 'package:nexus/core/on_device_model.dart';
@@ -533,6 +534,12 @@ void main() {
   late Directory filesRoot;
   late File notes;
 
+  /// An empty model folder for the whole file. The real directory comes from a
+  /// platform channel a widget test does not have, and the array of model
+  /// checks would wait on it forever; an empty folder answers "no model" at
+  /// once, which is what these tests expect.
+  late Directory modelsRoot;
+
   setUpAll(() {
     // The shell asks google_fonts for Inter; in a test there is no network, so
     // tell the package not to try and let text fall back to the test font.
@@ -543,10 +550,12 @@ void main() {
     filesRoot = Directory.systemTemp.createTempSync('nexus_files');
     notes = File('${filesRoot.path}/notes.txt')
       ..writeAsStringSync('Remember the milk.');
+    modelsRoot = Directory.systemTemp.createTempSync('nexus_models_empty');
   });
 
   tearDownAll(() {
     if (filesRoot.existsSync()) filesRoot.deleteSync(recursive: true);
+    if (modelsRoot.existsSync()) modelsRoot.deleteSync(recursive: true);
   });
 
   /// Every test in this file gets the same canned PC. The answer path is walked
@@ -610,6 +619,12 @@ void main() {
     // The Files tab reads whatever this says, so every test starts with the
     // temp folders rather than with the machine's own Documents.
     LocalLibrary.override = () => _TempLibrary(filesRoot, notes);
+    OnDeviceModel.debugDirectoryOverride = () async => modelsRoot;
+    // The shell's brain probe asks the real files and a real socket. In these
+    // tests the brain is the fake, so the probe says what the picker says.
+    ModelCapabilities.debugReset();
+    AiStatus.debugProbeOverride = () async =>
+        AiStatus(AiSource.onDevice, model: ModelChoice.instance.choice.label);
   });
   tearDown(() {
     AdvancedMode.instance.resetForTest();
@@ -627,6 +642,9 @@ void main() {
     SystemPrompt.debugReset();
     LogService.debugReset();
     LocalLibrary.override = null;
+    OnDeviceModel.debugDirectoryOverride = null;
+    AiStatus.debugProbeOverride = null;
+    ModelCapabilities.debugReset();
   });
 
   /// A phone-shaped surface — the layout the shell is designed against.
@@ -891,7 +909,7 @@ void main() {
       ollama.unreachable = true;
       await pumpShell(tester);
 
-      await tester.enterText(find.byType(TextField), 'hello?');
+      await tester.enterText(find.byType(TextField), 'what is a mesh?');
       await tester.pump();
       await tapTheButton(tester, sendButton());
       await tester.pumpAndSettle();
@@ -980,14 +998,14 @@ void main() {
     );
     await pumpShell(tester);
 
-    await tester.enterText(find.byType(TextField), 'hello?');
+    await tester.enterText(find.byType(TextField), 'what is a mesh?');
     await tester.pump();
     await tapTheButton(tester, sendButton());
     await tester.pumpAndSettle();
 
     expect(find.text('From the PC, over Wi-Fi.'), findsOneWidget);
     expect(pc.prompts, <String>[
-      'hello?',
+      'what is a mesh?',
     ], reason: 'the device had no model, so the PC was asked');
     expect(find.byKey(kNexusErrorBubble), findsNothing);
   });
@@ -1014,7 +1032,7 @@ void main() {
     );
     await pumpShell(tester);
 
-    await tester.enterText(find.byType(TextField), 'hello?');
+    await tester.enterText(find.byType(TextField), 'what is a mesh?');
     await tester.pump();
     await tapTheButton(tester, sendButton());
     await tester.pumpAndSettle();
@@ -1022,7 +1040,7 @@ void main() {
     expect(find.byKey(kNexusErrorBubble), findsOneWidget);
     expect(find.text(kNexusOllamaUnreachableText), findsOneWidget);
     expect(pc.prompts, <String>[
-      'hello?',
+      'what is a mesh?',
     ], reason: 'the PC is asked before the user is told there is no brain');
     expect(speech.said, isEmpty);
   });
@@ -2250,15 +2268,23 @@ void main() {
     }
 
     await pumpAt(0);
-    expect(find.textContaining('Your own devices answer'), findsOneWidget);
+    expect(find.text('No model installed'), findsOneWidget);
+    // The line that used to sit above the composer is gone for good: the chip
+    // in the top pill is where the model shows, and the gallery is only in
+    // Settings and on an error.
+    expect(find.textContaining('— ready'), findsNothing);
+    expect(find.textContaining('Open Model gallery'), findsNothing);
 
     // The model is downloaded — or the PC's Ollama comes up — while the screen
-    // stays alive: coming back to Home is the moment to read it again, because
-    // the line under the composer is a promise about the next answer.
-    AiStatus.debugProbeOverride = () async => const AiStatus(AiSource.onDevice);
+    // stays alive: coming back to Home is the moment to read it again, so the
+    // top pill names the model that will answer the next question.
+    AiStatus.debugProbeOverride = () async =>
+        const AiStatus(AiSource.onDevice, model: 'Llama 3.2 1B');
     await pumpAt(1);
-    expect(find.textContaining('This device answers'), findsOneWidget);
-    expect(find.textContaining('Your own devices answer'), findsNothing);
+    expect(find.text('Llama 3.2 1B'), findsOneWidget);
+    expect(find.text('No model installed'), findsNothing);
+    expect(find.textContaining('— ready'), findsNothing);
+    expect(find.textContaining('Open Model gallery'), findsNothing);
   });
 
   testWidgets('the Brain rows follow a model that arrives while open', (
@@ -5391,7 +5417,7 @@ void main() {
     expect(find.text('Four.'), findsOneWidget);
 
     ollama.reply = 'Anything else?';
-    await tester.enterText(find.byType(TextField), 'thanks');
+    await tester.enterText(find.byType(TextField), 'tell me about the moon');
     await tester.pump();
     await tapTheButton(tester, sendButton());
     await tester.pumpAndSettle();
@@ -5556,12 +5582,12 @@ void main() {
     }
 
     ollama.reply = '{"action":"set_timer","seconds":300}';
-    await ask('set a timer for five minutes');
+    await ask('set a timer for 5 minutes');
     expect(find.text('Timer set for 5 minutes.'), findsOneWidget);
     expect(phone.calls.single.$1, AgentActions.timerSet);
 
     ollama.reply = 'Anything else?';
-    await ask('thanks');
+    await ask('tell me about the moon');
 
     // The next question is asked with the exchange behind it, action line
     // included: "Timer set for 5 minutes." was the reply to the question, and a
@@ -5570,7 +5596,7 @@ void main() {
     // the flashlight" by setting the timer again.
     final List<AiTurn> history = ollama.histories.last;
     expect(history.map((AiTurn turn) => turn.text), <String>[
-      'set a timer for five minutes',
+      'set a timer for 5 minutes',
       'Timer set for 5 minutes.',
     ]);
     expect(

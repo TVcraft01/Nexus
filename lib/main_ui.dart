@@ -58,7 +58,7 @@ library;
 
 import 'dart:async';
 import 'dart:io';
-import 'dart:convert' show jsonDecode;
+import 'dart:convert' show jsonDecode, jsonEncode;
 import 'dart:io' show File, Platform, Process, ProcessResult;
 import 'dart:math' as math;
 
@@ -129,6 +129,9 @@ import 'core/on_device_ai_service.dart';
 import 'core/on_device_model.dart';
 import 'core/notification_sync.dart';
 import 'core/onboarding.dart';
+import 'core/agent_tools.dart' show reminderClockLabel;
+import 'core/reminder_alarms.dart';
+import 'core/reminders.dart';
 // Hidden rather than shown name by name: this file needs the whole library —
 // the status words are an extension, and an extension comes with the import
 // rather than with a `show` list. `DeviceCapabilities` is the one name that
@@ -2635,6 +2638,7 @@ class _NexusShellState extends State<NexusShell> {
           wide: hasSidebar,
           cramped: crampedByKeyboard,
           onOpenSettings: () => _select(_settingsIndex),
+          mesh: widget.mesh,
         ),
         // The index in this stack is the design: 0 is Home, 1 is Files, and
         // only the page whose index matches the selected tab does work on

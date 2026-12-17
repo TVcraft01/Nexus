@@ -78,11 +78,19 @@ void main() {
     test('the flashlight is switched, not guessed at', () {
       final SystemActionCall? on = fastPathAction('turn on the flashlight');
       final SystemActionCall? off = fastPathAction('turn the flashlight off');
+      final SystemActionCall? offWord = fastPathAction(
+        'turn off the flashlight',
+      );
+      final SystemActionCall? bare = fastPathAction('flashlight');
 
       expect(on!.action, 'set_flashlight');
       expect(on.args['state'], 'on');
       expect(off!.action, 'set_flashlight');
       expect(off.args['state'], 'off');
+      expect(offWord!.action, 'set_flashlight');
+      expect(offWord.args['state'], 'off');
+      expect(bare!.action, 'set_flashlight');
+      expect(bare.args['state'], 'toggle');
     });
 
     test('a timer becomes the seconds the clock app needs', () {

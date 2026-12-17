@@ -633,6 +633,9 @@ class CommandInterpreter {
         '',
       );
     }
+    // "flash light" is the same word as "flashlight"; typing it with a space
+    // must not send a torch command to the model.
+    t = t.replaceAll(RegExp(r'\bflash[\s-]*light\b'), 'flashlight');
     return t
         .replaceAll("what's", 'what is')
         // "whats up" becomes "what is up", but "whatsapp" must survive
@@ -1919,8 +1922,15 @@ class CommandInterpreter {
       'turn on torch',
       'turn on the flashlight',
       'turn on the torch',
+      'turn on the light',
+      'turn flashlight on',
+      'turn torch on',
+      'turn light on',
       'turn the flashlight on',
       'turn the torch on',
+      'turn the light on',
+      'switch on the light',
+      'switch the light on',
       'switch on the flashlight',
       'switch on the torch',
       'switch the flashlight on',
@@ -1951,8 +1961,15 @@ class CommandInterpreter {
       'turn off torch',
       'turn off the flashlight',
       'turn off the torch',
+      'turn off the light',
+      'turn flashlight off',
+      'turn torch off',
+      'turn light off',
       'turn the flashlight off',
       'turn the torch off',
+      'turn the light off',
+      'switch off the light',
+      'switch the light off',
       'switch off the flashlight',
       'switch off the torch',
       'switch the flashlight off',

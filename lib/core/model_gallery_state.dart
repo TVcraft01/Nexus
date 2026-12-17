@@ -227,6 +227,8 @@ bool isNoModelMessage(String text) {
   final String lower = text.toLowerCase();
   return lower.contains('no on-device model') ||
       lower.contains('no model installed') ||
+      lower.contains('no model on this phone') ||
+      lower.contains('no model is on this phone') ||
       lower.contains('no ai available') ||
       lower.contains('download a model') ||
       lower.contains('download one');

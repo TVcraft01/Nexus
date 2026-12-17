@@ -151,7 +151,8 @@ class ModelNotFoundException extends OnDeviceAiException {
 /// restart would be a picker that did nothing. Switching is the one place the
 /// old engine is thrown away — leaving two sets of weights in a phone's memory
 /// is how an app gets closed by Android.
-class OnDeviceAiService implements LocalAiService, TextGenerationBackend {
+class OnDeviceAiService
+    implements LocalAiService, TextGenerationBackend, LocalModelPresence {
   OnDeviceAiService({
     OnDeviceModel model = const OnDeviceModel(),
     Llm? llm,
@@ -278,6 +279,7 @@ class OnDeviceAiService implements LocalAiService, TextGenerationBackend {
   }
 
   /// True when a model file is on disk. Cheap, and never a load.
+  @override
   Future<bool> isModelPresent() async {
     final TextGenerationBackend backend = _backend;
     if (backend is LlamaCppBackend) return backend.isModelPresent();
