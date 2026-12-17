@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus/core/agent_contract.dart';
 import 'package:nexus/core/identity.dart' show DeviceInfo;
+import 'package:nexus/core/on_device_model.dart';
 import 'package:nexus/core/paired_devices.dart' as shell
     show PairedDevice, PairedDevices;
 import 'package:nexus/core/store.dart';
@@ -53,6 +54,8 @@ void main() {
 
   setUp(() async {
     tmp = Directory.systemTemp.createTempSync('nexus-peer-ui-');
+    OnDeviceModel.debugDirectoryOverride = () async => tmp;
+    ModelChoice.override = () => ModelChoice(store: MemoryModelChoiceStore());
     store = NexusStore(explicitPath: '${tmp.path}/store.json')
       ..pairingEnabled = true;
     await store.save();
@@ -81,6 +84,9 @@ void main() {
     );
     addTearDown(() async {
       shell.PairedDevices.override = null;
+      OnDeviceModel.debugDirectoryOverride = null;
+      ModelChoice.override = null;
+      ModelChoice.debugReset();
       await mesh.stop();
       if (tmp.existsSync()) tmp.deleteSync(recursive: true);
     });

@@ -14,14 +14,19 @@
 //
 // So this file drives the real Settings screen on both platforms and checks the
 // words, because the words are the feature.
+import 'dart:io' show Directory;
+
 import 'package:flutter/foundation.dart'
     show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus/core/chat_log.dart';
+import 'package:nexus/core/huggingface_catalog.dart';
 import 'package:nexus/core/local_ai_service.dart';
 import 'package:nexus/core/local_library.dart';
 import 'package:nexus/core/log_service.dart';
+import 'package:nexus/core/on_device_ai_service.dart';
+import 'package:nexus/core/on_device_model.dart';
 import 'package:nexus/core/onboarding.dart';
 import 'package:nexus/core/system_prompt.dart';
 import 'package:nexus/core/vision_ai.dart';
@@ -62,6 +67,8 @@ void main() {
     }
   }
 
+  late Directory modelsRoot;
+
   setUp(() {
     LocalAiService.override = () => const _SilentBrain();
     ChatLog.override = () => ChatLog(store: MemoryChatLogStore());
@@ -69,6 +76,9 @@ void main() {
     LocalLibrary.override = () => const _EmptyLibrary();
     SystemPrompt.override = null;
     SystemPrompt.debugReset();
+    modelsRoot = Directory.systemTemp.createTempSync('nexus_ios_models');
+    OnDeviceModel.debugDirectoryOverride = () async => modelsRoot;
+    ModelChoice.override = () => ModelChoice(store: MemoryModelChoiceStore());
   });
 
   tearDown(() {
@@ -83,6 +93,10 @@ void main() {
     LogService.debugReset();
     VisionAiService.defaultFactory = null;
     VisionEngine.override = null;
+    OnDeviceModel.debugDirectoryOverride = null;
+    ModelChoice.override = null;
+    ModelChoice.debugReset();
+    if (modelsRoot.existsSync()) modelsRoot.deleteSync(recursive: true);
   });
 
   /// Opens the app and lands on Settings.
@@ -131,25 +145,53 @@ void main() {
     });
   });
 
+  Future<void> pumpGallery(
+    WidgetTester tester, {
+    required bool visionSupported,
+  }) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: NexusTheme.light(),
+        home: ModelGalleryPage(
+          onDevice: OnDeviceAiService(
+            model: OnDeviceModel(directory: () async => modelsRoot),
+          ),
+          vision: VlmVisionService.test(
+            filesFor: (VisionModelPair pair) =>
+                VisionModelFiles(pair, directory: () async => modelsRoot),
+          ),
+          ramProbe: () async => 8 * 1024 * 1024 * 1024,
+          catalogLoader: () async => HuggingFaceCatalog.saved(),
+          visionSupportedOverride: visionSupported,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
   testWidgets('and is not offered a vision model it cannot load',
       (WidgetTester tester) async {
     await asPlatform(TargetPlatform.iOS, () async {
       await openSettings(tester);
 
-      final Finder vision = find.text('Vision model');
+      // Settings itself no longer offers a download; the gallery is where
+      // models live, and it says why vision is not offered here.
+      expect(find.text('Download model'), findsNothing);
+      await pumpGallery(tester, visionSupported: false);
+
+      final Finder notice = find.text(
+        'Vision models are not supported on this phone.',
+      );
       await tester.scrollUntilVisible(
-        vision,
+        notice,
         200,
         scrollable: find.byType(Scrollable).first,
       );
       await tester.pumpAndSettle();
 
-      // The row is there, and it is a statement, not a download.
-      expect(vision, findsOneWidget);
-      expect(find.text(kVisionModelOnSystemText), findsOneWidget);
-
-      // Nothing that offers to fetch weights the phone cannot run.
-      expect(find.text('Download model'), findsNothing);
+      expect(notice, findsOneWidget);
+      expect(find.text(kVisionModelOnSystemText), findsNothing);
+      expect(find.text('Download'), findsNothing);
       expect(find.byKey(kNexusVisionProgress), findsNothing);
     });
   });
@@ -165,14 +207,16 @@ void main() {
 
       // And the vision rows are the real ones. Android can run the model, so
       // the sentence for a phone that cannot is not on screen.
-      final Finder scrollable = find.byType(Scrollable).first;
+      await pumpGallery(tester, visionSupported: true);
+      final Finder vision = find.text(kVisionSmallLabel);
       await tester.scrollUntilVisible(
-        find.textContaining('SmolVLM'),
+        vision,
         200,
-        scrollable: scrollable,
+        scrollable: find.byType(Scrollable).first,
       );
       await tester.pumpAndSettle();
 
+      expect(vision, findsOneWidget);
       expect(find.text(kVisionModelOnSystemText), findsNothing);
       expect(find.text(kVisionModelMissingText), findsNothing);
     });
