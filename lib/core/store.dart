@@ -116,6 +116,16 @@ class NexusStore {
 
   set clipboardSync(bool value) => _settings()['clipboardSync'] = value;
 
+  /// Whether normal chats are shared with paired devices. On by default, but
+  /// each device must also grant the "Sync chats" permission; local-only and
+  /// incognito chats are never shared whichever way this is set.
+  bool get chatSyncEnabled =>
+      ((_data['settings'] as Map<String, dynamic>?)?['chatSyncEnabled']
+          as bool?) ??
+      true;
+
+  set chatSyncEnabled(bool value) => _settings()['chatSyncEnabled'] = value;
+
   bool get broadcastDiscovery =>
       ((_data['settings'] as Map<String, dynamic>?)?['broadcastDiscovery']
           as bool?) ??

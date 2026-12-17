@@ -51,6 +51,7 @@ part 'mesh_relay.dart';
 part 'mesh_sync.dart';
 part 'mesh_files.dart';
 part 'mesh_permissions.dart';
+part 'mesh_chat_sync.dart';
 
 /// A device that has been paired with us. "Paired" means we share a secret
 /// (the pairing code) and can talk to each other encrypted.
@@ -424,6 +425,13 @@ abstract class _MeshBase extends ChangeNotifier
   final Duration nearbyWindow;
 
   final Map<String, PairedDevice> _paired = {};
+
+  /// Chat sync hooks, installed by the app's [ChatSyncBridge]. Null on a mesh
+  /// with no chat log attached (tests and background-only starts); the mesh
+  /// still answers presence, it just has nothing to share.
+  Map<String, dynamic> Function()? chatSyncSnapshot;
+  FutureOr<void> Function(String from, Map<String, dynamic> state)?
+  onChatSyncReceived;
   final Map<String, DiscoveredDevice> _nearby = {};
   final Map<String, DateTime> _verified = {}; // TCP-verified, by device id
   final Map<String, DateTime> _lastSeen = {}; // any hello/ping, by device id
@@ -1225,6 +1233,7 @@ abstract class _MeshBase extends ChangeNotifier
                 'appVersion': appVersion,
                 'port': store.port,
                 'ips': own,
+                'chatSync': store.chatSyncEnabled,
               },
               id: _newId(),
               ts: DateTime.now().millisecondsSinceEpoch,
@@ -1844,6 +1853,7 @@ abstract class _MeshBase extends ChangeNotifier
             'serial': _serialAnnouncement(),
             NexusMessage.caps: await _capabilityAnnouncement(),
             'brain': brain != null,
+            'chatSync': store.chatSyncEnabled,
             if (_tailscale != null)
               'tailscale': {
                 'online': _tailscale!.online,
@@ -2102,6 +2112,7 @@ abstract class _MeshBase extends ChangeNotifier
 
   Future<void> stop() async {
     _started = false;
+    _resetChatSyncState();
     // The listener goes first: on engine detach the isolate may not live
     // long enough to finish the whole teardown below, and the socket is the
     // one resource a recreated engine in this process cannot reclaim. (Close
@@ -2180,6 +2191,15 @@ abstract class _MeshBase extends ChangeNotifier
   void _clearPermissionState(String peerId);
   String _notAllowedYet(NexusPermission permission);
 
+  /// Chat sync. Implemented by [_MeshChatSync]; the relay hands it an
+  /// encrypted frame and presence tells it whether the peer allows sync.
+  Future<void> _handleChatSync(NexusMessage msg);
+  void _notePeerChatSync(String peerId, bool enabled);
+  void _maybeSyncChats(String peerId);
+  void _clearChatSyncState(String peerId);
+  void _forgetChatSyncPeer(String peerId);
+  void _resetChatSyncState();
+
   /// Adopts knowledge a paired device shared (taught phrase, fact, reminder,
   /// default answer, profile rename). Implemented by [_MeshSync]; the relay
   /// only decides that the frame was authenticated and addressed here.
@@ -2223,6 +2243,7 @@ class MeshService extends _MeshBase
         _MeshSync,
         _MeshFiles,
         _MeshPermissions,
+        _MeshChatSync,
         _MeshOffline {
   /// The canonical mesh port.
   static const int defaultPort = 51820;

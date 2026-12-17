@@ -70,8 +70,8 @@ Future<void> _waitFor(
 
 void main() {
   group('the permission catalogue', () {
-    test('has the five permissions, each with its own switch wording', () {
-      expect(NexusPermission.values.length, 5);
+    test('has the six permissions, each with its own switch wording', () {
+      expect(NexusPermission.values.length, 6);
       expect(
         NexusPermission.controlActions.labelFor('android'),
         'Control phone actions',
@@ -90,6 +90,7 @@ void main() {
         NexusPermission.shareAiModel.labelFor('android'),
         "Share this device's AI model",
       );
+      expect(NexusPermission.syncChats.labelFor('android'), 'Sync chats');
     });
 
     test('wire names round-trip and unknown values are ignored', () {

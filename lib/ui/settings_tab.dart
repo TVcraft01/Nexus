@@ -291,6 +291,17 @@ class _SettingsTabState extends State<SettingsTab> {
     unawaited(mesh.store.save());
   }
 
+  /// Turns chat sync on or off. The permission is still per device, and
+  /// local-only/incognito chats never leave this device either way.
+  Future<void> _setChatSync(bool value) async {
+    final MeshService? mesh = widget.mesh;
+    if (mesh == null || mesh.store.chatSyncEnabled == value) return;
+    setState(() => mesh.store.chatSyncEnabled = value);
+    ChatSyncBridge.enabled.value = value;
+    unawaited(mesh.store.save());
+    unawaited(mesh.pushChatSync());
+  }
+
   /// Sends what is on this device's clipboard now, and says what happened.
   ///
   /// Reading and sending are one action: a text this screen never read is a
@@ -668,6 +679,36 @@ class _SettingsTabState extends State<SettingsTab> {
                 ),
               ),
             ),
+          if (widget.mesh != null) ...<Widget>[
+            const NexusSectionLabel('Chat sync'),
+            NexusRow(
+              key: kNexusChatSyncToggle,
+              title: 'Chat sync',
+              subtitle: widget.mesh!.store.chatSyncEnabled
+                  ? 'Normal chats appear on your paired devices that allow chats.'
+                  : 'Off — every chat stays on this device.',
+              leading: const NexusIconTile(Icons.forum_outlined),
+              trailing: Switch.adaptive(
+                value: widget.mesh!.store.chatSyncEnabled,
+                onChanged: (bool value) => unawaited(_setChatSync(value)),
+              ),
+              onTap: () => unawaited(
+                _setChatSync(!widget.mesh!.store.chatSyncEnabled),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 14),
+              child: Text(
+                'Messages, answers, titles, pins and deletes sync. Photos and '
+                'files stay on the device that has them. Incognito chats and '
+                'chats set to “Keep this chat on this device only” never sync. '
+                'Allow each device in Permissions.',
+                style: NexusType.rowMeta(
+                  context.ui,
+                ).copyWith(height: 1.45),
+              ),
+            ),
+          ],
           // The agent core, given a face. Only where it can really run: a
           // phone has no Ollama and no tool set, and a control that could
           // only refuse is not a control.

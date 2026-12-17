@@ -55,6 +55,8 @@ mixin _MeshPermissions on _MeshBase {
     }
     await store.save();
     await _sendPermissionStateTo(deviceId);
+    _clearChatSyncState(deviceId);
+    _maybeSyncChats(deviceId);
     notifyListeners();
   }
 
@@ -120,7 +122,11 @@ mixin _MeshPermissions on _MeshBase {
         request.id,
         allow ? PermissionAnswer.allowed : PermissionAnswer.notNow,
       );
-      if (allow) await _sendPermissionStateTo(peer.id);
+      if (allow) {
+        await _sendPermissionStateTo(peer.id);
+        _clearChatSyncState(peer.id);
+        _maybeSyncChats(peer.id);
+      }
     }
     notifyListeners();
   }
@@ -206,6 +212,7 @@ mixin _MeshPermissions on _MeshBase {
   void _clearPermissionState(String peerId) {
     _permissionStateSent.remove(peerId);
     _incomingPermissionRequests.removeWhere((r) => r.from == peerId);
+    _forgetChatSyncPeer(peerId);
   }
 
   /// Queues a request card when a guarded action, file request or brain ask
@@ -288,6 +295,8 @@ mixin _MeshPermissions on _MeshBase {
     if (!_paired.containsKey(msg.from)) return;
     _storePeerGrants(msg);
     await store.save();
+    _clearChatSyncState(msg.from);
+    _maybeSyncChats(msg.from);
     notifyListeners();
   }
 
@@ -300,6 +309,8 @@ mixin _MeshPermissions on _MeshBase {
     if (msg.payload.containsKey('granted')) {
       _storePeerGrants(msg);
       await store.save();
+      _clearChatSyncState(msg.from);
+      _maybeSyncChats(msg.from);
       notifyListeners();
     }
   }
