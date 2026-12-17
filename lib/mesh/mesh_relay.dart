@@ -365,7 +365,9 @@ mixin _MeshRelay on _MeshBase {
             proven: proven,
           );
           if (proven) _notePeerBrain(msg.from, payload['brain'] == true);
+          if (proven) _notePeerChatSync(msg.from, payload['chatSync'] == true);
           if (proven) _maybeSyncPermissionState(msg.from);
+          if (proven) _maybeSyncChats(msg.from);
         }
         final name = payload['name'] as String? ?? 'Unknown device';
         final port = (payload['port'] as num?)?.toInt();
@@ -400,6 +402,7 @@ mixin _MeshRelay on _MeshBase {
               'serial': _serialAnnouncement(),
               NexusMessage.caps: await _capabilityAnnouncement(),
               'brain': brain != null,
+              'chatSync': store.chatSyncEnabled,
               if (_tailscale != null)
                 'tailscale': {
                   'online': _tailscale!.online,
@@ -430,7 +433,9 @@ mixin _MeshRelay on _MeshBase {
             proven: proven,
           );
           if (proven) _notePeerBrain(msg.from, payload['brain'] == true);
+          if (proven) _notePeerChatSync(msg.from, payload['chatSync'] == true);
           if (proven) _maybeSyncPermissionState(msg.from);
+          if (proven) _maybeSyncChats(msg.from);
         }
         final name = payload['name'] as String?;
         final port = (payload['port'] as num?)?.toInt();
@@ -605,6 +610,10 @@ mixin _MeshRelay on _MeshBase {
       case NexusMessage.permissionState:
         if (!encrypted) return;
         await _handlePermissionState(msg);
+
+      case NexusMessage.chatSync:
+        if (!encrypted) return;
+        await _handleChatSync(msg);
 
       case NexusMessage.agentResult:
         // The remote device answered our action — complete the pending

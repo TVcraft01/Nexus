@@ -74,6 +74,8 @@ class NexusMessage {
       'permission.answer'; // device → peer: Allow or Not now for that request
   static const permissionState =
       'permission.state'; // device → peer: what this device has granted to it
+  static const chatSync =
+      'chat.sync'; // device → peer: encrypted snapshot of syncable chats
 
   Map<String, dynamic> toJson() => {
     'type': type,

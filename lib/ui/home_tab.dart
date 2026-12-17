@@ -1695,9 +1695,49 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       if (!firstSave) _loadThreadFrom(log);
       return;
     }
+    // A remote merge can add, delete or reorder lines inside the conversation
+    // on screen. Our own saves always leave the thread matching the log, and a
+    // local answer in flight owns the bubbles until it settles.
+    if (_thread.any((NexusMockMessage m) => m.thinking)) return;
+    if (!_threadMatchesLog(log)) {
+      _loadThreadFrom(log);
+      return;
+    }
     if (log.hasChat || _thread.isEmpty) return;
     setState(_thread.clear);
     _scrollToLatest();
+  }
+
+  /// Whether the visible bubbles say the same thing, in the same order, as the
+  /// open session in [log]. Used to notice a sync merge that changed the chat
+  /// on screen without rebuilding the thread on every local save.
+  bool _threadMatchesLog(ChatLog log) {
+    final List<NexusMockMessage> rows = <NexusMockMessage>[
+      for (final NexusMockMessage message in _thread)
+        if (!message.thinking) message,
+    ];
+    final List<ChatEntry> stored = log.entries;
+    if (rows.length != stored.length) return false;
+    for (int i = 0; i < rows.length; i++) {
+      final ChatEntry entry = stored[i];
+      final NexusMockMessage message = rows[i];
+      if (entry.text != message.text ||
+          entry.mine != message.mine ||
+          entry.failed != message.failed ||
+          entry.system != message.system ||
+          entry.ok != message.ok ||
+          entry.imagePath != message.imagePath ||
+          !listEquals(entry.allImagePaths, message.allImagePaths) ||
+          entry.filePath != message.filePath ||
+          entry.attachmentName != message.attachmentName ||
+          entry.visionText != message.visionText ||
+          !listEquals(entry.visionLabels, message.visionLabels) ||
+          entry.reasoning != message.reasoning ||
+          entry.sourceLabel != message.sourceLabel) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /// The conversation *before* the question at [index], as the brain is shown
@@ -3662,6 +3702,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
             : _ChatDrawer(
                 chat: ChatLog.instance,
                 onNewChat: _newChat,
+                onNewIncognito: () => _newChat(incognito: true),
                 onSelect: _selectChat,
               ),
         body: SafeArea(
@@ -3675,6 +3716,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                       ? null
                       : () => _homeScaffold.currentState?.openDrawer(),
                 ),
+              if (!cramped) const _ChatSyncChip(),
               if (!cramped && _hiveBanner)
                 _PcConnectedBanner(
                   onDismiss: () => setState(() => _hiveBanner = false),
@@ -3867,10 +3909,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// Starts a fresh conversation from the drawer. The log notifies, the id
   /// changes, and the listener empties the bubbles — one owner of what is on
   /// screen rather than a second clear here that could race it.
-  void _newChat() {
-    Navigator.of(context).pop();
+  void _newChat({bool incognito = false}) {
+    if (!widget.wide) Navigator.of(context).pop();
     _clarification = null;
-    ChatLog.instance.newChat();
+    ChatLog.instance.newChat(incognito: incognito);
   }
 
   /// Records a thumb on the answer at [index]. A thumb is a choice, not two
@@ -4437,6 +4479,116 @@ class _HiveChip extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+/// The chat's sync filter state, shown as one small pill under the header.
+/// Tapping it opens the chat settings sheet; the pill is the always-visible
+/// answer to "will this conversation sync?" even weeks after the switch was
+/// set.
+class _ChatSyncChip extends StatelessWidget {
+  const _ChatSyncChip();
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.ui;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: NexusLayout.content),
+          child: ListenableBuilder(
+            listenable: ChatLog.instance,
+            builder: (BuildContext context, Widget? _) {
+              final ChatSession? session = ChatLog.instance.activeSession;
+              return ValueListenableBuilder<bool>(
+                valueListenable: ChatSyncBridge.enabled,
+                builder: (BuildContext context, bool syncOn, Widget? _) {
+                  final bool incognito = session?.incognito == true;
+                  final bool localOnly = session?.localOnly == true;
+                  final IconData icon;
+                  final String label;
+                  final Color ink;
+                  final Color bg;
+                  if (incognito) {
+                    icon = Icons.visibility_off_rounded;
+                    label = 'Incognito';
+                    ink = c.textStrong;
+                    bg = c.raised;
+                  } else if (localOnly) {
+                    icon = Icons.smartphone_rounded;
+                    label = 'This device only';
+                    ink = c.textStrong;
+                    bg = c.raised;
+                  } else if (!syncOn) {
+                    icon = Icons.cloud_off_rounded;
+                    label = 'Sync off';
+                    ink = c.textMuted;
+                    bg = c.raised;
+                  } else {
+                    icon = Icons.cloud_done_outlined;
+                    label = 'Synced';
+                    ink = c.accent;
+                    bg = c.accent.withValues(alpha: 0.10);
+                  }
+                  return Tooltip(
+                    message: 'Chat sync settings',
+                    child: Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        key: kNexusChatSyncChip,
+                        borderRadius: const BorderRadius.all(
+                          Radius.circular(20),
+                        ),
+                        onTap: session == null
+                            ? null
+                            : () => showChatSettingsSheet(
+                                context,
+                                sessionId: session.id,
+                              ),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: bg,
+                            borderRadius: const BorderRadius.all(
+                              Radius.circular(20),
+                            ),
+                            border: Border.all(
+                              color: ink.withValues(alpha: 0.24),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Icon(icon, size: 13, color: ink),
+                              const SizedBox(width: 5),
+                              Text(
+                                label,
+                                maxLines: 1,
+                                style: NexusType.rowMeta(c).copyWith(
+                                  fontSize: 11.5,
+                                  height: 1.1,
+                                  color: ink,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              );
+            },
+          ),
+        ),
+      ),
     );
   }
 }

@@ -169,6 +169,7 @@ import 'mesh/file_transfer_service.dart'
         NexusRequestResult,
         ReceivedFile,
         kFileTransferPort;
+import 'mesh/chat_sync_bridge.dart';
 import 'mesh/mesh_lifecycle.dart' show MeshLifecycleObserver;
 import 'mesh/mesh_service.dart'
     show
@@ -1052,6 +1053,11 @@ void main() async {
   // id into `PairIdentity`, so the QR and the announcements agree from the
   // first frame.
   final AppServices services = await startAppServices();
+  // Chat sync rides the encrypted mesh: the same paired devices, with a
+  // per-device permission and per-chat filters. Installed before the shell
+  // draws so a chat edited on this device reaches any peer already online.
+  await ChatLog.instance.attach();
+  ChatSyncBridge.install(mesh: services.mesh, chat: ChatLog.instance);
   // Phase A of models on other devices: a phone asks a paired device's brain
   // through the mesh's existing encrypted RPC and permission guard; a desktop
   // answers those asks with its Ollama brain. The phone keeps its own model
@@ -1461,7 +1467,9 @@ class _NexusUiAppState extends State<NexusUiApp> {
     final NexusPermission? required = action.requiredPermission;
     final bool granted =
         required == null ||
-        (mesh != null ? mesh.hasPermission(action.from, required) : action.permissionGranted);
+        (mesh != null
+            ? mesh.hasPermission(action.from, required)
+            : action.permissionGranted);
     switch (decidePeerRequest(
       permissionGranted: granted,
       policy: action.policy,
@@ -2823,6 +2831,20 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
                     ),
                   ),
                   IconButton(
+                    key: kNexusNewIncognitoChat,
+                    tooltip: 'New incognito chat',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () {
+                      widget.onSelected(0);
+                      ChatLog.instance.newChat(incognito: true);
+                    },
+                    icon: Icon(
+                      Icons.visibility_off_outlined,
+                      size: 19,
+                      color: c.textMuted,
+                    ),
+                  ),
+                  IconButton(
                     key: kNexusNewChat,
                     tooltip: 'New chat',
                     visualDensity: VisualDensity.compact,
@@ -2878,46 +2900,79 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
                           borderRadius: const BorderRadius.all(
                             NexusLayout.tile,
                           ),
-                          child: InkWell(
-                            key: ValueKey<String>('wide-chat-${session.id}'),
-                            borderRadius: const BorderRadius.all(
-                              NexusLayout.tile,
-                            ),
-                            onTap: () => widget.onOpenChat(session.id),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 10,
+                          child: Builder(
+                            builder: (BuildContext rowContext) => InkWell(
+                              key: ValueKey<String>('wide-chat-${session.id}'),
+                              borderRadius: const BorderRadius.all(
+                                NexusLayout.tile,
                               ),
-                              child: Row(
-                                children: <Widget>[
-                                  Icon(
-                                    Icons.chat_bubble_outline_rounded,
-                                    size: 15,
-                                    color: active ? c.accent : c.textMuted,
-                                  ),
-                                  const SizedBox(width: 9),
-                                  Expanded(
-                                    child: Text(
-                                      session.title,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: NexusType.rowTitle(c).copyWith(
-                                        fontSize: 13.5,
-                                        color: active ? c.accent : c.textStrong,
-                                        fontWeight: active
-                                            ? FontWeight.w600
-                                            : FontWeight.w400,
+                              onTap: () => widget.onOpenChat(session.id),
+                              onLongPress: () => unawaited(
+                                _openChatRowMenu(
+                                  context,
+                                  chat: chat,
+                                  session: session,
+                                  anchorContext: rowContext,
+                                ),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 10,
+                                ),
+                                child: Row(
+                                  children: <Widget>[
+                                    Icon(
+                                      Icons.chat_bubble_outline_rounded,
+                                      size: 15,
+                                      color: active ? c.accent : c.textMuted,
+                                    ),
+                                    const SizedBox(width: 9),
+                                    Expanded(
+                                      child: Text(
+                                        session.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: NexusType.rowTitle(c).copyWith(
+                                          fontSize: 13.5,
+                                          color: active
+                                              ? c.accent
+                                              : c.textStrong,
+                                          fontWeight: active
+                                              ? FontWeight.w600
+                                              : FontWeight.w400,
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                  if (session.pinned)
-                                    Icon(
-                                      Icons.push_pin_rounded,
-                                      size: 12,
-                                      color: c.textMuted,
-                                    ),
-                                ],
+                                    if (session.incognito) ...<Widget>[
+                                      const SizedBox(width: 6),
+                                      Icon(
+                                        Icons.visibility_off_rounded,
+                                        key: ValueKey<String>(
+                                          'chat-incognito-${session.id}',
+                                        ),
+                                        size: 12,
+                                        color: c.textMuted,
+                                      ),
+                                    ] else if (session.localOnly) ...<Widget>[
+                                      const SizedBox(width: 6),
+                                      Icon(
+                                        Icons.lock_outline_rounded,
+                                        key: ValueKey<String>(
+                                          'chat-local-${session.id}',
+                                        ),
+                                        size: 12,
+                                        color: c.textMuted,
+                                      ),
+                                    ],
+                                    if (session.pinned)
+                                      Icon(
+                                        Icons.push_pin_rounded,
+                                        size: 12,
+                                        color: c.textMuted,
+                                      ),
+                                  ],
+                                ),
                               ),
                             ),
                           ),
@@ -2931,7 +2986,7 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 8, 20, 14),
               child: Text(
-                'Chats stay on this device.',
+                'Chats stay here unless synced.',
                 style: NexusType.rowMeta(c).copyWith(fontSize: 11),
               ),
             ),
@@ -4596,6 +4651,310 @@ const Key kNexusChatMenu = Key('nexus-chat-menu');
 /// and "the TextField on screen" is no longer a synonym for "the chat draft".
 const Key kNexusComposerField = Key('nexus-composer-field');
 const Key kNexusNewChat = Key('nexus-new-chat');
+const Key kNexusNewIncognitoChat = Key('nexus-new-incognito-chat');
+const Key kNexusChatSyncToggle = Key('nexus-chat-sync-toggle');
+const Key kNexusChatSyncChip = Key('nexus-chat-sync-chip');
+const Key kNexusChatLocalOnlySwitch = Key('chat-local-only-switch');
+const Key kNexusChatIncognitoSwitch = Key('chat-incognito-switch');
+
+/// Opens the compact settings sheet for one chat: the local-only switch and
+/// the incognito switch. The sheet listens to the log so its switches and its
+/// one-line status follow a change immediately.
+Future<void> showChatSettingsSheet(
+  BuildContext context, {
+  required String sessionId,
+}) {
+  final c = context.ui;
+  return showModalBottomSheet<void>(
+    context: context,
+    backgroundColor: c.surface,
+    isScrollControlled: true,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+    ),
+    builder: (BuildContext sheetContext) =>
+        _ChatSettingsSheet(chat: ChatLog.instance, sessionId: sessionId),
+  );
+}
+
+class _ChatSettingsSheet extends StatelessWidget {
+  const _ChatSettingsSheet({required this.chat, required this.sessionId});
+
+  final ChatLog chat;
+  final String sessionId;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.ui;
+    return SafeArea(
+      top: false,
+      child: ListenableBuilder(
+        listenable: chat,
+        builder: (BuildContext context, Widget? _) {
+          ChatSession? session;
+          for (final ChatSession item in chat.sessions) {
+            if (item.id == sessionId) {
+              session = item;
+              break;
+            }
+          }
+          final ChatSession? current = session;
+          if (current == null) {
+            return Padding(
+              padding: const EdgeInsets.fromLTRB(20, 20, 20, 28),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Text(
+                    'This chat is no longer here.',
+                    style: NexusType.rowTitle(c),
+                  ),
+                  const SizedBox(height: 12),
+                  TextButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: const Text('Close'),
+                  ),
+                ],
+              ),
+            );
+          }
+          return ValueListenableBuilder<bool>(
+            valueListenable: ChatSyncBridge.enabled,
+            builder: (BuildContext context, bool syncOn, Widget? _) {
+              final String status = current.incognito
+                  ? 'Incognito — never syncs, stays local.'
+                  : current.localOnly
+                  ? 'Kept on this device only. Other devices will not get it.'
+                  : !syncOn
+                  ? 'Chat sync is off in Settings, so this chat stays here.'
+                  : 'Chat sync is on. Paired devices that allow chats get a copy.';
+              return Padding(
+                padding: EdgeInsets.fromLTRB(
+                  20,
+                  12,
+                  20,
+                  16 + MediaQuery.viewInsetsOf(context).bottom,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Center(
+                      child: Container(
+                        width: 36,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: c.hairline,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: <Widget>[
+                        Icon(Icons.forum_outlined, size: 20, color: c.accent),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Chat settings',
+                            style: NexusType.rowTitle(c),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Close',
+                          onPressed: () => Navigator.of(context).pop(),
+                          icon: Icon(Icons.close_rounded, color: c.textMuted),
+                        ),
+                      ],
+                    ),
+                    Text(
+                      current.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: NexusType.rowMeta(c).copyWith(color: c.textMuted),
+                    ),
+                    const SizedBox(height: 10),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: c.raised,
+                        borderRadius: const BorderRadius.all(NexusLayout.tile),
+                      ),
+                      child: Text(
+                        status,
+                        style: NexusType.rowMeta(c)
+                            .copyWith(color: c.textStrong, height: 1.4),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    SwitchListTile.adaptive(
+                      key: kNexusChatLocalOnlySwitch,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(
+                        'Keep this chat on this device only',
+                        style: NexusType.rowTitle(c).copyWith(fontSize: 14),
+                      ),
+                      subtitle: Text(
+                        current.incognito
+                            ? 'Incognito chats already stay on this device.'
+                            : 'Never sent to paired devices. Turns sync off for this chat.',
+                        style: NexusType.rowMeta(c),
+                      ),
+                      value: current.localOnly,
+                      onChanged: current.incognito
+                          ? null
+                          : (bool value) => chat.setLocalOnly(sessionId, value),
+                    ),
+                    SwitchListTile.adaptive(
+                      key: kNexusChatIncognitoSwitch,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(
+                        'Incognito chat',
+                        style: NexusType.rowTitle(c).copyWith(fontSize: 14),
+                      ),
+                      subtitle: Text(
+                        'Stays local, always. Never syncs.',
+                        style: NexusType.rowMeta(c),
+                      ),
+                      value: current.incognito,
+                      onChanged: (bool value) =>
+                          chat.setIncognito(sessionId, value),
+                    ),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton(
+                        onPressed: () => Navigator.of(context).pop(),
+                        child: const Text('Done'),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// The hold menu shared by the drawer and the wide sidebar. It opens beside
+/// the row the finger or pointer was on, and its Delete already explains that
+/// a synced chat is removed from paired devices too.
+Future<void> _openChatRowMenu(
+  BuildContext context, {
+  required ChatLog chat,
+  required ChatSession session,
+  required BuildContext anchorContext,
+  bool includeMultiSelect = false,
+  VoidCallback? onMultiSelect,
+}) async {
+  final c = context.ui;
+  final RenderBox? row = anchorContext.findRenderObject() as RenderBox?;
+  final RenderBox? overlay =
+      Overlay.of(context).context.findRenderObject() as RenderBox?;
+  final RelativeRect position = row == null || overlay == null
+      ? const RelativeRect.fromLTRB(32, 120, 32, 32)
+      : RelativeRect.fromRect(
+          Rect.fromPoints(
+            row.localToGlobal(Offset.zero, ancestor: overlay),
+            row.localToGlobal(
+              row.size.bottomRight(Offset.zero),
+              ancestor: overlay,
+            ),
+          ),
+          Offset.zero & overlay.size,
+        );
+  final String? action = await showMenu<String>(
+    context: context,
+    position: position,
+    color: c.surface,
+    elevation: 6,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.all(NexusLayout.tile),
+    ),
+    items: <PopupMenuEntry<String>>[
+      PopupMenuItem<String>(
+        key: const ValueKey<String>('chat-menu-rename'),
+        value: 'rename',
+        child: _ChatMenuLine(
+          icon: Icons.edit_outlined,
+          label: 'Rename',
+          color: c.textStrong,
+        ),
+      ),
+      PopupMenuItem<String>(
+        key: const ValueKey<String>('chat-menu-pin'),
+        value: 'pin',
+        child: _ChatMenuLine(
+          icon: session.pinned
+              ? Icons.push_pin_rounded
+              : Icons.push_pin_outlined,
+          label: session.pinned ? 'Unpin' : 'Pin',
+          color: c.textStrong,
+        ),
+      ),
+      if (includeMultiSelect)
+        PopupMenuItem<String>(
+          key: const ValueKey<String>('chat-menu-multiselect'),
+          value: 'multiselect',
+          child: _ChatMenuLine(
+            icon: Icons.checklist_rounded,
+            label: 'Multi-select',
+            color: c.textStrong,
+          ),
+        ),
+      const PopupMenuDivider(height: 1),
+      PopupMenuItem<String>(
+        key: const ValueKey<String>('chat-menu-delete'),
+        value: 'delete',
+        child: _ChatMenuLine(
+          icon: Icons.delete_outline_rounded,
+          label: 'Delete',
+          color: c.danger,
+        ),
+      ),
+    ],
+  );
+  if (!context.mounted || action == null) return;
+  switch (action) {
+    case 'rename':
+      final String? name = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => _RenameChatDialog(initial: session.title),
+      );
+      if (name != null && name.trim().isNotEmpty) {
+        chat.renameSession(session.id, name);
+      }
+      break;
+    case 'pin':
+      chat.togglePinned(session.id);
+      break;
+    case 'multiselect':
+      onMultiSelect?.call();
+      break;
+    case 'delete':
+      if (!context.mounted) return;
+      final bool confirmed = await showNexusConfirm(
+        context,
+        title: 'Delete chat?',
+        message: session.syncable
+            ? 'This deletes “${session.title}” here and on paired devices '
+                  'that synced it. There is no cloud copy, and nothing can '
+                  'be recovered.'
+            : 'This deletes “${session.title}” on this device. Nothing was '
+                  'uploaded, and nothing can be recovered.',
+        confirmLabel: 'Delete',
+      );
+      if (confirmed) {
+        chat.deleteSessions(<String>[session.id]);
+      }
+      break;
+  }
+}
 
 /// The conversations drawer: New chat, then every past chat grouped by the day
 /// it was last spoken in.
@@ -4608,11 +4967,13 @@ class _ChatDrawer extends StatefulWidget {
   const _ChatDrawer({
     required this.chat,
     required this.onNewChat,
+    required this.onNewIncognito,
     required this.onSelect,
   });
 
   final ChatLog chat;
   final VoidCallback onNewChat;
+  final VoidCallback onNewIncognito;
   final ValueChanged<String> onSelect;
 
   @override
@@ -4644,112 +5005,15 @@ class _ChatDrawerState extends State<_ChatDrawer> {
   /// the bottom of the screen. Four short actions belong beside the chat they
   /// act on; a sheet made the user travel the whole screen to reach them and
   /// covered the list they were choosing from.
-  Future<void> _openMenu(
-    ChatSession session,
-    BuildContext anchorContext,
-  ) async {
-    final c = context.ui;
-    final RenderBox? row = anchorContext.findRenderObject() as RenderBox?;
-    final RenderBox? overlay =
-        Overlay.of(context).context.findRenderObject() as RenderBox?;
-    final RelativeRect position = row == null || overlay == null
-        ? const RelativeRect.fromLTRB(32, 120, 32, 32)
-        : RelativeRect.fromRect(
-            Rect.fromPoints(
-              row.localToGlobal(Offset.zero, ancestor: overlay),
-              row.localToGlobal(
-                row.size.bottomRight(Offset.zero),
-                ancestor: overlay,
-              ),
-            ),
-            Offset.zero & overlay.size,
-          );
-    final String? action = await showMenu<String>(
-      context: context,
-      position: position,
-      color: c.surface,
-      elevation: 6,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.all(NexusLayout.tile),
-      ),
-      items: <PopupMenuEntry<String>>[
-        PopupMenuItem<String>(
-          key: const ValueKey<String>('chat-menu-rename'),
-          value: 'rename',
-          child: _ChatMenuLine(
-            icon: Icons.edit_outlined,
-            label: 'Rename',
-            color: c.textStrong,
-          ),
-        ),
-        PopupMenuItem<String>(
-          key: const ValueKey<String>('chat-menu-pin'),
-          value: 'pin',
-          child: _ChatMenuLine(
-            icon: session.pinned
-                ? Icons.push_pin_rounded
-                : Icons.push_pin_outlined,
-            label: session.pinned ? 'Unpin' : 'Pin',
-            color: c.textStrong,
-          ),
-        ),
-        PopupMenuItem<String>(
-          key: const ValueKey<String>('chat-menu-multiselect'),
-          value: 'multiselect',
-          child: _ChatMenuLine(
-            icon: Icons.checklist_rounded,
-            label: 'Multi-select',
-            color: c.textStrong,
-          ),
-        ),
-        const PopupMenuDivider(height: 1),
-        PopupMenuItem<String>(
-          key: const ValueKey<String>('chat-menu-delete'),
-          value: 'delete',
-          child: _ChatMenuLine(
-            icon: Icons.delete_outline_rounded,
-            label: 'Delete',
-            color: c.danger,
-          ),
-        ),
-      ],
-    );
-    if (!mounted || action == null) return;
-    switch (action) {
-      case 'rename':
-        await _rename(session);
-        break;
-      case 'pin':
-        widget.chat.togglePinned(session.id);
-        break;
-      case 'multiselect':
-        _startSelecting(session.id);
-        break;
-      case 'delete':
-        final bool confirmed = await showNexusConfirm(
-          context,
-          title: 'Delete chat?',
-          message:
-              'This deletes “${session.title}” on this device. Nothing was '
-              'uploaded, and nothing can be recovered.',
-          confirmLabel: 'Delete',
-        );
-        if (confirmed && mounted) {
-          widget.chat.deleteSessions(<String>[session.id]);
-        }
-        break;
-    }
-  }
-
-  Future<void> _rename(ChatSession session) async {
-    final String? name = await showDialog<String>(
-      context: context,
-      builder: (dialogContext) => _RenameChatDialog(initial: session.title),
-    );
-    if (name != null && name.trim().isNotEmpty) {
-      widget.chat.renameSession(session.id, name);
-    }
-  }
+  Future<void> _openMenu(ChatSession session, BuildContext anchorContext) =>
+      _openChatRowMenu(
+        context,
+        chat: widget.chat,
+        session: session,
+        anchorContext: anchorContext,
+        includeMultiSelect: true,
+        onMultiSelect: () => _startSelecting(session.id),
+      );
 
   void _toggleGroup(List<ChatSession> group) {
     final bool all = group.every(
@@ -4774,7 +5038,8 @@ class _ChatDrawerState extends State<_ChatDrawer> {
       title: 'Delete ${count == 1 ? 'chat' : 'chats'}?',
       message:
           'This deletes ${count == 1 ? '1 conversation' : '$count conversations'} '
-          'on this device. Nothing was uploaded, and nothing can be recovered.',
+          'on this device, and removes synced chats from paired devices too. '
+          'Nothing can be recovered.',
       confirmLabel: 'Delete',
     );
     if (!confirmed || !mounted) return;
@@ -4791,8 +5056,8 @@ class _ChatDrawerState extends State<_ChatDrawer> {
       context,
       title: 'Delete all chats?',
       message:
-          'This deletes every conversation on this device. Nothing was '
-          'uploaded, and nothing can be recovered.',
+          'This deletes every conversation on this device, and removes synced '
+          'chats from paired devices too. Nothing can be recovered.',
       confirmLabel: 'Delete all',
     );
     if (!confirmed || !mounted) return;
@@ -4879,25 +5144,42 @@ class _ChatDrawerState extends State<_ChatDrawer> {
             if (!_selecting)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
-                child: FilledButton.icon(
-                  key: kNexusNewChat,
-                  onPressed: widget.onNewChat,
-                  style: FilledButton.styleFrom(
-                    backgroundColor: c.accent,
-                    // The accent may be white (or any pale custom colour): white
-                    // type on it is an invisible button. The palette's onAccent
-                    // is the contrast pair the rest of the app already uses.
-                    foregroundColor: c.onAccent,
-                    minimumSize: const Size.fromHeight(48),
-                    shape: const RoundedRectangleBorder(
-                      borderRadius: BorderRadius.all(NexusLayout.tile),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    FilledButton.icon(
+                      key: kNexusNewChat,
+                      onPressed: widget.onNewChat,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: c.accent,
+                        // The accent may be white (or any pale custom colour):
+                        // white type on it is an invisible button. The
+                        // palette's onAccent is the contrast pair the rest of
+                        // the app already uses.
+                        foregroundColor: c.onAccent,
+                        minimumSize: const Size.fromHeight(48),
+                        shape: const RoundedRectangleBorder(
+                          borderRadius: BorderRadius.all(NexusLayout.tile),
+                        ),
+                      ),
+                      icon: const Icon(
+                        Icons.add_comment_outlined,
+                        size: NexusLayout.icon,
+                      ),
+                      label: const Text('New Chat'),
                     ),
-                  ),
-                  icon: const Icon(
-                    Icons.add_comment_outlined,
-                    size: NexusLayout.icon,
-                  ),
-                  label: const Text('New Chat'),
+                    const SizedBox(height: 6),
+                    TextButton.icon(
+                      key: kNexusNewIncognitoChat,
+                      onPressed: widget.onNewIncognito,
+                      style: TextButton.styleFrom(
+                        foregroundColor: c.textMuted,
+                        minimumSize: const Size.fromHeight(40),
+                      ),
+                      icon: const Icon(Icons.visibility_off_outlined, size: 17),
+                      label: const Text('New incognito chat'),
+                    ),
+                  ],
                 ),
               ),
             Expanded(
@@ -5039,8 +5321,8 @@ class _ChatDrawerState extends State<_ChatDrawer> {
                 _selecting
                     ? 'Tap more chats to add them. Use the checkbox on a date '
                           'to pick the whole group.'
-                    : 'Chats stay on this device. Long-press one to rename, '
-                          'pin, multi-select, or delete.',
+                    : 'Chats stay here unless synced. Long-press one to '
+                          'rename, pin, multi-select, or delete.',
                 style: NexusType.rowMeta(c).copyWith(fontSize: 11),
               ),
             ),
@@ -5176,6 +5458,25 @@ class _ChatDrawerRow extends StatelessWidget {
                       ),
                     ),
                   ),
+                  // A local-only or private chat is marked at a glance so a
+                  // filter set once is still visible weeks later.
+                  if (session.incognito) ...<Widget>[
+                    const SizedBox(width: 6),
+                    Icon(
+                      Icons.visibility_off_rounded,
+                      key: ValueKey<String>('chat-incognito-${session.id}'),
+                      size: 13,
+                      color: c.textMuted,
+                    ),
+                  ] else if (session.localOnly) ...<Widget>[
+                    const SizedBox(width: 6),
+                    Icon(
+                      Icons.lock_outline_rounded,
+                      key: ValueKey<String>('chat-local-${session.id}'),
+                      size: 13,
+                      color: c.textMuted,
+                    ),
+                  ],
                   // The only mark a pinned chat gets. A row at the top of the
                   // list is already in the pinned position; the glyph is what
                   // explains the exception to the date order without a heading
@@ -6901,11 +7202,14 @@ class _PermissionRequestCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 6),
-          for (final NexusPermission permission in request.permissions) ...<Widget>[
+          for (final NexusPermission permission
+              in request.permissions) ...<Widget>[
             Text(
               '${permission.labelFor(platform)} — '
               '${permission.descriptionFor(platform)}',
-              key: ValueKey<String>('permission-request-item-${permission.name}'),
+              key: ValueKey<String>(
+                'permission-request-item-${permission.name}',
+              ),
               style: NexusType.rowMeta(c).copyWith(height: 1.35),
             ),
             const SizedBox(height: 4),
@@ -7885,10 +8189,7 @@ class _ConnectedDeviceCardState extends State<_ConnectedDeviceCard> {
                               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                               textStyle: NexusType.rowMeta(c),
                             ),
-                            icon: const Icon(
-                              Icons.link_off_rounded,
-                              size: 16,
-                            ),
+                            icon: const Icon(Icons.link_off_rounded, size: 16),
                             label: const Text(
                               'Unpair',
                               maxLines: 1,
