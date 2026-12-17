@@ -230,6 +230,27 @@ also checks that `fastPathAction` and `fastPathReply` stay local.
   used `RelayMode.n0Default`, which left relays on; the lab commit turned them
   off and the Settings sentence now says so. `IrohLink.relaysDisabled` is
   `true` and is checked before a dial.
+- **Fixed PC port.** The iroh plugin cannot bind a chosen port, so on Linux,
+  Windows and macOS the desktop app uses a small UDP forwarder (`IrohUdpRelay`)
+  on one fixed port, `kIrohFixedPort = 51823`. The endpoint still binds a random
+  localhost port; the forwarder listens on 51823 and passes each remote peer to
+  the endpoint. The ticket lists only IPv4 direct addresses on 51823, so the
+  port a firewall must allow never changes and the ticket is stable across
+  restarts. `startAppServices` chooses 51823 once on first desktop start, saves
+  it in the PC store as `irohFixedPort`, and passes it to `IrohLink`. If port
+  51823 is busy, the link logs that and keeps its random port. Android sends 0
+  and keeps a random port. Local UDP discovery already uses 51822, so 51822
+  cannot be the fixed port.
+- **Ticket refresh.** Every proven mesh ping and pong carries the sender's
+  public iroh ticket in an `iroh` field. When a paired peer receives one,
+  `_notePeerIrohTicket` checks the ticket prefix, updates the paired row's
+  `irohTicket`, saves the store and notifies listeners. A stranger or an
+  unproven frame cannot change it. This replaces a stale phone-side PC ticket
+  after a PC restart without any PC-first dial.
+- **Firewall rule for the PC.** Add once on the PC:
+  `sudo ufw allow from 10.66.167.0/24 to any port 51823 proto udp comment 'Nexus iroh fixed port'`.
+  Until that rule exists, a phone dial to the PC's default port 51823 is
+  dropped by ufw with default deny inbound.
 - **Failures.** No mid-answer reconnect. A failure before the first token falls
   back to Phase A; a failure after the first token stops and offers
   "Try on the PC". The lab screen shows the last failure code and that action.
@@ -263,8 +284,14 @@ also checks that `fastPathAction` and `fastPathReply` stay local.
   model mismatch, revocation mid-session, reordered tensor, one endpoint each.
 - `test/split_lab_page_test.dart`: the screen is default off; flipping the
   switch opts in and saves.
-- Real iroh: `test/iroh_real_link_test.dart` loads the native library and
-  moves bytes both ways.
+- Fixed PC port: `test/iroh_fixed_port_test.dart` checks the forwarder moves
+  datagrams both ways on its fixed port, a second bind reports the port busy,
+  and `IrohLink` publishes the fixed-port ticket only when a fixed port is set.
+  `test/authenticated_presence_test.dart` checks that paired peers refresh and
+  save each other's direct ticket from presence pings.
+- Real iroh: `test/iroh_real_link_test.dart` loads the native library, moves
+  bytes both ways, and checks a fixed-port endpoint advertises only that port
+  in its ticket and accepts a real QUIC dial through it.
 - Two-process Linux: `tool/split_lab_e2e.sh` starts two real app processes
   (`NEXUS_SPLIT_LAB_ROLE=stage|coord`, shared temporary `NEXUS_SPLIT_LAB_DIR`),
   writes each endpoint's ticket to the temp folder, pairs the two lab stores
@@ -302,16 +329,30 @@ also checks that `fastPathAction` and `fastPathReply` stay local.
   binds an ephemeral UDP port, so the phone's first direct dial timed out as
   `no_direct_route`. A firewall-rule approval prompt timed out, and the run
   above used a test-only workaround: the PC dialled the phone's ticket first
-  so ufw saw the phone's replies as an established flow. For real use, the PC
-  firewall must allow UDP from paired devices to the PC's iroh port, or iroh
-  must bind a fixed allowed port. The ticket also carries that ephemeral port,
-  so a PC restart changes the ticket and the phone's stored ticket goes stale.
-- To run the phone side: turn on the Model split lab switch in Settings on the
-  phone and on the PC, pair the PC over direct iroh (Reach this device from
-  anywhere), grant "Help run split AI models" on the PC, and allow direct UDP
-  to the PC's iroh endpoint. If Android later blocks a start while the phone is
-  locked, unlock the phone once, keep Nexus open and on the charger, and keep
-  the PC reachable.
+  so ufw saw the phone's replies as an established flow. That limit is now
+  fixed in code by the fixed PC port and ticket refresh above; only the
+  firewall rule remains to add once.
+- Real phone + PC run with the fixed port (Samsung A25 as coordinator, Linux
+  PC as stage, release APK on the phone with data kept): the PC helper started
+  with the real PC store, chose and saved 51823 on first start (`storedPort=51823
+  fixedPort=51823 ticketLen=71`), and never dialled the phone. The approval
+  prompt for the port-51823 firewall rule timed out again, so for this live run
+  the PC store used port 47999, inside the existing firewall-allowed UDP range
+  47998:48010. The phone held a stale PC ticket from the previous run; mesh
+  presence pings and pongs refreshed it, then the first tap on "Run reference
+  split" passed: 6 tokens, one-device match yes, prepare 36 ms, prefill 10 ms,
+  token intervals 4, 6, 4, 5, 7 ms, round-trip mean 6 ms (samples 10, 4, 6, 4,
+  5, 7 ms), jitter 3 ms, 866.7 bytes per token, 0 aborts, 0 fallbacks, 0 PC
+  offers, runs 1, tokens 6. The gate kept Phase A because the PC-only reference
+  was 0 ms. After the run the PC store was set back to `irohFixedPort=51823`;
+  no PC-first dial was used. The phone received no debug ticket display and ran
+  the release build.
+- To run the phone side: run the one-line ufw rule for UDP 51823 on the PC,
+  turn on the Model split lab switch in Settings on the phone and on the PC,
+  pair the PC over direct iroh (Reach this device from anywhere), and grant
+  "Help run split AI models" on the PC. If Android later blocks a start while
+  the phone is locked, unlock the phone once, keep Nexus open and on the
+  charger, and keep the PC reachable.
 
 ## Honest status
 
@@ -320,12 +361,13 @@ also checks that `fastPathAction` and `fastPathReply` stay local.
   model; it does not split a real GGUF model and does not answer chat.
 - iroh now runs direct-local only on both mesh and split ALPNs: relays and
   hosted discovery are disabled, and the Settings status sentence says so.
-- Reference-model measurements above come from the two-process Linux run and
-  the real phone + PC run. The tensor-shape estimates earlier in this document
+-   Reference-model measurements above come from the two-process Linux run and
+  the real phone + PC runs. The tensor-shape estimates earlier in this document
   are not measurements; replace them only with real runs on the target phone
-  and PC. The real pair used a debug build on the phone only to show the
-  public ticket during the test; the release APK was reinstalled afterwards
-  with the app data kept.
+  and PC. The first real run used a debug build on the phone only to show the
+  public ticket during the test, and the release APK was reinstalled afterwards
+  with the app data kept. The later fixed-port run used the release APK on the
+  phone with no ticket display.
 - The likely outcome on Wi-Fi is still that pipeline splitting helps only for
   models too large for one device and only on a stable, low-jitter link. For
   everyday chat, phase A's whole-question routing is simpler, faster and easier

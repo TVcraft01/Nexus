@@ -196,4 +196,91 @@ void main() {
     },
     timeout: const Timeout(Duration(minutes: 4)),
   );
+
+  test(
+    'a fixed-port endpoint publishes that port and receives dials through it',
+    () async {
+      try {
+        await iroh.Iroh.init();
+      } on Object catch (error) {
+        if (_requireNative) {
+          fail(
+            'the iroh native library did not load (${error.runtimeType}), and '
+            'this run requires it',
+          );
+        }
+        markTestSkipped(
+          'no native iroh library on this machine (${error.runtimeType})',
+        );
+        return;
+      }
+      final RawDatagramSocket probe = await RawDatagramSocket.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      final int fixedPort = probe.port;
+      probe.close();
+
+      final IrohLink listener = IrohLink(
+        IrohFlutterEndpoint.bind,
+        attachTimeout: const Duration(seconds: 90),
+        fixedPort: fixedPort,
+      );
+      final IrohLink dialer = IrohLink(
+        IrohFlutterEndpoint.bind,
+        attachTimeout: const Duration(seconds: 90),
+      );
+      Socket? client;
+      Socket? server;
+      try {
+        await listener.start(_payload(32, 11));
+        expect(listener.status, IrohStatus.ready, reason: listener.sentence);
+        expect(listener.fixedLocalPort, fixedPort);
+
+        bool advertisesFixed = false;
+        for (int i = 0; i < 100; i++) {
+          final iroh.EndpointAddr addr = IrohTicket.decode(listener.ticket);
+          advertisesFixed = addr.ipAddrs.any(
+            (String entry) => entry.endsWith(':$fixedPort'),
+          );
+          if (advertisesFixed) break;
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        expect(
+          advertisesFixed,
+          isTrue,
+          reason: 'every direct address in the ticket uses the fixed port',
+        );
+
+        await dialer.start(_payload(32, 200));
+        expect(dialer.status, IrohStatus.ready, reason: dialer.sentence);
+        final Completer<Socket> accepted = Completer<Socket>();
+        listener.onInbound = (Socket socket) {
+          if (!accepted.isCompleted) accepted.complete(socket);
+        };
+        final Socket? dialled = await dialer.linkTo(
+          'endpoint-a',
+          listener.ticket,
+        );
+        expect(dialled, isNotNull, reason: 'dial through the fixed port failed');
+        client = dialled;
+        final Uint8List payload = _payload(1024, 5);
+        client!.add(payload);
+        await client.flush();
+        final Socket atA = await accepted.future.timeout(
+          const Duration(seconds: 30),
+        );
+        server = atA;
+        final _Collector collector = _Collector(atA);
+        expect(await collector.take(payload.length), payload);
+        await collector.cancel();
+      } finally {
+        client?.destroy();
+        server?.destroy();
+        listener.dispose();
+        dialer.dispose();
+      }
+    },
+    timeout: const Timeout(Duration(minutes: 4)),
+  );
 }

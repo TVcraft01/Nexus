@@ -145,6 +145,16 @@ class NexusStore {
 
   set irohReach(bool value) => _settings()['irohReach'] = value;
 
+  /// The fixed local UDP port this PC's iroh endpoint publishes and forwards
+  /// on, chosen once on first start and kept so a firewall rule stays valid
+  /// and the ticket is stable across restarts. 0 means not chosen.
+  int get irohFixedPort =>
+      ((_data['settings'] as Map<String, dynamic>?)?['irohFixedPort'] as num?)
+          ?.toInt() ??
+      0;
+
+  set irohFixedPort(int value) => _settings()['irohFixedPort'] = value;
+
   /// Whether the Model split lab is on. OFF on a fresh install: the lab is an
   /// opt-in experiment and normal chat never routes through it.
   bool get splitLabEnabled =>
