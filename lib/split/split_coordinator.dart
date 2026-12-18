@@ -6,7 +6,8 @@
 // the first token it stops and offers "Try on the PC" (see split_metrics.dart).
 //
 // Prompt text stays here. Only hidden-state tensors and one sampled token at a
-// time cross the messenger.
+// time cross the messenger. The model compute lives behind [SplitPrefixCompute]
+// so the same machine drives the tiny reference model and the real GGUF model.
 library;
 
 import 'dart:async';
@@ -16,28 +17,52 @@ import 'dart:typed_data';
 import 'reference_model.dart';
 import 'split_messenger.dart';
 import 'split_metrics.dart';
+import 'split_models.dart';
 import 'split_protocol.dart';
 
 class SplitCoordinator {
   SplitCoordinator({
+    required SplitMessenger messenger,
+    required ReferencePrefix prefix,
+    required String modelHash,
+    required String tokenizerHash,
+    required int maxTokens,
+    SplitDeadlines deadlines = const SplitDeadlines(),
+    SplitMetrics? metrics,
+    Random? random,
+    SplitModelProgress? onProgress,
+  }) : this.model(
+         messenger: messenger,
+         prefix: ReferencePrefixCompute(
+           prefix,
+           modelHash: modelHash,
+           tokenizerHash: tokenizerHash,
+         ),
+         maxTokens: maxTokens,
+         deadlines: deadlines,
+         metrics: metrics,
+         random: random,
+         onProgress: onProgress,
+       );
+
+  SplitCoordinator.model({
     required this.messenger,
-    required this.prefix,
-    required this.modelHash,
-    required this.tokenizerHash,
+    required SplitPrefixCompute prefix,
     required this.maxTokens,
     this.deadlines = const SplitDeadlines(),
     SplitMetrics? metrics,
     Random? random,
-  }) : metrics = metrics ?? SplitMetrics(),
+    this.onProgress,
+  }) : _prefix = prefix,
+       metrics = metrics ?? SplitMetrics(),
        _random = random ?? Random.secure();
 
   final SplitMessenger messenger;
-  final ReferencePrefix prefix;
-  final String modelHash;
-  final String tokenizerHash;
+  final SplitPrefixCompute _prefix;
   final int maxTokens;
   final SplitDeadlines deadlines;
   final SplitMetrics metrics;
+  final SplitModelProgress? onProgress;
   final Random _random;
   final Stopwatch _clock = Stopwatch()..start();
 
@@ -57,6 +82,7 @@ class SplitCoordinator {
   bool _finished = true;
   bool _inFlight = false;
   bool _healthOnly = false;
+  int _runStartUs = 0;
 
   bool get isBusy => !_finished || _inFlight;
 
@@ -96,7 +122,7 @@ class SplitCoordinator {
     }
   }
 
-  /// Runs the reference prompt through the split and returns the outcome.
+  /// Runs the fixed prompt through the split and returns the outcome.
   /// [prompt] is tokenized locally and never logged or sent as text.
   Future<SplitRunResult> run({String prompt = kRefDefaultPrompt}) async {
     if (!_finished || _inFlight) {
@@ -110,12 +136,39 @@ class SplitCoordinator {
       );
     }
     _healthOnly = false;
-    _promptTokens = prefix.tokenize(prompt);
+    _runStartUs = _nowUs();
+    metrics.prefixMs = 0;
+    metrics.firstTokenMs = 0;
+    metrics.totalMs = 0;
+    metrics.tokenIntervalsMs.clear();
+    metrics.rttMs.clear();
+    metrics.stepRttMs.clear();
+    try {
+      await _prefix.reset();
+      _promptTokens = await _prefix.tokenize(prompt);
+    } catch (_) {
+      return _localFailure(SplitErrorCode.modelLoadFailed);
+    }
     final String session = _startSession();
     _runCompleter = Completer<SplitRunResult>();
     // Fire the flow; every path completes [_runCompleter] through _succeed/_fail.
     unawaited(_runFlow(session).catchError((Object _) {}));
     return _runCompleter!.future;
+  }
+
+  SplitRunResult _localFailure(String code) {
+    metrics.runs++;
+    metrics.recordFailure(code, tokensBeforeFailure: 0);
+    final SplitRunResult result = SplitRunResult(
+      ok: false,
+      sessionId: '',
+      tokens: const <int>[],
+      metrics: metrics,
+      errorCode: code,
+      failureAction: SplitFailureAction.fallbackToPhaseA,
+    );
+    onProgress?.call('done', 0);
+    return result;
   }
 
   String _startSession() {
@@ -147,54 +200,66 @@ class SplitCoordinator {
   Future<void> _runFlow(String session) async {
     // 1. prepare -> ready
     final int prepareStarted = _nowUs();
+    onProgress?.call('preparing', 0);
     final SplitMessage ready = await _request(
       SplitMessage.prepare(
         sessionId: session,
         seq: _nextSeq(),
-        modelHash: modelHash,
-        tokenizerHash: tokenizerHash,
-        layerCut: kRefLayerCut,
-        tensor: ReferenceModel.specTensor(),
+        modelHash: _prefix.modelHash,
+        tokenizerHash: _prefix.tokenizerHash,
+        layerCut: _prefix.layerCut,
+        tensor: _prefix.specTensor(),
         maxTokens: maxTokens,
       ),
       SplitMessageType.ready,
       deadlines.prepare,
     );
     if (_finished) return;
-    if (ready.modelHash != modelHash) {
+    if (ready.modelHash != _prefix.modelHash) {
       _fail(SplitErrorCode.modelMismatch);
       return;
     }
-    if (ready.tokenizerHash != tokenizerHash) {
+    if (ready.tokenizerHash != _prefix.tokenizerHash) {
       _fail(SplitErrorCode.tokenizerMismatch);
       return;
     }
-    if (ready.layerCut != kRefLayerCut ||
-        ready.totalLayers != kRefTotalLayers) {
+    if (ready.layerCut != _prefix.layerCut ||
+        ready.totalLayers != _prefix.totalLayers) {
       _fail(SplitErrorCode.layerCutMismatch);
       return;
     }
+    final int hiddenDim = _prefix.hiddenDim;
     final SplitTensor? readySpec = ready.tensor;
     if (readySpec == null ||
         readySpec.shape.length != 1 ||
-        readySpec.shape[0] != kRefDim) {
+        readySpec.shape[0] != hiddenDim) {
       _fail(SplitErrorCode.tensorMismatch);
       return;
     }
     metrics.prepareMs = ((_nowUs() - prepareStarted) / 1000).round();
 
-    // 2. prefill -> first token at position 0
-    final List<Float32List> hiddenRows = prefix.hiddenForPrompt(_promptTokens);
-    final Float32List flat = Float32List(hiddenRows.length * kRefDim);
+    // 2. prefill -> first token
+    onProgress?.call('prefilling', 0);
+    final int prefixStarted = _nowUs();
+    final List<Float32List> hiddenRows = await _prefix.hiddenForPrompt(
+      _promptTokens,
+    );
+    metrics.prefixMs = ((_nowUs() - prefixStarted) / 1000).round();
+    if (_finished) return;
+    if (hiddenRows.isEmpty) {
+      _fail(SplitErrorCode.badMessage, message: 'empty prompt');
+      return;
+    }
+    final Float32List flat = Float32List(hiddenRows.length * hiddenDim);
     for (int r = 0; r < hiddenRows.length; r++) {
-      flat.setRange(r * kRefDim, (r + 1) * kRefDim, hiddenRows[r]);
+      flat.setRange(r * hiddenDim, (r + 1) * hiddenDim, hiddenRows[r]);
     }
     final int prefillStarted = _nowUs();
     final SplitMessage first = await _request(
       SplitMessage.prefill(
         sessionId: session,
         seq: _nextSeq(),
-        tensor: SplitTensor(<int>[hiddenRows.length, kRefDim], flat),
+        tensor: SplitTensor(<int>[hiddenRows.length, hiddenDim], flat),
       ),
       SplitMessageType.token,
       deadlines.prefill,
@@ -203,25 +268,31 @@ class SplitCoordinator {
     if (_finished) return;
     final int firstAt = _nowUs();
     metrics.prefillMs = ((firstAt - prefillStarted) / 1000).round();
+    metrics.firstTokenMs = ((firstAt - _runStartUs) / 1000).round();
     metrics.rttMs.add(metrics.prefillMs);
     _tokens.add(first.token!);
+    onProgress?.call('generating', _tokens.length);
     int lastTokenAt = firstAt;
-    if (first.done == true || first.token == kRefEosToken) {
-      _succeed(session);
+    if (first.done == true || _tokens.length >= maxTokens) {
+      await _succeed(session);
       return;
     }
 
     // 3. one step per token, strictly in position order
     while (_tokens.length < maxTokens) {
-      final int pos = _tokens.length;
-      final Float32List hidden = prefix.hiddenForToken(_tokens.last);
+      final int pos = _promptTokens.length + _tokens.length - 1;
+      final Float32List hidden = await _prefix.hiddenForToken(
+        _tokens.last,
+        pos,
+      );
+      if (_finished) return;
       final int stepStarted = _nowUs();
       final SplitMessage tok = await _request(
         SplitMessage.step(
           sessionId: session,
           seq: _nextSeq(),
           pos: pos,
-          tensor: SplitTensor(<int>[kRefDim], hidden),
+          tensor: SplitTensor(<int>[hiddenDim], hidden),
         ),
         SplitMessageType.token,
         deadlines.step,
@@ -229,13 +300,16 @@ class SplitCoordinator {
       );
       if (_finished) return;
       final int at = _nowUs();
+      final int stepMs = ((at - stepStarted) / 1000).round();
       metrics.tokenIntervalsMs.add(((at - lastTokenAt) / 1000).round());
-      metrics.rttMs.add(((at - stepStarted) / 1000).round());
+      metrics.rttMs.add(stepMs);
+      metrics.stepRttMs.add(stepMs);
       lastTokenAt = at;
       _tokens.add(tok.token!);
-      if (tok.done == true || tok.token == kRefEosToken) break;
+      onProgress?.call('generating', _tokens.length);
+      if (tok.done == true || _tokens.length >= maxTokens) break;
     }
-    _succeed(session);
+    await _succeed(session);
   }
 
   Future<SplitMessage> _request(
@@ -283,7 +357,10 @@ class SplitCoordinator {
     }
     // Late frame after a phase ended: the expected reply is no longer this.
     if (msg.type != _expectedType) {
-      _fail(SplitErrorCode.reorderedFrame, message: 'unexpected ${msg.type.wireName}');
+      _fail(
+        SplitErrorCode.reorderedFrame,
+        message: 'unexpected ${msg.type.wireName}',
+      );
       return;
     }
     if (msg.type == SplitMessageType.token) {
@@ -302,7 +379,7 @@ class SplitCoordinator {
         _fail(SplitErrorCode.reorderedFrame);
         return;
       }
-      if (token < 0 || token >= kRefVocabSize) {
+      if (token < 0 || token >= _prefix.vocabSize) {
         _fail(SplitErrorCode.badMessage, message: 'token out of range');
         return;
       }
@@ -324,7 +401,17 @@ class SplitCoordinator {
     if (pending != null && !pending.isCompleted) pending.complete(msg);
   }
 
-  void _succeed(String session) {
+  Future<void> _succeed(String session) async {
+    if (_finished) return;
+    List<int>? one;
+    try {
+      one = await _prefix.runOneDevice(
+        List<int>.of(_promptTokens),
+        maxTokens: maxTokens,
+      );
+    } catch (_) {
+      one = null;
+    }
     if (_finished) return;
     _finished = true;
     _timer?.cancel();
@@ -335,20 +422,19 @@ class SplitCoordinator {
     unawaited(sub?.cancel());
     metrics.runs++;
     metrics.tokens += _tokens.length;
+    metrics.lastRunTokens = _tokens.length;
+    metrics.totalMs = ((_nowUs() - _runStartUs) / 1000).round();
     metrics.bytesTx = messenger.bytesTx;
     metrics.bytesRx = messenger.bytesRx;
-    final List<int> one = runReferenceOneDevice(
-      _promptTokens,
-      maxTokens: maxTokens,
-    );
     final SplitRunResult result = SplitRunResult(
       ok: true,
       sessionId: session,
       tokens: List<int>.of(_tokens),
       metrics: metrics,
-      matchedOneDevice: _sameTokens(one, _tokens),
+      matchedOneDevice: one == null ? null : _sameTokens(one, _tokens),
       oneDeviceTokens: one,
     );
+    onProgress?.call('done', _tokens.length);
     unawaited(messenger.close());
     final Completer<SplitRunResult>? done = _runCompleter;
     _runCompleter = null;
@@ -394,9 +480,14 @@ class SplitCoordinator {
     final int tokensBefore = _tokens.length;
     metrics.runs++;
     metrics.tokens += tokensBefore;
+    metrics.lastRunTokens = tokensBefore;
+    if (_runStartUs > 0) {
+      metrics.totalMs = ((_nowUs() - _runStartUs) / 1000).round();
+    }
     metrics.bytesTx = messenger.bytesTx;
     metrics.bytesRx = messenger.bytesRx;
     metrics.recordFailure(code, tokensBeforeFailure: tokensBefore);
+    onProgress?.call('done', tokensBefore);
     final String? session = _sessionId;
     if (session != null && code != SplitErrorCode.disconnected) {
       // Best effort only: an abort never carries a retry of the failed step.

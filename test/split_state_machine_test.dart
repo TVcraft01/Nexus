@@ -544,7 +544,9 @@ void main() {
               sessionId: msg.sessionId,
               seq: 2,
               token: 3,
-              pos: 2,
+              // The reference prompt has 8 tokens, so the first step
+              // position is 8; a reply at 9 is ahead and must be refused.
+              pos: 9,
               done: false,
             ),
           );

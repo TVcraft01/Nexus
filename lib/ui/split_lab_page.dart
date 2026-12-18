@@ -27,6 +27,20 @@ const Key kNexusSplitTryPcButton = Key('nexus-split-try-pc');
 /// The button that asks a paired device for the split permission.
 const Key kNexusSplitLabAskPermission = Key('nexus-split-ask-permission');
 
+/// Real Llama 3.2 1B split controls.
+const Key kNexusSplitLabRealRunButton = Key('nexus-split-lab-real-run');
+const Key kNexusSplitLabRealResult = Key('nexus-split-lab-real-result');
+const Key kNexusSplitLabRealProgress = Key('nexus-split-lab-real-progress');
+const Key kNexusSplitLabRealPcBaselineButton = Key(
+  'nexus-split-lab-real-pc-baseline',
+);
+const Key kNexusSplitLabRealPcBaseline = Key(
+  'nexus-split-lab-real-pc-baseline-result',
+);
+const Key kNexusSplitLabRealDownloadButton = Key(
+  'nexus-split-lab-real-download',
+);
+
 /// The opt-in Model split lab screen.
 ///
 /// Default off: the switch starts off on every install, and normal chat, the
@@ -50,10 +64,18 @@ class _SplitLabPageState extends State<SplitLabPage> {
   bool _runningPc = false;
   String? _output;
   String? _pcOutput;
+  bool _realRunning = false;
+  String? _realOutput;
+  bool _baselineRunning = false;
+  String? _baselineOutput;
+  bool _downloadingModel = false;
+  double _downloadProgress = 0;
+  String? _downloadError;
 
   @override
   void initState() {
     super.initState();
+    unawaited(widget.lab.checkRealModelPresent());
     final List<mesh_svc.PairedDevice> peers = widget.mesh.pairedDevices;
     if (peers.isNotEmpty) {
       _peerId = peers.first.id;
@@ -128,6 +150,101 @@ class _SplitLabPageState extends State<SplitLabPage> {
           'One-device reference ran on ${pc.tokens.length} tokens in '
           '${pc.elapsedMs} ms.'
           '${text.isEmpty ? '' : '\nText: $text'}';
+    });
+  }
+
+  Future<void> _downloadRealModel() async {
+    if (_downloadingModel) return;
+    setState(() {
+      _downloadingModel = true;
+      _downloadProgress = 0;
+      _downloadError = null;
+    });
+    bool ok = false;
+    try {
+      ok = await OnDeviceModel(choice: OnDeviceModelChoice.llama).download(
+        onProgress: (double progress) {
+          if (mounted) setState(() => _downloadProgress = progress);
+        },
+      );
+    } catch (_) {
+      ok = false;
+    }
+    if (!mounted) return;
+    setState(() {
+      _downloadingModel = false;
+      _downloadError = ok
+          ? null
+          : 'The download did not finish. Check your connection and try again.';
+    });
+    await widget.lab.checkRealModelPresent();
+  }
+
+  Future<void> _runReal(String peerId) async {
+    if (_realRunning) return;
+    setState(() {
+      _realRunning = true;
+      _realOutput = null;
+    });
+    final RealRunReport report = await widget.lab.runRealOnPeer(peerId);
+    String line;
+    if (report.ok) {
+      final SplitMetrics m = report.result.metrics;
+      final String text = (report.answer ?? '').trim();
+      line =
+          'Split ran on ${report.result.tokens.length} tokens.\n'
+          'First token: ${m.firstTokenMs} ms '
+          '(prepare ${m.prepareMs} ms, phone prefix ${m.prefixMs} ms, '
+          'prefill ${m.prefillMs} ms).\n'
+          'Speed: ${m.decodeTokensPerSecond.toStringAsFixed(1)} tokens/s '
+          'decode, ${m.tokensPerSecond.toStringAsFixed(1)} overall.\n'
+          'Per-token round trip: mean ${m.meanStepRttMs} ms '
+          '(min ${m.minStepRttMs}, max ${m.maxStepRttMs}, '
+          'jitter ${m.jitterMs} ms).\n'
+          'Bytes per token: ${m.lastRunBytesPerToken.toStringAsFixed(1)}.\n'
+          'Phone weights loaded: '
+          '${(report.phoneModelBytes / (1024 * 1024)).toStringAsFixed(0)} MB '
+          '+ KV '
+          '${(report.phoneKvBytes / (1024 * 1024)).toStringAsFixed(1)} MB.'
+          '${text.isEmpty ? '' : '\nAnswer: $text'}';
+    } else {
+      line = report.plainFailure;
+    }
+    if (!mounted) return;
+    setState(() {
+      _realRunning = false;
+      _realOutput = line;
+    });
+  }
+
+  Future<void> _runRealBaseline() async {
+    if (_baselineRunning) return;
+    setState(() {
+      _baselineRunning = true;
+      _baselineOutput = null;
+    });
+    final RealBaselineResult? baseline = await widget.lab.runRealOnOneDevice();
+    if (!mounted) return;
+    setState(() {
+      _baselineRunning = false;
+      if (baseline == null) {
+        _baselineOutput =
+            'The PC baseline could not run. Check that Llama 3.2 1B is in '
+            'Documents on the PC, and that enough memory is free.';
+      } else {
+        final String text = baseline.answer.trim();
+        _baselineOutput =
+            'PC alone: first token ${baseline.firstTokenMs} ms '
+            '(prefill), '
+            '${baseline.decodeTokensPerSecond.toStringAsFixed(1)} tokens/s '
+            'decode, ${baseline.tokensPerSecond.toStringAsFixed(1)} overall, '
+            'load ${baseline.loadMs} ms, '
+            'weights ${(baseline.modelBytes / (1024 * 1024)).toStringAsFixed(0)} '
+            'MB + KV ${(baseline.modelKvBytes / (1024 * 1024)).toStringAsFixed(1)} MB.\n'
+            'Per-token round trip: mean ${baseline.meanStepRttMs} ms.\n'
+            'Tokens: ${baseline.tokens.length}.'
+            '${text.isEmpty ? '' : '\nAnswer: $text'}';
+      }
     });
   }
 
@@ -251,9 +368,153 @@ class _SplitLabPageState extends State<SplitLabPage> {
                   style: NexusType.rowMeta(c).copyWith(height: 1.4),
                 ),
               ),
+              const NexusSectionLabel('Llama 3.2 1B split'),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(4, 4, 4, 0),
+                child: Text(
+                  'Phone: embedding + layers 0–7 · PC: layers 8–15, output + '
+                  'sampling.',
+                  style: NexusType.rowMeta(c).copyWith(height: 1.4),
+                ),
+              ),
+              const SizedBox(height: 8),
+              _realModelTile(context, c, lab),
+              const SizedBox(height: 10),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  key: kNexusSplitLabRealRunButton,
+                  onPressed:
+                      enabled &&
+                          !lab.realBusy &&
+                          !_realRunning &&
+                          _peerId != null &&
+                          lab.realModelPresent == true &&
+                          !_downloadingModel
+                      ? () => unawaited(_runReal(_peerId!))
+                      : null,
+                  icon: (_realRunning || lab.realBusy)
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.play_arrow_rounded),
+                  label: Text(
+                    (_realRunning || lab.realBusy)
+                        ? 'Running Llama split…'
+                        : 'Run Llama split',
+                  ),
+                ),
+              ),
+              if (lab.realPhase.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(
+                    key: kNexusSplitLabRealProgress,
+                    '${lab.realPhase}'
+                    '${lab.realProgressTokens > 0 ? ' (${lab.realProgressTokens} tokens)' : ''}',
+                    style: NexusType.rowMeta(c).copyWith(height: 1.4),
+                  ),
+                ),
+              if (_realOutput != null || lab.lastRealRun != null) ...<Widget>[
+                const SizedBox(height: 10),
+                Text(
+                  key: kNexusSplitLabRealResult,
+                  _realOutput ??
+                      (lab.lastRealRun!.ok
+                          ? 'Split ran on ${lab.lastRealRun!.result.tokens.length} tokens.'
+                          : lab.lastRealRun!.plainFailure),
+                  style: NexusType.rowMeta(c).copyWith(height: 1.45),
+                ),
+              ],
+              if (Platform.isLinux || Platform.isWindows || Platform.isMacOS)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: OutlinedButton.icon(
+                    key: kNexusSplitLabRealPcBaselineButton,
+                    onPressed: (_baselineRunning || lab.realBusy)
+                        ? null
+                        : () => unawaited(_runRealBaseline()),
+                    icon: const Icon(Icons.desktop_windows_outlined),
+                    label: Text(
+                      _baselineRunning || lab.realBusy
+                          ? 'Running on the PC…'
+                          : 'Run Llama on the PC alone',
+                    ),
+                  ),
+                ),
+              if (_baselineOutput != null || lab.lastRealBaseline != null) ...<Widget>[
+                const SizedBox(height: 8),
+                Text(
+                  key: kNexusSplitLabRealPcBaseline,
+                  _baselineOutput ??
+                      'PC alone ran on ${lab.lastRealBaseline!.tokens.length} '
+                      'tokens: '
+                      '${lab.lastRealBaseline!.decodeTokensPerSecond.toStringAsFixed(1)} '
+                      'tokens/s decode, first token '
+                      '${lab.lastRealBaseline!.firstTokenMs} ms.',
+                  style: NexusType.rowMeta(c).copyWith(height: 1.45),
+                ),
+              ],
             ],
           );
         },
+      ),
+    );
+  }
+
+  Widget _realModelTile(
+    BuildContext context,
+    NexusUiColors c,
+    SplitLabService lab,
+  ) {
+    final bool? present = lab.realModelPresent;
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: c.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: c.hairline),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(
+            present == null
+                ? 'Checking for the Llama 3.2 1B model…'
+                : present
+                ? 'Llama 3.2 1B Q4_K_M is ready on this device (771 MB).'
+                : 'Llama 3.2 1B Q4_K_M is not on this phone yet (771 MB).',
+            style: NexusType.rowMeta(c).copyWith(height: 1.4),
+          ),
+          if (_downloadingModel) ...<Widget>[
+            const SizedBox(height: 8),
+            LinearProgressIndicator(value: _downloadProgress),
+            const SizedBox(height: 4),
+            Text(
+              'Downloading… ${(_downloadProgress * 100).round()}%',
+              style: NexusType.rowMeta(c),
+            ),
+          ],
+          if (_downloadError != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(_downloadError!, style: NexusType.rowMeta(c)),
+            ),
+          if (present == false)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: OutlinedButton.icon(
+                key: kNexusSplitLabRealDownloadButton,
+                onPressed: _downloadingModel
+                    ? null
+                    : () => unawaited(_downloadRealModel()),
+                icon: const Icon(Icons.download_rounded),
+                label: const Text('Download Llama 3.2 1B'),
+              ),
+            ),
+        ],
       ),
     );
   }

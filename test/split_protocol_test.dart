@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus/split/reference_model.dart';
+import 'package:nexus/split/llama_split_engine.dart';
 import 'package:nexus/split/split_protocol.dart';
 
 void main() {
@@ -248,6 +249,73 @@ void main() {
     expect(utf8.decode(decoder.takeFrame()!), 'hello');
     expect(utf8.decode(decoder.takeFrame()!), 'hello');
     expect(decoder.takeFrame(), isNull);
+  });
+
+  test('real Llama prefill shape up to 64x2048 crosses the frame cap', () async {
+    final Float32List flat = Float32List(kRealMaxPromptTokens * kRealHiddenDim);
+    flat[0] = 1.5;
+    flat[flat.length - 1] = -2.25;
+    final SplitMessage msg = SplitMessage.prefill(
+      sessionId: session,
+      seq: 1,
+      tensor: SplitTensor(
+        <int>[kRealMaxPromptTokens, kRealHiddenDim],
+        flat,
+      ),
+    );
+    final Uint8List body = await SplitWire.seal(msg, key);
+    expect(body.length, lessThanOrEqualTo(kSplitMaxFrameBytes));
+    final SplitMessage back = await SplitWire.open(body, key);
+    expect(back.tensor!.shape, <int>[64, 2048]);
+    expect(back.tensor!.values.length, kRealMaxPromptTokens * kRealHiddenDim);
+    expect(back.tensor!.values.first, 1.5);
+    expect(back.tensor!.values.last, -2.25);
+  });
+
+  test('real context positions up to 1024 parse and higher is refused', () {
+    final SplitMessage step = SplitMessage.step(
+      sessionId: session,
+      seq: 1,
+      pos: 512,
+      tensor: SplitTensor(
+        <int>[kRealHiddenDim],
+        Float32List(kRealHiddenDim),
+      ),
+    );
+    final SplitMessage stepBack = SplitMessage.fromJson(
+      jsonDecode(jsonEncode(step.toJson())) as Map<String, dynamic>,
+    );
+    expect(stepBack.pos, 512);
+    final Map<String, dynamic> badStep = step.toJson();
+    badStep['pos'] = kSplitMaxPos + 1;
+    expect(
+      () => SplitMessage.fromJson(badStep),
+      throwsA(isA<SplitProtocolException>()),
+    );
+    final SplitMessage token = SplitMessage.token(
+      sessionId: session,
+      seq: 2,
+      token: 1234,
+      pos: 100,
+      done: false,
+    );
+    final SplitMessage tokenBack = SplitMessage.fromJson(
+      jsonDecode(jsonEncode(token.toJson())) as Map<String, dynamic>,
+    );
+    expect(tokenBack.pos, 100);
+    final Map<String, dynamic> badToken = token.toJson();
+    badToken['pos'] = kSplitMaxPos + 1;
+    expect(
+      () => SplitMessage.fromJson(badToken),
+      throwsA(isA<SplitProtocolException>()),
+    );
+    expect(
+      () => SplitTensor(
+        <int>[kRealMaxPromptTokens + 1, kRealHiddenDim],
+        Float32List((kRealMaxPromptTokens + 1) * kRealHiddenDim),
+      ),
+      throwsA(isA<SplitProtocolException>()),
+    );
   });
 
   test('oversized message bodies are refused before sealing', () async {

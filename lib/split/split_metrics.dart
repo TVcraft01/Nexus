@@ -18,6 +18,18 @@ class SplitDeadlines {
     this.close = const Duration(seconds: 1),
   });
 
+  /// Deadlines for the real Llama 3.2 1B split: loading a layer range and
+  /// running a real prefill need more room than the tiny reference model.
+  const SplitDeadlines.real()
+    : this(
+        health: const Duration(seconds: 3),
+        prepare: const Duration(seconds: 30),
+        prefill: const Duration(seconds: 30),
+        step: const Duration(seconds: 15),
+        idle: const Duration(seconds: 30),
+        close: const Duration(seconds: 1),
+      );
+
   final Duration health;
   final Duration prepare;
   final Duration prefill;
@@ -44,10 +56,15 @@ SplitFailureAction failureActionForTokens(int tokensBeforeFailure) =>
 class SplitMetrics {
   int prepareMs = 0;
   int prefillMs = 0;
+  int prefixMs = 0;
+  int firstTokenMs = 0;
+  int totalMs = 0;
   final List<int> tokenIntervalsMs = <int>[];
   final List<int> rttMs = <int>[];
+  final List<int> stepRttMs = <int>[];
   int healthRttMs = 0;
   int tokens = 0;
+  int lastRunTokens = 0;
   int bytesTx = 0;
   int bytesRx = 0;
   int aborts = 0;
@@ -56,18 +73,26 @@ class SplitMetrics {
   int failures = 0;
   int runs = 0;
 
-  /// Mean absolute difference between consecutive round-trip samples.
+  /// Mean absolute difference between consecutive per-token round-trip
+  /// samples. Falls back to [rttMs] when no per-token samples were recorded
+  /// (the reference runner only records those).
   int get jitterMs {
-    if (rttMs.length < 2) return 0;
+    final List<int> samples = stepRttMs.isNotEmpty ? stepRttMs : rttMs;
+    if (samples.length < 2) return 0;
     int total = 0;
-    for (int i = 1; i < rttMs.length; i++) {
-      total += (rttMs[i] - rttMs[i - 1]).abs();
+    for (int i = 1; i < samples.length; i++) {
+      total += (samples[i] - samples[i - 1]).abs();
     }
-    return (total / (rttMs.length - 1)).round();
+    return (total / (samples.length - 1)).round();
   }
 
   double get bytesPerToken =>
       tokens == 0 ? 0 : (bytesTx + bytesRx) / tokens;
+
+  /// Wire bytes per token for the last run only. [bytesTx] and [bytesRx]
+  /// hold that run's totals while [tokens] accumulates across runs.
+  double get lastRunBytesPerToken =>
+      lastRunTokens == 0 ? 0 : (bytesTx + bytesRx) / lastRunTokens;
 
   int get meanRttMs {
     if (rttMs.isEmpty) return 0;
@@ -76,6 +101,36 @@ class SplitMetrics {
       total += r;
     }
     return (total / rttMs.length).round();
+  }
+
+  int get meanStepRttMs {
+    if (stepRttMs.isEmpty) return 0;
+    int total = 0;
+    for (final int r in stepRttMs) {
+      total += r;
+    }
+    return (total / stepRttMs.length).round();
+  }
+
+  int get minStepRttMs =>
+      stepRttMs.isEmpty ? 0 : stepRttMs.reduce((int a, int b) => a < b ? a : b);
+
+  int get maxStepRttMs =>
+      stepRttMs.isEmpty ? 0 : stepRttMs.reduce((int a, int b) => a > b ? a : b);
+
+  /// Tokens per second across the last split run, first token included.
+  double get tokensPerSecond =>
+      totalMs > 0 ? lastRunTokens * 1000.0 / totalMs : 0;
+
+  /// Decode speed after the first token: generated tokens divided by the sum
+  /// of the intervals between them.
+  double get decodeTokensPerSecond {
+    if (tokenIntervalsMs.isEmpty) return 0;
+    int sum = 0;
+    for (final int v in tokenIntervalsMs) {
+      sum += v;
+    }
+    return sum > 0 ? tokenIntervalsMs.length * 1000.0 / sum : 0;
   }
 
   void recordFailure(String code, {required int tokensBeforeFailure}) {
@@ -95,13 +150,28 @@ class SplitMetrics {
       'tokenIntervalMs=${tokenIntervalsMs.isEmpty ? '-' : tokenIntervalsMs.join('|')} '
       'rttMs=${rttMs.isEmpty ? '-' : rttMs.join('|')} jitterMs=$jitterMs '
       'bytesPerToken=${bytesPerToken.toStringAsFixed(1)} aborts=$aborts '
-      'fallbacks=$fallbacks pcOffers=$pcOffers failures=$failures';
+      'fallbacks=$fallbacks pcOffers=$pcOffers failures=$failures '
+      'prefixMs=$prefixMs firstTokenMs=$firstTokenMs totalMs=$totalMs '
+      'stepRttMs=${stepRttMs.isEmpty ? '-' : stepRttMs.join('|')} '
+      'tokensPerSecond=${tokensPerSecond.toStringAsFixed(2)} '
+      'decodeTokensPerSecond=${decodeTokensPerSecond.toStringAsFixed(2)}';
 
   Map<String, dynamic> toJson() => <String, dynamic>{
     'prepareMs': prepareMs,
     'prefillMs': prefillMs,
+    'prefixMs': prefixMs,
+    'firstTokenMs': firstTokenMs,
+    'totalMs': totalMs,
     'tokenIntervalsMs': tokenIntervalsMs,
     'rttMs': rttMs,
+    'stepRttMs': stepRttMs,
+    'meanRttMs': meanRttMs,
+    'meanStepRttMs': meanStepRttMs,
+    'minStepRttMs': minStepRttMs,
+    'maxStepRttMs': maxStepRttMs,
+    'tokensPerSecond': tokensPerSecond,
+    'decodeTokensPerSecond': decodeTokensPerSecond,
+    'jitterMs': jitterMs,
     'healthRttMs': healthRttMs,
     'tokens': tokens,
     'bytesTx': bytesTx,

@@ -1,0 +1,795 @@
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a8..bf0c1db 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -336,6 +336,8 @@ extern "C" {
+         const struct llama_model_tensor_buft_override * tensor_buft_overrides;
+ 
+         int32_t n_gpu_layers; // number of layers to store in VRAM, a negative value means all layers
++        int32_t layer_start;  // first layer to load
++        int32_t layer_end;    // one past the last layer to load, 0 means up to the last layer
+         enum llama_split_mode split_mode; // how to split the model across multiple GPUs
+         enum llama_load_mode  load_mode;  // how to load the model
+ 
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 7ce297e..1d6449a 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -1430,15 +1430,20 @@ std::string LLM_KV::operator()(llm_kv kv) const {
+     return name;
+ }
+ 
+-LLM_TN_IMPL::LLM_TN_IMPL(llm_arch arch, llm_tensor tensor, const char * suffix, int bid, int xid)
+-    : arch(arch), tensor(tensor), suffix(suffix), bid(bid), xid(xid) {}
++LLM_TN_IMPL::LLM_TN_IMPL(llm_arch arch, llm_tensor tensor, const char * suffix, int bid, int xid, int bid_offset)
++    : arch(arch), tensor(tensor), suffix(suffix), bid(bid), xid(xid), bid_offset(bid_offset) {}
+ 
+ std::string LLM_TN_IMPL::str() const {
+     if (LLM_TENSOR_NAMES.find(tensor) == LLM_TENSOR_NAMES.end()) {
+         GGML_ABORT("unknown tensor name for tensor id %d", static_cast<int>(tensor));
+     }
+ 
+-    std::string name = ::format(LLM_TENSOR_NAMES.at(tensor), bid, xid);
++    int bid_name = bid;
++    if (bid_offset != 0 && bid >= 0 && llm_tensor_info_for(tensor).layer == LLM_TENSOR_LAYER_REPEATING) {
++        bid_name += bid_offset;
++    }
++
++    std::string name = ::format(LLM_TENSOR_NAMES.at(tensor), bid_name, xid);
+     if (suffix != nullptr) {
+         name += ".";
+         name += suffix;
+@@ -1585,6 +1590,114 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
+     }
+ }
+ 
++// these archs give the logits of the whole model when split at any layer (test-llama-archs --layer-range)
++bool llm_arch_supports_layer_range(const llm_arch & arch) {
++    switch (arch) {
++        case LLM_ARCH_LLAMA:
++        case LLM_ARCH_DECI:
++        case LLM_ARCH_FALCON:
++        case LLM_ARCH_GPTNEOX:
++        case LLM_ARCH_BAICHUAN:
++        case LLM_ARCH_REFACT:
++        case LLM_ARCH_STABLELM:
++        case LLM_ARCH_QWEN:
++        case LLM_ARCH_QWEN2:
++        case LLM_ARCH_QWEN2MOE:
++        case LLM_ARCH_QWEN2VL:
++        case LLM_ARCH_QWEN3:
++        case LLM_ARCH_FLINT:
++        case LLM_ARCH_QWEN3MOE:
++        case LLM_ARCH_CLOVER_MOE:
++        case LLM_ARCH_QWEN3NEXT:
++        case LLM_ARCH_QWEN3VL:
++        case LLM_ARCH_QWEN3VLMOE:
++        case LLM_ARCH_QWEN35:
++        case LLM_ARCH_QWEN35MOE:
++        case LLM_ARCH_PHI2:
++        case LLM_ARCH_PHI3:
++        case LLM_ARCH_PHIMOE:
++        case LLM_ARCH_PLAMO:
++        case LLM_ARCH_PLAMO3:
++        case LLM_ARCH_CODESHELL:
++        case LLM_ARCH_ORION:
++        case LLM_ARCH_INTERNLM2:
++        case LLM_ARCH_GEMMA3:
++        case LLM_ARCH_STARCODER2:
++        case LLM_ARCH_MAMBA:
++        case LLM_ARCH_MAMBA2:
++        case LLM_ARCH_MAPLE:
++        case LLM_ARCH_FALCON_H1:
++        case LLM_ARCH_XVERSE:
++        case LLM_ARCH_COMMAND_R:
++        case LLM_ARCH_COHERE2:
++        case LLM_ARCH_COHERE2MOE:
++        case LLM_ARCH_DBRX:
++        case LLM_ARCH_OLMO:
++        case LLM_ARCH_OLMO2:
++        case LLM_ARCH_OLMOE:
++        case LLM_ARCH_OPENELM:
++        case LLM_ARCH_ARCTIC:
++        case LLM_ARCH_DEEPSEEK:
++        case LLM_ARCH_DEEPSEEK2:
++        case LLM_ARCH_DEEPSEEK32:
++        case LLM_ARCH_CHATGLM:
++        case LLM_ARCH_GLM4:
++        case LLM_ARCH_GLM4_MOE:
++        case LLM_ARCH_GLM_DSA:
++        case LLM_ARCH_JAIS:
++        case LLM_ARCH_JAIS2:
++        case LLM_ARCH_NEMOTRON:
++        case LLM_ARCH_EXAONE:
++        case LLM_ARCH_EXAONE4:
++        case LLM_ARCH_EXAONE_MOE:
++        case LLM_ARCH_GRANITE:
++        case LLM_ARCH_GRANITE_MOE:
++        case LLM_ARCH_GRANITE_HYBRID:
++        case LLM_ARCH_GRANITE_SWA:
++        case LLM_ARCH_BAILINGMOE:
++        case LLM_ARCH_BAILINGMOE2:
++        case LLM_ARCH_DOTS1:
++        case LLM_ARCH_ARCEE:
++        case LLM_ARCH_MINICPM5_MOE:
++        case LLM_ARCH_LAGUNA:
++        case LLM_ARCH_ERNIE4_5:
++        case LLM_ARCH_HUNYUAN_MOE:
++        case LLM_ARCH_HUNYUAN_DENSE:
++        case LLM_ARCH_HUNYUAN_VL:
++        case LLM_ARCH_HY_V3:
++        case LLM_ARCH_SMOLLM3:
++        case LLM_ARCH_OPENAI_MOE:
++        case LLM_ARCH_LFM2:
++        case LLM_ARCH_LFM2MOE:
++        case LLM_ARCH_DREAM:
++        case LLM_ARCH_SMALLTHINKER:
++        case LLM_ARCH_LLADA:
++        case LLM_ARCH_LLADA_MOE:
++        case LLM_ARCH_SEED_OSS:
++        case LLM_ARCH_GROVEMOE:
++        case LLM_ARCH_APERTUS:
++        case LLM_ARCH_MINIMAX_M2:
++        case LLM_ARCH_RND1:
++        case LLM_ARCH_PANGU_EMBED:
++        case LLM_ARCH_MISTRAL3:
++        case LLM_ARCH_MISTRAL4:
++        case LLM_ARCH_PADDLEOCR:
++        case LLM_ARCH_SPARK2_5:
++        case LLM_ARCH_MAINCODER:
++        case LLM_ARCH_MELLUM:
++        case LLM_ARCH_QWEN3TTS:
++        case LLM_ARCH_POCKETTTS:
++        case LLM_ARCH_MOSHI:
++        case LLM_ARCH_K2_HORIZON:
++        case LLM_ARCH_ERGO:
++        case LLM_ARCH_KOLIBRI1:
++        case LLM_ARCH_DOMYN_EDGE:
++            return true;
++        default:
++            return false;
++    }
++}
++
+ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
+     switch (arch) {
+         case LLM_ARCH_APERTUS:
+@@ -1691,3 +1804,7 @@ bool llama_arch_supports_sm_tensor(llm_arch arch) {
+ bool llama_arch_supports_mixed_batch(llm_arch arch) {
+     return llm_arch_supports_mixed_batch(arch);
+ }
++
++bool llama_arch_supports_layer_range(llm_arch arch) {
++    return llm_arch_supports_layer_range(arch);
++}
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 9e7eb99..a1778c8 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -1007,8 +1007,9 @@ struct LLM_TN_IMPL {
+     const char * const suffix;
+     const int bid;
+     const int xid;
++    const int bid_offset; // added to bid in the name of a repeating layer tensor
+ 
+-    LLM_TN_IMPL(llm_arch arch, llm_tensor tensor, const char * suffix, int bid, int xid);
++    LLM_TN_IMPL(llm_arch arch, llm_tensor tensor, const char * suffix, int bid, int xid, int bid_offset = 0);
+ 
+     std::string str() const;
+ 
+@@ -1026,16 +1027,17 @@ struct LLM_TN_IMPL {
+ };
+ 
+ struct LLM_TN {
+-    LLM_TN(llm_arch arch) : arch(arch) {}
++    LLM_TN(llm_arch arch, int bid_offset = 0) : arch(arch), bid_offset(bid_offset) {}
+ 
+     llm_arch arch;
++    int bid_offset;
+ 
+     LLM_TN_IMPL operator()(llm_tensor tensor, const char * suffix, int bid = -1, int xid = -1) const {
+-        return LLM_TN_IMPL(arch, tensor, suffix, bid, xid);
++        return LLM_TN_IMPL(arch, tensor, suffix, bid, xid, bid_offset);
+     }
+ 
+     LLM_TN_IMPL operator()(llm_tensor tensor, int bid = -1, int xid = -1) const {
+-        return LLM_TN_IMPL(arch, tensor, nullptr, bid, xid);
++        return LLM_TN_IMPL(arch, tensor, nullptr, bid, xid, bid_offset);
+     }
+ };
+ 
+@@ -1059,4 +1061,5 @@ bool llm_arch_is_diffusion      (const llm_arch & arch);
+ bool llm_arch_supports_sm_tensor(const llm_arch & arch);
+ bool llm_arch_supports_rs_rollback(const llm_arch & arch);
+ bool llm_arch_supports_mixed_batch(const llm_arch & arch);
++bool llm_arch_supports_layer_range(const llm_arch & arch);
+ bool llm_arch_mmid_down_bf16(const llm_arch & arch);
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index 2dbe9fa..652d07d 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -32,6 +32,9 @@ LLAMA_API bool llama_arch_supports_sm_tensor(llm_arch arch);
+ 
+ LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
+ 
++// whether llama_model_params::layer_start and layer_end can be used with this architecture
++LLAMA_API bool llama_arch_supports_layer_range(llm_arch arch);
++
+ // FIXME temporary function for better error messages
+ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index e14fd2a..4aa3bf0 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -268,7 +268,8 @@ bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
+ }
+ 
+ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
+-    if (ubatch->pos && pos) {
++    // pos may not be allocated if no layer uses it, e.g. a layer range with only NoPE layers
++    if (ubatch->pos && pos && pos->buffer) {
+         const int64_t n_tokens = ubatch->n_tokens;
+ 
+         const bool has_embd = ubatch->is_mixed() || ubatch->token == nullptr;
+@@ -1308,15 +1309,18 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
+ }
+ 
+ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+-    mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
+-    mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
++    // attention tensors may not be allocated if there are no attention layers, e.g. a layer range of recurrent layers
++    if (inp_attn->self_k_idxs->buffer) {
++        mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
++        mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
++    }
+ 
+     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
+     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+ 
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+-    if (inp_rs->s_copy) {
++    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
+         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+         int32_t * data = (int32_t *) inp_rs->s_copy->data;
+ 
+@@ -1356,7 +1360,10 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
+ // Instead of creating a hybrid input, the graph can simply create 2 separate inputs.
+ // Refactoring is required in the future.
+ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
+-    mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
++    // attention tensors may not be allocated if there are no attention layers, e.g. a layer range of recurrent layers
++    if (inp_attn->self_k_idxs->buffer) {
++        mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
++    }
+ 
+     // leave the mask unallocated if all attention layers have their own (e.g. glm5-next DSA)
+     if (inp_attn->self_attn_mask.raw->buffer) {
+@@ -1365,7 +1372,7 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
+ 
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+-    if (inp_rs->s_copy) {
++    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
+         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+         int32_t * data = (int32_t *) inp_rs->s_copy->data;
+ 
+@@ -1425,7 +1432,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
+ 
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+-    if (inp_rs->s_copy) {
++    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
+         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+         int32_t * data = (int32_t *) inp_rs->s_copy->data;
+ 
+@@ -1507,7 +1514,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
+ 
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+-    if (inp_rs->s_copy) {
++    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
+         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+         int32_t * data = (int32_t *) inp_rs->s_copy->data;
+ 
+diff --git a/src/llama-hparams.cpp b/src/llama-hparams.cpp
+index 807f798..5d0bf8a 100644
+--- a/src/llama-hparams.cpp
++++ b/src/llama-hparams.cpp
+@@ -1,9 +1,11 @@
+ #include "llama-hparams.h"
++#include "llama-impl.h"
+ 
+ #include "ggml.h"
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <stdexcept>
+ 
+ void llama_hparams::set_swa_pattern(uint32_t n_pattern, bool dense_first) {
+     if (dense_first) {
+@@ -37,6 +39,41 @@ void llama_hparams::set_recr_pattern(uint32_t n_pattern, bool dense_first) {
+     }
+ }
+ 
++void llama_hparams::apply_layer_range(uint32_t il_start, uint32_t il_end) {
++    GGML_ASSERT(il_start < il_end && il_end <= n_layer_all);
++
++    const uint32_t n = il_end - il_start;
++
++    for (uint32_t il = 0; il < n; ++il) {
++        const uint32_t src = kv_source_impl[il + il_start];
++        if (src < il_start || src >= il_end) {
++            throw std::runtime_error(format("layer %u reads the KV cache of layer %u, which is not in the layer range [%u, %u)", il + il_start, src, il_start, il_end));
++        }
++
++        kv_source_impl[il]     = src - il_start;
++        n_head_arr[il]         = n_head_arr[il + il_start];
++        n_head_kv_arr[il]      = n_head_kv_arr[il + il_start];
++        n_ff_arr[il]           = n_ff_arr[il + il_start];
++        n_ff_exp_arr[il]       = n_ff_exp_arr[il + il_start];
++        n_expert_used_arr[il]  = n_expert_used_arr[il + il_start];
++        rope_pattern[il]       = rope_pattern[il + il_start];
++        is_swa_impl[il]        = is_swa_impl[il + il_start];
++        is_recr_impl[il]       = is_recr_impl[il + il_start];
++        swiglu_clamp_exp[il]   = swiglu_clamp_exp[il + il_start];
++        swiglu_clamp_shexp[il] = swiglu_clamp_shexp[il + il_start];
++        swiglu_clamp[il]       = swiglu_clamp[il + il_start];
++        xielu_alpha_n[il]      = xielu_alpha_n[il + il_start];
++        xielu_alpha_p[il]      = xielu_alpha_p[il + il_start];
++        xielu_beta[il]         = xielu_beta[il + il_start];
++        xielu_eps[il]          = xielu_eps[il + il_start];
++    }
++
++    n_layer_dense_lead = n_layer_dense_lead > il_start ? std::min(n_layer_dense_lead - il_start, n) : 0;
++
++    n_layer_all = n;
++    il_offset   = il_start;
++}
++
+ bool llama_hparams::is_swa_any() const {
+     for (uint32_t il = 0; il < n_layer_all; ++il) {
+         if (is_swa_impl[il]) {
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index bc93fe5..d209a5d 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -85,6 +85,9 @@ struct llama_hparams {
+     // TODO: this needs to be reworked
+     int32_t  n_layer_kv_from_start = -1; // if non-negative, the first n_layer_kv_from_start layers have KV cache
+ 
++    // file index of layer 0, non-zero when only a layer range is loaded
++    uint32_t il_offset = 0;
++
+     // layer il reads the KV cache of layer kv_source_impl[il] (own cache if equal to il)
+     std::array<uint32_t, LLAMA_MAX_LAYERS> kv_source_impl;
+ 
+@@ -491,6 +494,10 @@ struct llama_hparams {
+ 
+     void set_recr_pattern(uint32_t n_pattern, bool dense_first = false);
+ 
++    // keep only layers [il_start, il_end), renumbered from 0
++    // the per-layer values of arch-specific features are not moved, see llm_arch_supports_layer_range()
++    void apply_layer_range(uint32_t il_start, uint32_t il_end);
++
+     // whether or not the given layer is recurrent (for hybrid models)
+     bool is_recr(uint32_t il) const;
+ 
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index ca75d58..53831a0 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1294,7 +1294,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+ 
+         // the scale is a source of the matmul, so it goes where the weight is
+         if (is_matmul_scale) {
+-            const auto it = matmul_weight_bufts.find(LLM_TN_IMPL(tn.arch, tn.tensor, "weight", tn.bid, tn.xid).str());
++            const auto it = matmul_weight_bufts.find(LLM_TN_IMPL(tn.arch, tn.tensor, "weight", tn.bid, tn.xid, tn.bid_offset).str());
+             if (it != matmul_weight_bufts.end()) {
+                 ggml_backend_dev_t dev = ggml_backend_buft_get_device(it->second);
+                 // CPU extra buffers (repack, AMX, KleidiAI) only hold the layouts of their weights
+@@ -1334,7 +1334,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+         const ggml_tensor * scale_meta = nullptr;
+         ggml_tensor user_scale_meta = {};
+         if (is_matmul_weight && (op == GGML_OP_MUL_MAT || op == GGML_OP_MUL_MAT_ID)) {
+-            const std::string scale_name = LLM_TN_IMPL(tn.arch, tn.tensor, "scale", tn.bid, tn.xid).str();
++            const std::string scale_name = LLM_TN_IMPL(tn.arch, tn.tensor, "scale", tn.bid, tn.xid, tn.bid_offset).str();
+             scale_meta = get_tensor_meta(scale_name.c_str());
+             if (!scale_meta && files.empty()) {
+                 const int64_t tid = gguf_find_tensor(metadata, scale_name.c_str());
+diff --git a/src/llama-model-saver.cpp b/src/llama-model-saver.cpp
+index c39acf1..4ee486c 100644
+--- a/src/llama-model-saver.cpp
++++ b/src/llama-model-saver.cpp
+@@ -20,6 +20,8 @@
+ llama_model_saver::llama_model_saver(const struct llama_model * model) :
+         gguf_ctx(gguf_init_empty()), model(model), llm_kv(model->arch) {
+     GGML_ASSERT(llama_arch_supports_save(model->arch));
++    // the tensors of a layer range keep their names in the file
++    GGML_ASSERT(model->hparams.il_offset == 0);
+ }
+ 
+ llama_model_saver::~llama_model_saver() {
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4de6e71..28d9fab 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -418,6 +418,10 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+ }
+ 
+ llama_model * llama_model_create(llm_arch arch, const llama_model_params & params) {
++    if ((params.layer_start != 0 || params.layer_end != 0) && !llm_arch_supports_layer_range(arch)) {
++        throw std::runtime_error(std::string("layer range not implemented for architecture '") + llm_arch_name(arch) + "'");
++    }
++
+     llama_model * model = llama_model_mapping(arch, params);
+ 
+     if (model != nullptr) {
+@@ -1789,6 +1793,18 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+     // per-arch hparams
+     load_arch_hparams(ml);
+ 
++    if (params.layer_start != 0 || params.layer_end != 0) {
++        const int32_t n_layer    = hparams.n_layer();
++        const int32_t layer_end  = params.layer_end == 0 ? n_layer : params.layer_end;
++        if (params.layer_start < 0 || params.layer_start >= layer_end || layer_end > n_layer) {
++            throw std::runtime_error(format("invalid layer range [%d, %d) for a model with %d layers", params.layer_start, layer_end, n_layer));
++        }
++        if (hparams.n_layer_nextn > 0) {
++            throw std::runtime_error("layer range not implemented for models with NextN layers");
++        }
++        hparams.apply_layer_range(params.layer_start, layer_end);
++    }
++
+     pimpl->n_bytes = ml.n_bytes;
+ 
+     pimpl->desc_str = arch_name() + " " + type_name() + " " + ml.ftype_name();
+@@ -1957,7 +1973,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     // create tensors for the weights
+     {
+         // TODO: move to a separate function
+-        const auto tn = LLM_TN(arch);
++        const auto tn = LLM_TN(arch, params.layer_start);
+ 
+         const int64_t n_expert = hparams.n_expert;
+ 
+@@ -1986,7 +2002,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         post_arch_tensors(ml);
+     }
+ 
+-    ml.done_getting_tensors();
++    // with a layer range, the tensors of the other layers stay in the file
++    ml.done_getting_tensors(params.layer_start != 0 || params.layer_end != 0);
+ 
+     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
+         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
+@@ -2535,7 +2552,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+         { "input_scale", &w_scales.input_scale },
+     };
+     for (const auto & [suffix, map] : scale_suffixes) {
+-        const LLM_TN_IMPL tn_s(tn.arch, tn.tensor, suffix, tn.bid, tn.xid);
++        const LLM_TN_IMPL tn_s(tn.arch, tn.tensor, suffix, tn.bid, tn.xid, tn.bid_offset);
+         const std::string name = tn_s.str();
+         const ggml_tensor * meta = ml.get_tensor_meta(name.c_str());
+         const int64_t * ne = nullptr;
+@@ -3556,7 +3573,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                     }
+ 
+                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+-                        GGML_ASSERT(hparams.is_swa_any());
++                        // a layer range may hold no SWA layer
++                        GGML_ASSERT(hparams.is_swa_any() || this->params.layer_start != 0 || this->params.layer_end != 0);
+ 
+                         if (arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+                             llama_memory_t mem_other = llama_get_memory(cparams.ctx_other);
+@@ -3670,6 +3688,8 @@ llama_model_params llama_model_default_params() {
+         /*.devices                     =*/ nullptr,
+         /*.tensor_buft_overrides       =*/ nullptr,
+         /*.n_gpu_layers                =*/ -1,
++        /*.layer_start                 =*/ 0,
++        /*.layer_end                   =*/ 0,
+         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
+         /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
+         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
+@@ -4176,7 +4196,7 @@ void llama_model_set_attn_rot(struct llama_model * model, bool value) {
+ // llama_model_base
+ //
+ 
+-llama_model_base::llama_model_base(const struct llama_model_params & params) : llama_model(params), model(this), tn(model->arch),
++llama_model_base::llama_model_base(const struct llama_model_params & params) : llama_model(params), model(this), tn(model->arch, params.layer_start),
+     TENSOR_DUPLICATED     (llama_model_loader::TENSOR_DUPLICATED),
+     TENSOR_NOT_REQUIRED   (llama_model_loader::TENSOR_NOT_REQUIRED),
+     TENSOR_SKIP           (llama_model_loader::TENSOR_SKIP),
+diff --git a/src/models/lfm2.cpp b/src/models/lfm2.cpp
+index 3e6e8c1..9b0e044 100644
+--- a/src/models/lfm2.cpp
++++ b/src/models/lfm2.cpp
+@@ -171,7 +171,7 @@ llama_model_lfm2::graph<iswa>::graph(const llm_graph_params & params) :
+         const auto n_head_kv   = hparams.n_head_kv(il);
+ 
+         auto [q, k, v] = build_qkv(model.layers[il], cur,
+-                n_embd_head, n_head, n_head_kv, il);
++                n_embd_head, hparams.n_head(il), n_head_kv, il);
+ 
+         // qk norm
+         q = build_norm(q, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
+@@ -387,7 +387,7 @@ llama_model_lfm2::graph_decision::graph_decision(const llm_graph_params & params
+             cur = build_lora_mm(layer.shortconv.out_proj, ggml_mul(ctx0, c, y));
+             cb(cur, "model.layers.{}.conv.out_proj", il);
+         } else {
+-            auto [q, k, v] = build_qkv(layer, cur, n_embd_head, n_head, hparams.n_head_kv(il), il);
++            auto [q, k, v] = build_qkv(layer, cur, n_embd_head, hparams.n_head(il), hparams.n_head_kv(il), il);
+ 
+             q = build_norm(q, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
+             k = build_norm(k, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 46fd38d..f6fe86f 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -263,6 +263,8 @@ set_tests_properties(test-generate-models PROPERTIES
+     FIXTURES_SETUP generate-models
+ )
+ 
++llama_test(test-llama-archs NAME test-llama-archs-layer-range LABEL main ARGS --layer-range -s 1)
++
+ # Target model for test-speculative-rejection-sampling
+ set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
+ file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index 479b5d2..da56c6a 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -190,6 +190,7 @@ static void usage(char ** argv) {
+     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
+     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
+     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
++    LOG("  --layer-range            Check that a model split by layer range gives the logits of the whole model (CPU only)\n");
+     LOG("  -h, --help               Show this help message\n\n");
+     LOG("Examples:\n");
+     LOG("  %s\n", argv[0]);
+@@ -2014,6 +2015,217 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
+     return n_failed == 0 ? 0 : 1;
+ }
+ 
++// the hidden state that one part of a split model passes to the next
++struct l_out_capture {
++    std::string name;
++    std::vector<float> data;
++};
++
++static bool l_out_capture_cb(struct ggml_tensor * t, bool ask, void * user_data) {
++    l_out_capture * cap = (l_out_capture *) user_data;
++    const bool want = cap->name == ggml_get_name(t);
++    if (ask) {
++        return want;
++    }
++    if (want) {
++        // called once per ubatch, in order: append the rows of each
++        GGML_ASSERT(t->type == GGML_TYPE_F32 && ggml_is_contiguous(t));
++        const size_t n0 = cap->data.size();
++        cap->data.resize(n0 + ggml_nelements(t));
++        ggml_backend_tensor_get(t, cap->data.data() + n0, 0, ggml_nbytes(t));
++    }
++    return true;
++}
++
++// layer_end == 0 loads up to the last layer
++static llama_model_ptr load_layer_range(const std::string & path, int32_t layer_start, int32_t layer_end) {
++    llama_model_params model_params = llama_model_default_params();
++    model_params.progress_callback = silent_model_load_progress;
++    model_params.n_gpu_layers      = 0;
++    model_params.layer_start       = layer_start;
++    model_params.layer_end         = layer_end;
++    return llama_model_ptr(llama_model_load_from_file(path.c_str(), model_params));
++}
++
++static llama_context_ptr get_ctx_layer_range(llama_model * model, l_out_capture * cap) {
++    llama_context_params ctx_params = llama_context_default_params();
++    ctx_params.n_ctx           = 0;
++    ctx_params.n_threads       = 4;
++    ctx_params.n_threads_batch = 4;
++    ctx_params.n_ubatch        = 128; // non-causal models read the batch in one ubatch
++    if (cap != nullptr) {
++        ctx_params.cb_eval           = l_out_capture_cb;
++        ctx_params.cb_eval_user_data = cap;
++    }
++    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
++    if (!lctx) {
++        throw std::runtime_error("failed to create llama context");
++    }
++    return lctx;
++}
++
++static std::vector<float> get_logits_from_embd(
++        llama_model * model, llama_context * lctx, const std::vector<float> & embd, uint32_t n_tokens) {
++    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
++    const uint32_t n_embd  = llama_model_n_embd_inp(model);
++    GGML_ASSERT(embd.size() == (size_t) n_tokens*n_embd);
++
++    llama_batch_ext_ptr batch(llama_batch_ext_init(lctx));
++    for (uint32_t i = 0; i < n_tokens; i++) {
++        const int32_t idx = llama_batch_ext_add_embd(batch.get(), 0, { embd.data() + (size_t) i*n_embd, 1, n_embd });
++        GGML_ASSERT(idx >= 0);
++        const llama_pos pos[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
++        llama_batch_ext_set_pos(batch.get(), idx, pos);
++        llama_batch_ext_set_output_logits(batch.get(), idx, true);
++    }
++    if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
++        throw std::runtime_error("failed to decode batch");
++    }
++
++    std::vector<float> ret;
++    ret.reserve(n_tokens*n_vocab);
++    for (uint32_t i = 0; i < n_tokens; i++) {
++        const float * logits_ith = llama_get_logits_ith(lctx, i);
++        ret.insert(ret.end(), logits_ith, logits_ith + n_vocab);
++    }
++    return ret;
++}
++
++// a model loaded as layers [0, k) and [k, n_layer) gives the logits of the whole model
++static int test_layer_range(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
++    struct user_data_t {
++        struct {
++            ggml_log_callback callback;
++            void * user_data;
++        } log_old;
++
++        int verbosity;
++
++        user_data_t(int verbosity) : verbosity(verbosity) {
++            llama_log_get(&log_old.callback, &log_old.user_data);
++        }
++    };
++    user_data_t ud(verbosity);
++
++    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
++        const user_data_t * ud = (const user_data_t *) user_data;
++        int verbosity = common_log_get_verbosity(level);
++        if (verbosity <= ud->verbosity) {
++            ud->log_old.callback(level, text, ud->log_old.user_data);
++        }
++    }, &ud);
++
++    // more tokens than the sliding window (n_ctx/8), so that a slice with the wrong SWA layers gives different logits
++    const uint32_t n_tokens = 96;
++    const std::vector<llama_token> tokens = get_tokens(n_tokens, 128, seed);
++
++    size_t n_tests  = 0;
++    size_t n_failed = 0;
++    common_log_flush(common_log_main());
++    LOG("|%16s|%8s|%10s|%s\n", "Model arch.", "Config", "Logits", "Status");
++
++    for (const llm_arch & arch : llama_arch_all()) {
++        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch)) {
++            continue;
++        }
++        // one arch that is not supported, to check that the range is refused
++        const bool supported = llama_arch_supports_layer_range(arch);
++        if (!supported && arch != LLM_ARCH_GEMMA) {
++            continue;
++        }
++
++        for (bool moe : {false, true}) {
++            if (moe ? !moe_implemented(arch) : moe_mandatory(arch)) {
++                continue;
++            }
++            const std::string path = get_tmp_gguf_path();
++            std::string status;
++            char config_str[16] = "";
++            char logits_str[16] = "";
++            snprintf(config_str, sizeof(config_str), "%s", moe ? "MoE" : "dense");
++            n_tests++;
++            try {
++                gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, 4);
++                llama_model_save_to_file(get_model(gguf_ctx.get(), nullptr, seed, stdev, {}).get(), path.c_str());
++
++                llama_model_ptr model_full = load_layer_range(path, 0, 0);
++                if (!model_full) {
++                    throw std::runtime_error("failed to load the whole model");
++                }
++                const int32_t n_layer = llama_model_n_layer(model_full.get());
++                const int32_t k       = n_layer/2;
++
++                // these loads are expected to fail, hide their errors
++                ud.verbosity = LOG_LEVEL_OUTPUT;
++                const bool refused = supported
++                    ? !load_layer_range(path, 0, n_layer + 1) && !load_layer_range(path, k, k)
++                    : !load_layer_range(path, 0, k);
++                ud.verbosity = verbosity;
++                if (!refused) {
++                    throw std::runtime_error("an invalid layer range was not refused");
++                }
++
++                if (!supported) {
++                    status = "\033[1;32mOK\033[0m (refused)";
++                } else {
++
++                    llama_context_ptr ctx_full = get_ctx_layer_range(model_full.get(), nullptr);
++                    const std::vector<float> logits_ref = get_logits(model_full.get(), ctx_full.get(), tokens);
++
++                    // every split point: a pattern of per-layer features (e.g. SWA every other layer) can look right from
++                    // one of them and be wrong from another
++                    double nmse_logits = 0.0;
++                    for (int32_t kk = 1; kk < n_layer; kk++) {
++                        llama_model_ptr model_0 = load_layer_range(path, 0, kk);
++                        llama_model_ptr model_1 = load_layer_range(path, kk, 0);
++                        if (!model_0 || !model_1) {
++                            throw std::runtime_error("failed to load a layer range");
++                        }
++                        if (llama_model_n_layer(model_0.get()) != kk || llama_model_n_layer(model_1.get()) != n_layer - kk) {
++                            throw std::runtime_error("wrong number of layers");
++                        }
++
++                        l_out_capture cap;
++                        cap.name = "l_out-" + std::to_string(kk - 1);
++                        llama_context_ptr ctx_0 = get_ctx_layer_range(model_0.get(), &cap);
++                        get_logits(model_0.get(), ctx_0.get(), tokens); // every token is an output, so l_out keeps every row
++                        if (cap.data.empty()) {
++                            throw std::runtime_error("no hidden state captured");
++                        }
++
++                        llama_context_ptr ctx_1 = get_ctx_layer_range(model_1.get(), nullptr);
++                        const std::vector<float> logits = get_logits_from_embd(model_1.get(), ctx_1.get(), cap.data, n_tokens);
++                        nmse_logits = std::max(nmse_logits, nmse(logits_ref, logits));
++                    }
++                    snprintf(logits_str, sizeof(logits_str), "%.2e", nmse_logits);
++                    if (nmse_logits < 1e-6) {
++                        status = "\033[1;32mOK\033[0m";
++                    } else {
++                        n_failed++;
++                        status = "\033[1;31mFAIL\033[0m";
++                    }
++                }
++            } catch (const std::exception & err) {
++                n_failed++;
++                status = std::string("\033[1;31mERROR\033[0m (") + err.what() + ")";
++            }
++            std::filesystem::remove(path);
++            LOG("|%16s|%8s|%10s|%s\n", llama_arch_name(arch), config_str, logits_str, status.c_str());
++        }
++    }
++
++    if (n_tests == 0) {
++        LOG("Summary: no tests executed\n");
++    } else if (n_failed == 0) {
++        LOG("Summary: all %zu test(s) passed\n", n_tests);
++    } else {
++        LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
++    }
++
++    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
++    return n_failed == 0 ? 0 : 1;
++}
++
+ static bool add_rpc_devices(const std::string & endpoints) {
+     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
+     if (rpc_reg == nullptr) {
+@@ -2053,6 +2265,7 @@ int main(int argc, char ** argv) {
+     std::string out;
+     const char * target_backend = nullptr;
+     bool kv_shift = false;
++    bool layer_range = false;
+ 
+     int verbosity = LOG_LEVEL_ERROR;
+ 
+@@ -2132,6 +2345,8 @@ int main(int argc, char ** argv) {
+             }
+         } else if (strcmp(argv[i], "--kv-shift") == 0) {
+             kv_shift = true;
++        } else if (strcmp(argv[i], "--layer-range") == 0) {
++            layer_range = true;
+         } else {
+             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
+             usage(argv);
+@@ -2153,6 +2368,9 @@ int main(int argc, char ** argv) {
+         if (kv_shift) {
+             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+         }
++        if (layer_range) {
++            return test_layer_range(arch_filter, seed, stdev, verbosity);
++        }
+         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+     } catch (const std::exception & err) {
+         fprintf(stderr, "encountered runtime error: %s\n", err.what());

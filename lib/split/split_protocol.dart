@@ -26,12 +26,17 @@ const int kSplitEnvelopeVersion = 1;
 const String kSplitAlpn = 'nexus/split/1';
 
 /// Hard caps. They are refused before a frame is decoded or a tensor is built.
-const int kSplitMaxFrameBytes = 64 * 1024;
-const int kSplitMaxTensorBytes = 32 * 1024;
-const int kSplitMaxTensorElements = 8192;
+const int kSplitMaxFrameBytes = 1024 * 1024;
+const int kSplitMaxTensorBytes = 512 * 1024;
+const int kSplitMaxTensorElements = 131072;
 const int kSplitMaxTensors = 4;
-const int kSplitMaxPromptTokens = 32;
+const int kSplitMaxPromptTokens = 64;
 const int kSplitMaxTokens = 64;
+
+/// Highest context position in a step or token frame. Covers the 512-token
+/// context plus the prompt length. Prefill row count is capped separately by
+/// [kSplitMaxPromptTokens].
+const int kSplitMaxPos = 1024;
 const int kSplitMaxSessionLength = 128;
 
 /// Fixed error codes. A peer receives the code, never free text from a model
@@ -60,6 +65,10 @@ abstract final class SplitErrorCode {
   static const String noDirectRoute = 'no_direct_route';
   static const String stageError = 'stage_error';
   static const String disabled = 'disabled';
+  static const String modelMissing = 'model_missing';
+  static const String modelLoadFailed = 'model_load_failed';
+  static const String notEnoughMemory = 'not_enough_memory';
+  static const String nativeUnavailable = 'native_unavailable';
 }
 
 /// A protocol refusal, with a fixed code and no payload values.
@@ -467,7 +476,7 @@ class SplitMessage {
           type: type,
           sessionId: rawSession,
           seq: seq,
-          pos: _int(json['pos'], 'pos', min: 1, max: kSplitMaxTokens),
+          pos: _int(json['pos'], 'pos', min: 1, max: kSplitMaxPos),
           tensor: tensor,
         );
       case SplitMessageType.token:
@@ -476,7 +485,7 @@ class SplitMessage {
           sessionId: rawSession,
           seq: seq,
           token: _int(json['token'], 'token', min: 0, max: 1000000),
-          pos: _int(json['pos'], 'pos', min: 0, max: kSplitMaxTokens),
+          pos: _int(json['pos'], 'pos', min: 0, max: kSplitMaxPos),
           done: json['done'] == true,
         );
       case SplitMessageType.abort:

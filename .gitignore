@@ -52,8 +52,14 @@ app.*.map.json
 /android/app/release
 
 # Widget Preview related
-.widget_preview/
-.freebuff/
+.widget_preview/.freebuff/
+
+# Real split helper build inputs and outputs: source is fetched at the pinned
+# commit by tool/fetch_split_engine.sh, and the Android libraries are built by
+# tool/build_split_engine.sh (hooked into Gradle).
+/native/split_engine/third_party/
+/android/app/src/main/jniLibs/
+
 
 # Signing key and secrets — never in the repo. The Android signing key is the
 # one file that decides whether Android installs an APK as Nexus; with it and
