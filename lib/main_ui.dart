@@ -648,7 +648,10 @@ class NexusUiColors extends ThemeExtension<NexusUiColors> {
       onAccent: nexusReadableInk(theme.primary),
       highlight: theme.accent,
       onHighlight: nexusReadableInk(theme.accent),
-      danger: dark ? const Color(0xFFFF5252) : const Color(0xFFD32F2F),
+      // #FF6E6E instead of #FF5252 on dark pages: the old red was 4.2:1 on
+      // the error bubble's own red wash, under the 4.5:1 body text needs.
+      // This is 4.8:1 on the wash and 5.9:1 on a card.
+      danger: dark ? const Color(0xFFFF6E6E) : const Color(0xFFD32F2F),
     );
   }
 
