@@ -42,6 +42,7 @@ class NexusChatBubble extends StatefulWidget {
     this.onDislike,
     this.onRegenerate,
     this.reasoning,
+    this.sourceLabel,
     this.speaking = false,
   });
 
@@ -77,6 +78,10 @@ class NexusChatBubble extends StatefulWidget {
   /// The model's `<thought>` text. Shown above the answer in a grey collapsible
   /// block; null for a reply that did not reason out loud.
   final String? reasoning;
+
+  /// The paired device that answered, when the reply came over the mesh.
+  /// Drawn as a small label under the answer; null for a local answer.
+  final String? sourceLabel;
 
   @override
   State<NexusChatBubble> createState() => _NexusChatBubbleState();
@@ -137,7 +142,17 @@ class _NexusChatBubbleState extends State<NexusChatBubble> {
   /// behind the words, which is what makes a long answer read as a page rather
   /// than as a very tall card.
   Widget _theirs(NexusUiColors c) {
-    final String? reasoning = widget.reasoning?.trim();
+    // Strip control tags again here: a restored or streamed answer can reach
+    // the bubble without passing through the splitter on the way to the paint.
+    final String text = stripControlTags(
+      widget.text,
+      streaming: widget.thinking,
+    );
+    final String cleanedReasoning = stripControlTags(
+      widget.reasoning ?? '',
+      streaming: widget.thinking,
+    ).trim();
+    final String? reasoning = cleanedReasoning.isEmpty ? null : cleanedReasoning;
     final bool showActions = !widget.thinking && _actionsOpen;
     return Align(
       alignment: Alignment.centerLeft,
@@ -166,10 +181,10 @@ class _NexusChatBubbleState extends State<NexusChatBubble> {
                     behavior: HitTestBehavior.opaque,
                     child: Padding(
                       padding: const EdgeInsets.symmetric(vertical: 2),
-                      child: widget.thinking && widget.text == kNexusThinking
+                      child: widget.thinking && text == kNexusThinking
                           ? const _ThinkingWithTimer()
                           : Text(
-                              widget.text,
+                              text,
                               style: widget.thinking
                                   ? NexusType.bubble(c).copyWith(
                                       color: c.textMuted,
@@ -179,6 +194,33 @@ class _NexusChatBubbleState extends State<NexusChatBubble> {
                             ),
                     ),
                   ),
+                  if (!widget.thinking &&
+                      widget.sourceLabel != null &&
+                      widget.sourceLabel!.trim().isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            Icons.computer_rounded,
+                            size: 12,
+                            color: c.textMuted,
+                          ),
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: Text(
+                              'Answered by ${widget.sourceLabel!.trim()}',
+                              key: const ValueKey<String>('answer-source-label'),
+                              style: NexusType.rowMeta(c).copyWith(
+                                fontSize: 11.5,
+                                color: c.textMuted,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   // The row grows out of the message on the hold rather than
                   // appearing all at once; 160ms is long enough to read as the
                   // message opening and short enough not to delay the tap.
@@ -190,7 +232,7 @@ class _NexusChatBubbleState extends State<NexusChatBubble> {
                         ? Padding(
                             padding: const EdgeInsets.only(top: 2),
                             child: _MessageActions(
-                              text: widget.text,
+                              text: text,
                               liked: widget.liked,
                               disliked: widget.disliked,
                               onLike: widget.onLike,
@@ -371,6 +413,7 @@ class _ThreadAnswer extends StatelessWidget {
                   mine: false,
                   thinking: message.thinking,
                   reasoning: message.reasoning,
+                  sourceLabel: message.sourceLabel,
                   maxWidth: bubbleWidth,
                   liked: liked,
                   disliked: disliked,
@@ -1778,20 +1821,32 @@ class NexusSystemBubble extends StatelessWidget {
 /// Its text is selectable like a bubble's, and for the same reason: the hold is
 /// the page gesture, and the copy control is the one-tap shortcut.
 class NexusErrorBubble extends StatelessWidget {
-  const NexusErrorBubble({super.key, required this.text, this.maxWidth = 320});
+  const NexusErrorBubble({
+    super.key,
+    required this.text,
+    this.maxWidth = 320,
+    this.onTap,
+  });
 
   final String text;
 
   /// Cap on the notice, the same cap a bubble gets.
   final double maxWidth;
 
+  /// When set, a separate plain-text action labelled "Open Model gallery"
+  /// opens the model gallery. The notice text itself stays plain and readable.
+  final VoidCallback? onTap;
+
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
-    final bool dark = Theme.of(context).brightness == Brightness.dark;
-    final Color wash = dark ? kNexusErrorWashDark : kNexusErrorWash;
-    final Color ink = dark ? kNexusErrorInkDark : kNexusErrorInk;
-    final Color rim = dark ? kNexusErrorRimDark : kNexusErrorRim;
+    // Derived from the theme's danger token so the warning follows every
+    // built-in and custom theme instead of keeping a fixed light/dark pair.
+    final Color wash = Color.lerp(c.surface, c.danger, 0.14)!;
+    final Color ink = c.danger;
+    final Color rim = c.danger.withValues(alpha: 0.45);
+    final String shown = stripControlTags(text);
+    final VoidCallback? tap = onTap;
     return Align(
       alignment: Alignment.centerLeft,
       child: ConstrainedBox(
@@ -1825,16 +1880,40 @@ class NexusErrorBubble extends StatelessWidget {
                   const SizedBox(width: 9),
                   Flexible(
                     child: Text(
-                      text,
-                      style: NexusType.bubble(c).copyWith(color: ink),
+                      shown,
+                      style: NexusType.bubble(c).copyWith(
+                        color: ink,
+                        fontWeight: FontWeight.w400,
+                        decoration: TextDecoration.none,
+                      ),
                     ),
                   ),
                 ],
               ),
             ),
+            if (tap != null)
+              TextButton(
+                key: const ValueKey<String>('nexus-error-link'),
+                onPressed: tap,
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(48, 36),
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  foregroundColor: c.accent,
+                ),
+                child: Text(
+                  'Open Model gallery',
+                  style: NexusType.rowMeta(c).copyWith(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: c.accent,
+                    decoration: TextDecoration.none,
+                  ),
+                ),
+              ),
             // Copy only. The absence of the speaker is the point: a failure is
             // not something the assistant said, so there is nothing to replay.
-            _MessageActions(text: text, speak: false),
+            _MessageActions(text: shown, speak: false),
           ],
         ),
       ),

@@ -58,7 +58,7 @@ library;
 
 import 'dart:async';
 import 'dart:io';
-import 'dart:convert' show jsonDecode;
+import 'dart:convert' show jsonDecode, jsonEncode;
 import 'dart:io' show File, Platform, Process, ProcessResult;
 import 'dart:math' as math;
 
@@ -77,11 +77,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
     show Clipboard, ClipboardData, HapticFeedback;
 import 'package:flutter_localizations/flutter_localizations.dart';
-// The colour wheel in Settings → Theme. A package rather than a hand-rolled
-// wheel for the obvious reason: a wheel that is nearly a colour space is worse
-// than no wheel, and this one is the HSV wheel with the hex bar under it.
-import 'package:flutter_colorpicker/flutter_colorpicker.dart'
-    show ColorPicker, ColorLabelType, PaletteType;
 import 'package:google_fonts/google_fonts.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -110,22 +105,40 @@ import 'core/device_permissions.dart';
 import 'core/fast_path.dart';
 import 'core/file_link.dart';
 import 'core/llama_cpp_backend.dart';
+import 'core/llm.dart' show LlmModel;
 import 'core/local_ai_service.dart';
 import 'core/local_library.dart';
 import 'core/log_service.dart';
 import 'core/memory_service.dart';
 import 'core/math_helper.dart';
 import 'core/mic_access.dart';
+import 'core/nexus_themes.dart';
 import 'core/vision_ai_service.dart';
+
+export 'core/nexus_themes.dart'
+    show
+        NexusContrastIssue,
+        NexusThemeSpec,
+        NexusThemes,
+        nexusContrast,
+        nexusContrastIssues,
+        nexusHex,
+        nexusParseHex,
+        nexusReadableInk;
 // Settings asks whether this build has an engine for the vision rows, which is
 // a different question from whether it can run the downloaded models.
 import 'core/vision_engine.dart';
 import 'core/model_capabilities.dart';
+import 'core/model_gallery_state.dart';
+import 'core/huggingface_catalog.dart';
 import 'core/ollama_service.dart';
 import 'core/on_device_ai_service.dart';
 import 'core/on_device_model.dart';
 import 'core/notification_sync.dart';
 import 'core/onboarding.dart';
+import 'core/agent_tools.dart' show reminderClockLabel;
+import 'core/reminder_alarms.dart';
+import 'core/reminders.dart';
 // Hidden rather than shown name by name: this file needs the whole library —
 // the status words are an extension, and an extension comes with the import
 // rather than with a `show` list. `DeviceCapabilities` is the one name that
@@ -133,6 +146,7 @@ import 'core/onboarding.dart';
 // keeps the other import unambiguous.
 import 'core/agent_contract.dart' hide DeviceCapabilities;
 import 'core/app_services.dart';
+import 'core/brain.dart' show LocalBrain;
 import 'core/answers.dart' show AnswerContext, helpText;
 import 'core/memory.dart' show MemoryFact;
 import 'core/agent/agent_dashboard.dart';
@@ -165,6 +179,13 @@ import 'mesh/file_transfer_service.dart'
         NexusRequestResult,
         ReceivedFile,
         kFileTransferPort;
+import 'mesh/chat_sync_bridge.dart';
+import 'mesh/iroh_link.dart' show IrohLink, IrohStatus;
+import 'mesh/mesh_service.dart' as mesh_svc show PairedDevice;
+import 'split/reference_model.dart';
+import 'split/split_lab_service.dart';
+import 'split/split_headless.dart';
+import 'split/split_metrics.dart';
 import 'mesh/mesh_lifecycle.dart' show MeshLifecycleObserver;
 import 'mesh/mesh_service.dart'
     show
@@ -204,8 +225,11 @@ part 'ui/composer.dart';
 part 'ui/connections_view.dart';
 part 'ui/home_tab.dart';
 part 'ui/live_mode_page.dart';
+part 'ui/model_gallery_page.dart';
 part 'ui/permissions_page.dart';
 part 'ui/settings_tab.dart';
+part 'ui/split_lab_page.dart';
+part 'ui/theme_picker.dart';
 
 // ---------------------------------------------------------------------------
 // Tokens
@@ -574,8 +598,62 @@ class NexusUiColors extends ThemeExtension<NexusUiColors> {
     required this.offline,
     required this.accent,
     required this.onAccent,
+    required this.highlight,
+    required this.onHighlight,
     required this.danger,
   });
+
+  /// Builds the full working palette from a theme's five colours.
+  ///
+  /// The page, cards, main action and text come straight from the theme. The
+  /// quieter tokens are derived from them: raised rows and hairlines move a
+  /// little towards the text colour, muted labels move towards the page but
+  /// stay readable, and the reader's bubble is a small tint of the main action
+  /// over a card, never the pink highlight. Ink on the action and the highlight
+  /// is chosen for contrast, so a pale colour still gets readable labels.
+  factory NexusUiColors.fromTheme(NexusThemeSpec theme) {
+    final bool dark = theme.isDark;
+    final Color raised = Color.lerp(
+      theme.surface,
+      theme.text,
+      dark ? 0.08 : 0.05,
+    )!;
+    final Color hairline = Color.lerp(
+      theme.surface,
+      theme.text,
+      dark ? 0.16 : 0.12,
+    )!;
+    Color muted = Color.lerp(theme.text, theme.surface, 0.30)!;
+    if (nexusContrast(muted, theme.background) < 4.5) {
+      muted = Color.lerp(muted, theme.text, 0.55)!;
+    }
+    final Color bubbleMine = Color.lerp(
+      theme.surface,
+      theme.primary,
+      dark ? 0.26 : 0.12,
+    )!;
+    final Color offline = Color.lerp(theme.surface, theme.text, 0.30)!;
+    return NexusUiColors(
+      background: theme.background,
+      surface: theme.surface,
+      raised: raised,
+      hairline: hairline,
+      textStrong: theme.text,
+      textMuted: muted,
+      bubbleMine: bubbleMine,
+      bubbleTheirs: theme.surface,
+      online: dark ? const Color(0xFF4CC38A) : const Color(0xFF2F9E63),
+      offline: offline,
+      accent: theme.primary,
+      onAccent: nexusReadableInk(theme.primary),
+      highlight: theme.accent,
+      onHighlight: nexusReadableInk(theme.accent),
+      // #FF6E6E instead of #FF5252 on dark pages: the old red was 4.2:1 on
+      // the error bubble's own red wash, under the 4.5:1 body text needs.
+      // This is 4.8:1 on the wash and 5.9:1 on a card.
+      danger: dark ? const Color(0xFFFF6E6E) : const Color(0xFFD32F2F),
+    );
+  }
 
   /// The page behind everything: `#FAFAF8` in light mode.
   final Color background;
@@ -614,6 +692,14 @@ class NexusUiColors extends ThemeExtension<NexusUiColors> {
   /// What sits on top of [accent] (the mic glyph, the switch thumb).
   final Color onAccent;
 
+  /// The small highlight colour — a pink accent in Dusk, a cyan in Cyan. Used
+  /// for small areas only (the filled send/mic button, selected marks and
+  /// badges), never as a large surface.
+  final Color highlight;
+
+  /// What sits on top of [highlight], chosen for contrast.
+  final Color onHighlight;
+
   /// Destructive actions: the red of "delete this", and the ink of a warning.
   /// A token rather than `Colors.red` because the same red has to read on a
   /// white page and on a black one, and because a destructive row that is not
@@ -636,6 +722,8 @@ class NexusUiColors extends ThemeExtension<NexusUiColors> {
     offline: Color(0xFFC7C7C1),
     accent: kNexusAccent,
     onAccent: Color(0xFFFFFFFF),
+    highlight: Color(0xFFB82E7A),
+    onHighlight: Color(0xFFFFFFFF),
     // Solid red, not a muted brick and not the pink the dark theme used: a
     // delete control has to read as destructive before it is read.
     danger: Color(0xFFD32F2F),
@@ -656,6 +744,8 @@ class NexusUiColors extends ThemeExtension<NexusUiColors> {
     offline: Color(0xFF55555C),
     accent: Color(0xFF9D6BF5),
     onAccent: Color(0xFFFFFFFF),
+    highlight: Color(0xFFFF7EB8),
+    onHighlight: Color(0xFF141414),
     // [Colors.redAccent], hardcoded: the old pink (#FFB4AB) read as a faded
     // secondary action rather than as "this deletes something".
     danger: Color(0xFFFF5252),
@@ -675,6 +765,8 @@ class NexusUiColors extends ThemeExtension<NexusUiColors> {
     Color? offline,
     Color? accent,
     Color? onAccent,
+    Color? highlight,
+    Color? onHighlight,
     Color? danger,
   }) {
     return NexusUiColors(
@@ -690,6 +782,8 @@ class NexusUiColors extends ThemeExtension<NexusUiColors> {
       offline: offline ?? this.offline,
       accent: accent ?? this.accent,
       onAccent: onAccent ?? this.onAccent,
+      highlight: highlight ?? this.highlight,
+      onHighlight: onHighlight ?? this.onHighlight,
       danger: danger ?? this.danger,
     );
   }
@@ -710,6 +804,8 @@ class NexusUiColors extends ThemeExtension<NexusUiColors> {
       offline: Color.lerp(offline, other.offline, t)!,
       accent: Color.lerp(accent, other.accent, t)!,
       onAccent: Color.lerp(onAccent, other.onAccent, t)!,
+      highlight: Color.lerp(highlight, other.highlight, t)!,
+      onHighlight: Color.lerp(onHighlight, other.onHighlight, t)!,
       danger: Color.lerp(danger, other.danger, t)!,
     );
   }
@@ -880,34 +976,54 @@ extension NexusContext on BuildContext {
 /// keeps the purple, which is how a stray default action still lands on an
 /// interactive colour rather than on a background.
 abstract final class NexusTheme {
+  /// Builds the whole app theme from one five-colour theme. Both brightness
+  /// slots receive this theme so the system light/dark setting cannot repaint
+  /// Dusk or a custom theme in colours the user did not choose.
+  static ThemeData fromTheme(NexusThemeSpec theme) => _build(
+    NexusUiColors.fromTheme(theme),
+    theme.brightness,
+    theme.primary,
+  );
+
   static ThemeData light({NexusAccent accent = NexusAccent.purple}) =>
-      _build(accent.palette(Brightness.light), Brightness.light, accent);
+      _build(accent.palette(Brightness.light), Brightness.light, accent.seed);
 
   static ThemeData dark({NexusAccent accent = NexusAccent.purple}) =>
-      _build(accent.palette(Brightness.dark), Brightness.dark, accent);
+      _build(accent.palette(Brightness.dark), Brightness.dark, accent.seed);
 
   static ThemeData _build(
     NexusUiColors c,
     Brightness brightness,
-    NexusAccent accent,
+    Color seed,
   ) {
     final base = ThemeData(useMaterial3: true, brightness: brightness);
     final scheme =
         ColorScheme.fromSeed(
-          // The seed is what the user picked, not the readable version of it:
-          // the derived scheme only needs a hue, and every accent-bearing token
-          // is overwritten from the palette below anyway.
-          seedColor: accent.seed,
+          // The derived scheme only needs a hue; every visible token below is
+          // overwritten from the theme's own palette.
+          seedColor: seed,
           brightness: brightness,
         ).copyWith(
           error: c.danger,
+          onError: nexusReadableInk(c.danger),
           primary: c.accent,
           onPrimary: c.onAccent,
+          secondary: c.highlight,
+          onSecondary: c.onHighlight,
+          tertiary: c.highlight,
+          onTertiary: c.onHighlight,
           surface: c.surface,
           onSurface: c.textStrong,
           onSurfaceVariant: c.textMuted,
+          surfaceContainerLowest: c.background,
+          surfaceContainerLow: c.surface,
+          surfaceContainer: c.surface,
+          surfaceContainerHigh: c.raised,
+          surfaceContainerHighest: c.raised,
           outline: c.hairline,
           outlineVariant: c.hairline,
+          inverseSurface: c.textStrong,
+          onInverseSurface: c.background,
         );
 
     return base.copyWith(
@@ -918,6 +1034,7 @@ abstract final class NexusTheme {
       textTheme: GoogleFonts.interTextTheme(base.textTheme)
           .apply(bodyColor: c.textStrong, displayColor: c.textStrong),
       extensions: <ThemeExtension<dynamic>>[c],
+      iconTheme: IconThemeData(color: c.textStrong),
       appBarTheme: AppBarTheme(
         backgroundColor: c.background,
         surfaceTintColor: Colors.transparent,
@@ -928,6 +1045,70 @@ abstract final class NexusTheme {
         titleTextStyle: NexusType.rowTitle(c)
             .copyWith(fontSize: 17, fontWeight: FontWeight.w600),
       ),
+      cardTheme: CardThemeData(
+        color: c.surface,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.all(NexusLayout.card),
+        ),
+      ),
+      dialogTheme: DialogThemeData(
+        backgroundColor: c.surface,
+        surfaceTintColor: Colors.transparent,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.all(Radius.circular(22)),
+        ),
+        titleTextStyle: NexusType.rowTitle(
+          c,
+        ).copyWith(fontSize: 18, fontWeight: FontWeight.w600),
+        contentTextStyle: NexusType.rowMeta(
+          c,
+        ).copyWith(fontSize: 14, color: c.textStrong),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        hintStyle: TextStyle(color: c.textMuted),
+        labelStyle: TextStyle(color: c.textMuted),
+        prefixStyle: TextStyle(color: c.textStrong),
+        suffixStyle: TextStyle(color: c.textMuted),
+        prefixIconColor: c.textMuted,
+        suffixIconColor: c.textMuted,
+        errorStyle: TextStyle(color: c.danger),
+        border: UnderlineInputBorder(
+          borderSide: BorderSide(color: c.hairline),
+        ),
+        enabledBorder: UnderlineInputBorder(
+          borderSide: BorderSide(color: c.hairline),
+        ),
+        focusedBorder: UnderlineInputBorder(
+          borderSide: BorderSide(color: c.accent, width: 2),
+        ),
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: ButtonStyle(
+          backgroundColor: WidgetStatePropertyAll<Color>(c.accent),
+          foregroundColor: WidgetStatePropertyAll<Color>(c.onAccent),
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: ButtonStyle(
+          foregroundColor: WidgetStatePropertyAll<Color>(c.accent),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: ButtonStyle(
+          foregroundColor: WidgetStatePropertyAll<Color>(c.accent),
+          side: WidgetStatePropertyAll<BorderSide>(
+            BorderSide(color: c.hairline),
+          ),
+        ),
+      ),
+      iconButtonTheme: IconButtonThemeData(
+        style: ButtonStyle(
+          foregroundColor: WidgetStatePropertyAll<Color>(c.textMuted),
+        ),
+      ),
+      progressIndicatorTheme: ProgressIndicatorThemeData(color: c.accent),
       dividerTheme: DividerThemeData(color: c.hairline, thickness: 1, space: 1),
       textSelectionTheme: TextSelectionThemeData(
         cursorColor: c.accent,
@@ -1001,6 +1182,17 @@ void main() async {
   // user's eyes. Both reads are one file, and the model's is still not awaited
   // by the brain — see `OnDeviceAiService._warmChoice`.
   WidgetsFlutterBinding.ensureInitialized();
+  // The hidden Model split lab runner: debug-only on Android via ADB intent
+  // extras, environment-driven on Linux for the two-process lab test. Normal
+  // launches never take this branch.
+  final String? splitRole = await splitHeadlessRequest();
+  if (splitRole != null) {
+    final int code = await runSplitLabHeadless(
+      role: splitRole,
+      dir: Platform.environment['NEXUS_SPLIT_LAB_DIR'] ?? '',
+    );
+    exit(code);
+  }
   // The lines the app already writes to `debugPrint` are also kept in memory,
   // where the hidden Developer Logs tab can show them.
   LogService.install();
@@ -1047,6 +1239,25 @@ void main() async {
   // id into `PairIdentity`, so the QR and the announcements agree from the
   // first frame.
   final AppServices services = await startAppServices();
+  // Chat sync rides the encrypted mesh: the same paired devices, with a
+  // per-device permission and per-chat filters. Installed before the shell
+  // draws so a chat edited on this device reaches any peer already online.
+  await ChatLog.instance.attach();
+  ChatSyncBridge.install(mesh: services.mesh, chat: ChatLog.instance);
+  // Phase A of models on other devices: a phone asks a paired device's brain
+  // through the mesh's existing encrypted RPC and permission guard; a desktop
+  // answers those asks with its Ollama brain. The phone keeps its own model
+  // for quick commands and falls back to it when no peer answers.
+  if (defaultTargetPlatform == TargetPlatform.android ||
+      defaultTargetPlatform == TargetPlatform.iOS) {
+    LocalAiService.configure(mesh: services.mesh);
+  }
+  if (defaultTargetPlatform == TargetPlatform.linux ||
+      defaultTargetPlatform == TargetPlatform.windows ||
+      defaultTargetPlatform == TargetPlatform.macOS) {
+    services.mesh.brain = LocalBrain();
+  }
+  unawaited(services.mesh.beat());
   // The paired list is read before anything can ask about it: the file link's
   // control endpoints consult it to decide whether an unsigned ping comes from
   // a device this shell knows, and a list that is still only the seed rows
@@ -1087,8 +1298,14 @@ void main() async {
   // sheet and the listener agree about tokens and ports by construction.
   FileLink.transport = FileTransferService.instance;
   unawaited(FileTransferService.instance.start());
-  final int? seed = await Appearance.accentSeed();
-  runApp(NexusUiApp(initialAccent: accentFromSeed(seed), services: services));
+  final NexusThemeState themeState = await Appearance.themeState();
+  runApp(
+    NexusUiApp(
+      initialTheme: themeState.activeTheme,
+      initialCustomThemes: themeState.customThemes,
+      services: services,
+    ),
+  );
 }
 
 /// The accent a stored seed stands for.
@@ -1198,11 +1415,19 @@ PeerRequestDecision decidePeerRequest({
 /// The override is deliberately all-or-nothing (dark or light, not a third
 /// "system" switch position) because the row above it is the one that decides.
 class NexusUiApp extends StatefulWidget {
-  const NexusUiApp({super.key, this.initialAccent, this.services});
+  const NexusUiApp({
+    super.key,
+    this.initialTheme,
+    this.initialCustomThemes = const <NexusThemeSpec>[],
+    this.services,
+  });
 
-  /// The accent to open with, read from the preference before the first frame.
-  /// Null is a test that does not care, and starts on the shipped purple.
-  final NexusAccent? initialAccent;
+  /// The theme to open with, read from the preference before the first frame.
+  /// Null is a test that does not care, and starts on the default Dusk theme.
+  final NexusThemeSpec? initialTheme;
+
+  /// The user's saved custom themes, read before the first frame.
+  final List<NexusThemeSpec> initialCustomThemes;
 
   /// What `main()` started before the first frame: the store, the identity and
   /// the running mesh.
@@ -1218,17 +1443,15 @@ class NexusUiApp extends StatefulWidget {
 }
 
 class _NexusUiAppState extends State<NexusUiApp> {
-  /// True while the app takes its brightness from the platform. Starts true:
-  /// the phone already knows what time it is, and an app that opens in the
-  /// wrong half of the day is a setting the user never chose.
-  bool _followSystem = true;
+  /// Which theme every surface paints itself with. Read from the preference in
+  /// [main] so the first frame is already the user's colours.
+  late NexusThemeSpec _theme =
+      widget.initialTheme ?? NexusThemes.defaultTheme;
 
-  /// The user's own choice, used only while [_followSystem] is false.
-  bool _dark = false;
-
-  /// Which accent every surface paints itself with. Read from the preference in
-  /// [main] so the first frame is already the user's colour.
-  late NexusAccent _accent = widget.initialAccent ?? NexusAccent.purple;
+  /// The user's own saved themes. Built-in themes are not kept here.
+  late final List<NexusThemeSpec> _customThemes = List<NexusThemeSpec>.of(
+    widget.initialCustomThemes,
+  );
 
   /// The root messenger, so a ping can surface from any tab — it is a message
   /// about the device, not about the screen that happens to be open.
@@ -1294,17 +1517,6 @@ class _NexusUiAppState extends State<NexusUiApp> {
   @override
   void initState() {
     super.initState();
-    // A screenshot harness has to be able to choose the half of the day without
-    // hunting for a switch, and without the harness being able to lie about what
-    // a user would see: debug and profile builds honour NEXUS_THEME, and a
-    // release build never reads it.
-    if (!kReleaseMode) {
-      final String wanted = Platform.environment['NEXUS_THEME'] ?? '';
-      if (wanted == 'light' || wanted == 'dark') {
-        _followSystem = false;
-        _dark = wanted == 'dark';
-      }
-    }
     final AppServices? services = widget.services;
     if (services != null) {
       // The mesh belongs to the app, not to a tab: its discovery, its pairing
@@ -1442,7 +1654,9 @@ class _NexusUiAppState extends State<NexusUiApp> {
     final NexusPermission? required = action.requiredPermission;
     final bool granted =
         required == null ||
-        (mesh != null ? mesh.hasPermission(action.from, required) : action.permissionGranted);
+        (mesh != null
+            ? mesh.hasPermission(action.from, required)
+            : action.permissionGranted);
     switch (decidePeerRequest(
       permissionGranted: granted,
       policy: action.policy,
@@ -1600,19 +1814,52 @@ class _NexusUiAppState extends State<NexusUiApp> {
     if (!shown && mounted) _showPingSnack(text);
   }
 
-  ThemeMode get _themeMode => _followSystem
-      ? ThemeMode.system
-      : (_dark ? ThemeMode.dark : ThemeMode.light);
+    /// Saves the active theme and the custom list. Fire-and-forget: the frame
+  /// the user is looking at must not wait on a file.
+  void _saveThemeState() {
+    unawaited(
+      Appearance.saveThemeState(
+        NexusThemeState(
+          activeId: _theme.id,
+          customThemes: List<NexusThemeSpec>.unmodifiable(_customThemes),
+        ),
+      ),
+    );
+  }
 
-  /// Paints the app in [value] and remembers it.
-  ///
-  /// The write is fire-and-forget: the frame the user is looking at must not
-  /// wait on a file, and a store that refuses the write costs them the colour
-  /// after a restart rather than the colour now.
-  void _setAccent(NexusAccent value) {
-    if (value == _accent) return;
-    setState(() => _accent = value);
-    unawaited(Appearance.setAccentSeed(value.seed.toARGB32()));
+  /// Picks a built-in or saved theme and paints the app with it now.
+  void _selectTheme(NexusThemeSpec theme) {
+    if (theme.id == _theme.id && theme == _theme) return;
+    setState(() => _theme = theme);
+    _saveThemeState();
+  }
+
+  /// Adds a new custom theme or replaces an edited one. A new theme becomes
+  /// active; editing the active theme repaints it; editing a different saved
+  /// theme leaves the current choice alone.
+  void _saveCustomTheme(NexusThemeSpec theme) {
+    setState(() {
+      final int index = _customThemes.indexWhere(
+        (NexusThemeSpec item) => item.id == theme.id,
+      );
+      final bool isNew = index < 0;
+      if (isNew) {
+        _customThemes.add(theme);
+      } else {
+        _customThemes[index] = theme;
+      }
+      if (isNew || _theme.id == theme.id) _theme = theme;
+    });
+    _saveThemeState();
+  }
+
+  /// Deletes a custom theme. If it was active, the app falls back to Dusk.
+  void _deleteCustomTheme(String id) {
+    setState(() {
+      _customThemes.removeWhere((NexusThemeSpec theme) => theme.id == id);
+      if (_theme.id == id) _theme = NexusThemes.defaultTheme;
+    });
+    _saveThemeState();
   }
 
   /// The user left the welcome screen — by downloading a model or by skipping.
@@ -1645,9 +1892,9 @@ class _NexusUiAppState extends State<NexusUiApp> {
       title: 'Nexus',
       debugShowCheckedModeBanner: false,
       scaffoldMessengerKey: _messengerKey,
-      theme: NexusTheme.light(accent: _accent),
-      darkTheme: NexusTheme.dark(accent: _accent),
-      themeMode: _themeMode,
+      theme: NexusTheme.fromTheme(_theme),
+      darkTheme: NexusTheme.fromTheme(_theme),
+      themeMode: ThemeMode.system,
       // The interface language follows the voice language: one setting moves
       // the recognizer, the voice, and the words on screen, so a French phone
       // does not dictate in French and read English back. The delegates come
@@ -1673,9 +1920,11 @@ class _NexusUiAppState extends State<NexusUiApp> {
             onDone: _finishModeChoice,
           ),
           true => NexusShell(
-            followSystem: _followSystem,
-            darkMode: _dark,
-            accent: _accent,
+            theme: _theme,
+            customThemes: _customThemes,
+            onThemeSelected: _selectTheme,
+            onCustomThemeSaved: _saveCustomTheme,
+            onCustomThemeDeleted: _deleteCustomTheme,
             mesh: widget.services?.mesh,
             services: widget.services,
             executor: _executor,
@@ -1683,10 +1932,6 @@ class _NexusUiAppState extends State<NexusUiApp> {
             onPeerRequestAnswered: _answerPeerRequest,
             permissionRequest: _permissionRequest,
             onPermissionRequestAnswered: _answerPermissionRequest,
-            onFollowSystemChanged: (value) =>
-                setState(() => _followSystem = value),
-            onDarkModeChanged: (value) => setState(() => _dark = value),
-            onAccentChanged: _setAccent,
           ),
           false => WelcomeView(onDone: _finishOnboarding),
           // The ground the shell would paint, with nothing on it. Deliberately
@@ -2321,12 +2566,19 @@ class _WelcomeViewState extends State<WelcomeView> {
 class NexusShell extends StatefulWidget {
   const NexusShell({
     super.key,
-    required this.darkMode,
-    required this.onDarkModeChanged,
+    // Kept optional for older tests and direct callers; the app root now
+    // drives the full five-colour theme instead.
+    this.darkMode = false,
+    this.onDarkModeChanged,
     this.followSystem = true,
     this.accent = NexusAccent.purple,
     this.onFollowSystemChanged,
     this.onAccentChanged,
+    this.theme,
+    this.customThemes = const <NexusThemeSpec>[],
+    this.onThemeSelected,
+    this.onCustomThemeSaved,
+    this.onCustomThemeDeleted,
     this.mesh,
     this.services,
     this.executor,
@@ -2378,11 +2630,26 @@ class NexusShell extends StatefulWidget {
   /// True while appearance comes from the platform's own light/dark setting.
   final bool followSystem;
 
-  /// Which accent the shell paints itself with.
+  /// Legacy single-colour accent, kept for callers that still pass it.
   final NexusAccent accent;
 
+  /// The full five-colour theme in force, when the app root drives it.
+  final NexusThemeSpec? theme;
+
+  /// The user's saved custom themes.
+  final List<NexusThemeSpec> customThemes;
+
+  /// Picks a built-in or custom theme.
+  final ValueChanged<NexusThemeSpec>? onThemeSelected;
+
+  /// Saves a new or edited custom theme.
+  final ValueChanged<NexusThemeSpec>? onCustomThemeSaved;
+
+  /// Deletes one custom theme by id.
+  final ValueChanged<String>? onCustomThemeDeleted;
+
   /// Called when the Settings tab flips the appearance switch.
-  final ValueChanged<bool> onDarkModeChanged;
+  final ValueChanged<bool>? onDarkModeChanged;
 
   /// Called when the user hands appearance back to the phone, or takes it back.
   final ValueChanged<bool>? onFollowSystemChanged;
@@ -2515,9 +2782,6 @@ class _NexusShellState extends State<NexusShell> {
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
-    // What the switch reports, which is not always what the user chose: while
-    // the app follows the phone, the phone has the last word.
-    final bool dark = Theme.of(context).brightness == Brightness.dark;
     // The file manager has a tab only once Settings → Advanced says so: it is
     // the devices the Devices tab already lists, seen as a tree, and it was the
     // least obvious destination in the app on a first run. Files are still sent
@@ -2608,6 +2872,8 @@ class _NexusShellState extends State<NexusShell> {
           wide: hasSidebar,
           cramped: crampedByKeyboard,
           onOpenSettings: () => _select(_settingsIndex),
+          mesh: widget.mesh,
+          splitLab: widget.services?.splitLab,
         ),
         // The index in this stack is the design: 0 is Home, 1 is Files, and
         // only the page whose index matches the selected tab does work on
@@ -2623,12 +2889,17 @@ class _NexusShellState extends State<NexusShell> {
           onPermissionRequestAnswered: widget.onPermissionRequestAnswered,
         ),
         SettingsTab(
-          darkMode: dark,
+          darkMode: widget.darkMode,
           onDarkModeChanged: widget.onDarkModeChanged,
           followSystem: widget.followSystem,
           onFollowSystemChanged: widget.onFollowSystemChanged,
           accent: widget.accent,
           onAccentChanged: widget.onAccentChanged,
+          theme: widget.theme,
+          customThemes: widget.customThemes,
+          onThemeSelected: widget.onThemeSelected,
+          onCustomThemeSaved: widget.onCustomThemeSaved,
+          onCustomThemeDeleted: widget.onCustomThemeDeleted,
           scrollController: _settingsScroll,
           refreshEpoch: _settingsEpoch,
           mesh: widget.mesh,
@@ -2804,6 +3075,20 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
                     ),
                   ),
                   IconButton(
+                    key: kNexusNewIncognitoChat,
+                    tooltip: 'New incognito chat',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () {
+                      widget.onSelected(0);
+                      ChatLog.instance.newChat(incognito: true);
+                    },
+                    icon: Icon(
+                      Icons.visibility_off_outlined,
+                      size: 19,
+                      color: c.textMuted,
+                    ),
+                  ),
+                  IconButton(
                     key: kNexusNewChat,
                     tooltip: 'New chat',
                     visualDensity: VisualDensity.compact,
@@ -2859,46 +3144,79 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
                           borderRadius: const BorderRadius.all(
                             NexusLayout.tile,
                           ),
-                          child: InkWell(
-                            key: ValueKey<String>('wide-chat-${session.id}'),
-                            borderRadius: const BorderRadius.all(
-                              NexusLayout.tile,
-                            ),
-                            onTap: () => widget.onOpenChat(session.id),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 10,
+                          child: Builder(
+                            builder: (BuildContext rowContext) => InkWell(
+                              key: ValueKey<String>('wide-chat-${session.id}'),
+                              borderRadius: const BorderRadius.all(
+                                NexusLayout.tile,
                               ),
-                              child: Row(
-                                children: <Widget>[
-                                  Icon(
-                                    Icons.chat_bubble_outline_rounded,
-                                    size: 15,
-                                    color: active ? c.accent : c.textMuted,
-                                  ),
-                                  const SizedBox(width: 9),
-                                  Expanded(
-                                    child: Text(
-                                      session.title,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: NexusType.rowTitle(c).copyWith(
-                                        fontSize: 13.5,
-                                        color: active ? c.accent : c.textStrong,
-                                        fontWeight: active
-                                            ? FontWeight.w600
-                                            : FontWeight.w400,
+                              onTap: () => widget.onOpenChat(session.id),
+                              onLongPress: () => unawaited(
+                                _openChatRowMenu(
+                                  context,
+                                  chat: chat,
+                                  session: session,
+                                  anchorContext: rowContext,
+                                ),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 10,
+                                ),
+                                child: Row(
+                                  children: <Widget>[
+                                    Icon(
+                                      Icons.chat_bubble_outline_rounded,
+                                      size: 15,
+                                      color: active ? c.accent : c.textMuted,
+                                    ),
+                                    const SizedBox(width: 9),
+                                    Expanded(
+                                      child: Text(
+                                        session.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: NexusType.rowTitle(c).copyWith(
+                                          fontSize: 13.5,
+                                          color: active
+                                              ? c.accent
+                                              : c.textStrong,
+                                          fontWeight: active
+                                              ? FontWeight.w600
+                                              : FontWeight.w400,
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                  if (session.pinned)
-                                    Icon(
-                                      Icons.push_pin_rounded,
-                                      size: 12,
-                                      color: c.textMuted,
-                                    ),
-                                ],
+                                    if (session.incognito) ...<Widget>[
+                                      const SizedBox(width: 6),
+                                      Icon(
+                                        Icons.visibility_off_rounded,
+                                        key: ValueKey<String>(
+                                          'chat-incognito-${session.id}',
+                                        ),
+                                        size: 12,
+                                        color: c.textMuted,
+                                      ),
+                                    ] else if (session.localOnly) ...<Widget>[
+                                      const SizedBox(width: 6),
+                                      Icon(
+                                        Icons.lock_outline_rounded,
+                                        key: ValueKey<String>(
+                                          'chat-local-${session.id}',
+                                        ),
+                                        size: 12,
+                                        color: c.textMuted,
+                                      ),
+                                    ],
+                                    if (session.pinned)
+                                      Icon(
+                                        Icons.push_pin_rounded,
+                                        size: 12,
+                                        color: c.textMuted,
+                                      ),
+                                  ],
+                                ),
                               ),
                             ),
                           ),
@@ -2912,7 +3230,7 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 8, 20, 14),
               child: Text(
-                'Chats stay on this device.',
+                'Chats stay here unless synced.',
                 style: NexusType.rowMeta(c).copyWith(fontSize: 11),
               ),
             ),
@@ -3765,209 +4083,13 @@ const String kNexusLivePairCodeText =
 /// The key on a destructive dialog's confirm button.
 const Key kNexusConfirmAction = Key('nexus-confirm-action');
 
-/// The key on the Theme section's colour row, on the button that opens the
-/// wheel, on the wheel itself, and on the one way back to the shipped purple.
-///
-/// The row is what the accent *is*; the button is what changes it. They are keyed
-/// apart because a test that taps the row and a test that reads its subtitle are
-/// asking about two different things.
+/// Legacy keys from the old single-colour picker. Kept so older imports still
+/// compile; the theme picker uses the keys in `ui/theme_picker.dart`.
 const Key kNexusAccentRow = Key('nexus-accent-row');
 const Key kNexusAccentSwatch = Key('nexus-accent-swatch');
 const Key kNexusPickColor = Key('nexus-pick-color');
 const Key kNexusColorWheel = Key('nexus-color-wheel');
 const Key kNexusResetAccent = Key('nexus-reset-accent');
-
-/// The Theme section's accent control: one row that says what the app paints
-/// with, and one button that opens a colour wheel.
-///
-/// A wheel rather than a row of presets, because the presets were five colours
-/// somebody else had chosen and the point of the row is that this app is the
-/// user's. The wheel previews in its own disc while the thumb drags; the pick is
-/// applied to the app when the dialog's Done is pressed, so a drag is not a
-/// hundred full-screen repaints and Cancel really does cancel.
-class _AccentRow extends StatelessWidget {
-  const _AccentRow({required this.selected, required this.onSelected});
-
-  final NexusAccent selected;
-  final ValueChanged<NexusAccent>? onSelected;
-
-  Future<void> _pick(BuildContext context) async {
-    final ValueChanged<NexusAccent>? onSelected = this.onSelected;
-    if (onSelected == null) return;
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) =>
-          _AccentWheelDialog(accent: selected, onChanged: onSelected),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.ui;
-    // A swatch, not a block. The old row painted the accent across the whole
-    // width of the Theme section, which on dark mode read as a giant pale sheet
-    // rather than as a colour. A 40dp tile is the same information at the size
-    // a colour deserves: the user sees the exact hue beside the words, and the
-    // row itself stays a row like every other setting.
-    //
-    // Square with the same radius as [NexusIconTile], not a disc: every leading
-    // mark on this screen is a rounded tile, and a single circle read as a
-    // different kind of control.
-    final Color ink = c.onAccent;
-    return Padding(
-      key: kNexusAccentRow,
-      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 12),
-      child: Semantics(
-        container: true,
-        button: true,
-        label: 'Accent colour. ${selected.label}. Opens the colour wheel.',
-        child: Material(
-          type: MaterialType.transparency,
-          child: InkWell(
-            key: kNexusPickColor,
-            onTap: onSelected == null ? null : () => _pick(context),
-            borderRadius: const BorderRadius.all(NexusLayout.tile),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 64),
-              // No horizontal padding of its own: the swatch starts on the
-              // same 4-point gutter as every NexusRow's leading tile, and is
-              // the same 40-point rounded square. That is the whole fix — the
-              // swatch used to sit 12 points further in than the icons above
-              // and below it, which read as a control that belonged to a
-              // different list.
-              child: Row(
-                children: <Widget>[
-                  Container(
-                    key: kNexusAccentSwatch,
-                    width: 40,
-                    height: 40,
-                    decoration: BoxDecoration(
-                      color: c.accent,
-                      borderRadius: const BorderRadius.all(NexusLayout.tile),
-                    ),
-                    child: Icon(Icons.palette_outlined, color: ink, size: 20),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        Text(
-                          'Accent colour',
-                          style: NexusType.rowTitle(c)
-                              .copyWith(fontWeight: FontWeight.w600),
-                        ),
-                        const SizedBox(height: 3),
-                        Text(
-                          '${selected.label} · choose accent color',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: NexusType.rowMeta(c),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Icon(Icons.chevron_right_rounded, color: c.textMuted),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// The colour wheel itself, in a dialog.
-///
-/// Stateful because the wheel needs to know which colour it is showing, and
-/// `flutter_colorpicker`'s widget is told rather than asked. The pick stays
-/// local until Done: applying every onColorChanged repainted the whole app on
-/// every drag event, which is exactly as laggy as it sounds.
-class _AccentWheelDialog extends StatefulWidget {
-  const _AccentWheelDialog({required this.accent, required this.onChanged});
-
-  /// The accent in force when the dialog opened: the colour the wheel starts on.
-  final NexusAccent accent;
-
-  /// Called once, on Done, with the colour to make the app's accent.
-  final ValueChanged<NexusAccent> onChanged;
-
-  @override
-  State<_AccentWheelDialog> createState() => _AccentWheelDialogState();
-}
-
-class _AccentWheelDialogState extends State<_AccentWheelDialog> {
-  /// The colour on the wheel right now — a preview, not the app's accent until
-  /// Done is pressed.
-  late Color _color = widget.accent.seed;
-
-  /// Whether what the wheel is showing came from the user rather than from the
-  /// app. Tracked here rather than read back off [widget.accent], which is the
-  /// value that opened the dialog and does not change under it: a Reset button
-  /// that appeared only after the dialog was reopened would be a button the user
-  /// never sees when they need it.
-  late bool _custom = widget.accent.isCustom;
-
-  /// Records the colour under the thumb without painting the app with it.
-  ///
-  /// The wheel used to repaint every surface on every drag event, which made a
-  /// phone stutter while the user was still choosing. Nothing is applied until
-  /// Done: the dialog previews the pick in its own disc, and the app stays on
-  /// the colour it had — including when the dialog is dismissed any other way.
-  void _choose(Color color) {
-    setState(() {
-      _color = color;
-      _custom = NexusAccent.custom(color).isCustom;
-    });
-  }
-
-  /// The one moment the pick becomes the app's accent.
-  void _commit() {
-    widget.onChanged(
-      _color == kNexusAccent ? NexusAccent.purple : NexusAccent.custom(_color),
-    );
-    Navigator.of(context).pop();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.ui;
-    return AlertDialog(
-      backgroundColor: c.surface,
-      title: Text('Pick a custom color', style: NexusType.rowTitle(c)),
-      contentPadding: const EdgeInsets.fromLTRB(20, 10, 20, 0),
-      content: SingleChildScrollView(
-        child: ColorPicker(
-          key: kNexusColorWheel,
-          pickerColor: _color,
-          onColorChanged: _choose,
-          paletteType: PaletteType.hueWheel,
-          enableAlpha: false,
-          displayThumbColor: true,
-          hexInputBar: true,
-          labelTypes: const <ColorLabelType>[ColorLabelType.hex],
-          colorPickerWidth: 260,
-        ),
-      ),
-      actions: <Widget>[
-        if (_custom)
-          TextButton(
-            key: kNexusResetAccent,
-            // A pending reset, like a pending colour: it takes effect when the
-            // dialog is confirmed, so Cancel still means cancel.
-            onPressed: () => setState(() {
-              _color = kNexusAccent;
-              _custom = false;
-            }),
-            child: const Text('Reset'),
-          ),
-        TextButton(onPressed: _commit, child: const Text('Done')),
-      ],
-    );
-  }
-}
 
 /// A short, honest note that a control is not wired to anything yet.
 void nexusNotWired(BuildContext context, String what) {
@@ -4007,6 +4129,7 @@ class NexusMockMessage {
     this.visionText,
     this.visionLabels = const <String>[],
     this.reasoning,
+    this.sourceLabel,
   });
 
   final String text;
@@ -4088,6 +4211,7 @@ class NexusMockMessage {
           ].join('\n'),
     visionLabels: <String>{...visionLabels, ...labels}.toList(growable: false),
     reasoning: reasoning,
+    sourceLabel: sourceLabel,
   );
 
   /// True for the user's side of the thread (right, grey, tail on the left).
@@ -4118,6 +4242,10 @@ class NexusMockMessage {
   /// The model's `<thought>` text, shown in a collapsible grey bubble above the
   /// answer. Null for every line that did not think out loud.
   final String? reasoning;
+
+  /// The paired device that answered, when the reply came over the mesh.
+  /// Drawn as a small label under the answer; null for a local answer.
+  final String? sourceLabel;
 }
 
 // ---------------------------------------------------------------------------
@@ -4571,6 +4699,310 @@ const Key kNexusChatMenu = Key('nexus-chat-menu');
 /// and "the TextField on screen" is no longer a synonym for "the chat draft".
 const Key kNexusComposerField = Key('nexus-composer-field');
 const Key kNexusNewChat = Key('nexus-new-chat');
+const Key kNexusNewIncognitoChat = Key('nexus-new-incognito-chat');
+const Key kNexusChatSyncToggle = Key('nexus-chat-sync-toggle');
+const Key kNexusChatSyncChip = Key('nexus-chat-sync-chip');
+const Key kNexusChatLocalOnlySwitch = Key('chat-local-only-switch');
+const Key kNexusChatIncognitoSwitch = Key('chat-incognito-switch');
+
+/// Opens the compact settings sheet for one chat: the local-only switch and
+/// the incognito switch. The sheet listens to the log so its switches and its
+/// one-line status follow a change immediately.
+Future<void> showChatSettingsSheet(
+  BuildContext context, {
+  required String sessionId,
+}) {
+  final c = context.ui;
+  return showModalBottomSheet<void>(
+    context: context,
+    backgroundColor: c.surface,
+    isScrollControlled: true,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+    ),
+    builder: (BuildContext sheetContext) =>
+        _ChatSettingsSheet(chat: ChatLog.instance, sessionId: sessionId),
+  );
+}
+
+class _ChatSettingsSheet extends StatelessWidget {
+  const _ChatSettingsSheet({required this.chat, required this.sessionId});
+
+  final ChatLog chat;
+  final String sessionId;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.ui;
+    return SafeArea(
+      top: false,
+      child: ListenableBuilder(
+        listenable: chat,
+        builder: (BuildContext context, Widget? _) {
+          ChatSession? session;
+          for (final ChatSession item in chat.sessions) {
+            if (item.id == sessionId) {
+              session = item;
+              break;
+            }
+          }
+          final ChatSession? current = session;
+          if (current == null) {
+            return Padding(
+              padding: const EdgeInsets.fromLTRB(20, 20, 20, 28),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Text(
+                    'This chat is no longer here.',
+                    style: NexusType.rowTitle(c),
+                  ),
+                  const SizedBox(height: 12),
+                  TextButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: const Text('Close'),
+                  ),
+                ],
+              ),
+            );
+          }
+          return ValueListenableBuilder<bool>(
+            valueListenable: ChatSyncBridge.enabled,
+            builder: (BuildContext context, bool syncOn, Widget? _) {
+              final String status = current.incognito
+                  ? 'Incognito — never syncs, stays local.'
+                  : current.localOnly
+                  ? 'Kept on this device only. Other devices will not get it.'
+                  : !syncOn
+                  ? 'Chat sync is off in Settings, so this chat stays here.'
+                  : 'Chat sync is on. Paired devices that allow chats get a copy.';
+              return Padding(
+                padding: EdgeInsets.fromLTRB(
+                  20,
+                  12,
+                  20,
+                  16 + MediaQuery.viewInsetsOf(context).bottom,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Center(
+                      child: Container(
+                        width: 36,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: c.hairline,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: <Widget>[
+                        Icon(Icons.forum_outlined, size: 20, color: c.accent),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Chat settings',
+                            style: NexusType.rowTitle(c),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Close',
+                          onPressed: () => Navigator.of(context).pop(),
+                          icon: Icon(Icons.close_rounded, color: c.textMuted),
+                        ),
+                      ],
+                    ),
+                    Text(
+                      current.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: NexusType.rowMeta(c).copyWith(color: c.textMuted),
+                    ),
+                    const SizedBox(height: 10),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: c.raised,
+                        borderRadius: const BorderRadius.all(NexusLayout.tile),
+                      ),
+                      child: Text(
+                        status,
+                        style: NexusType.rowMeta(c)
+                            .copyWith(color: c.textStrong, height: 1.4),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    SwitchListTile.adaptive(
+                      key: kNexusChatLocalOnlySwitch,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(
+                        'Keep this chat on this device only',
+                        style: NexusType.rowTitle(c).copyWith(fontSize: 14),
+                      ),
+                      subtitle: Text(
+                        current.incognito
+                            ? 'Incognito chats already stay on this device.'
+                            : 'Never sent to paired devices. Turns sync off for this chat.',
+                        style: NexusType.rowMeta(c),
+                      ),
+                      value: current.localOnly,
+                      onChanged: current.incognito
+                          ? null
+                          : (bool value) => chat.setLocalOnly(sessionId, value),
+                    ),
+                    SwitchListTile.adaptive(
+                      key: kNexusChatIncognitoSwitch,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(
+                        'Incognito chat',
+                        style: NexusType.rowTitle(c).copyWith(fontSize: 14),
+                      ),
+                      subtitle: Text(
+                        'Stays local, always. Never syncs.',
+                        style: NexusType.rowMeta(c),
+                      ),
+                      value: current.incognito,
+                      onChanged: (bool value) =>
+                          chat.setIncognito(sessionId, value),
+                    ),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton(
+                        onPressed: () => Navigator.of(context).pop(),
+                        child: const Text('Done'),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// The hold menu shared by the drawer and the wide sidebar. It opens beside
+/// the row the finger or pointer was on, and its Delete already explains that
+/// a synced chat is removed from paired devices too.
+Future<void> _openChatRowMenu(
+  BuildContext context, {
+  required ChatLog chat,
+  required ChatSession session,
+  required BuildContext anchorContext,
+  bool includeMultiSelect = false,
+  VoidCallback? onMultiSelect,
+}) async {
+  final c = context.ui;
+  final RenderBox? row = anchorContext.findRenderObject() as RenderBox?;
+  final RenderBox? overlay =
+      Overlay.of(context).context.findRenderObject() as RenderBox?;
+  final RelativeRect position = row == null || overlay == null
+      ? const RelativeRect.fromLTRB(32, 120, 32, 32)
+      : RelativeRect.fromRect(
+          Rect.fromPoints(
+            row.localToGlobal(Offset.zero, ancestor: overlay),
+            row.localToGlobal(
+              row.size.bottomRight(Offset.zero),
+              ancestor: overlay,
+            ),
+          ),
+          Offset.zero & overlay.size,
+        );
+  final String? action = await showMenu<String>(
+    context: context,
+    position: position,
+    color: c.surface,
+    elevation: 6,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.all(NexusLayout.tile),
+    ),
+    items: <PopupMenuEntry<String>>[
+      PopupMenuItem<String>(
+        key: const ValueKey<String>('chat-menu-rename'),
+        value: 'rename',
+        child: _ChatMenuLine(
+          icon: Icons.edit_outlined,
+          label: 'Rename',
+          color: c.textStrong,
+        ),
+      ),
+      PopupMenuItem<String>(
+        key: const ValueKey<String>('chat-menu-pin'),
+        value: 'pin',
+        child: _ChatMenuLine(
+          icon: session.pinned
+              ? Icons.push_pin_rounded
+              : Icons.push_pin_outlined,
+          label: session.pinned ? 'Unpin' : 'Pin',
+          color: c.textStrong,
+        ),
+      ),
+      if (includeMultiSelect)
+        PopupMenuItem<String>(
+          key: const ValueKey<String>('chat-menu-multiselect'),
+          value: 'multiselect',
+          child: _ChatMenuLine(
+            icon: Icons.checklist_rounded,
+            label: 'Multi-select',
+            color: c.textStrong,
+          ),
+        ),
+      const PopupMenuDivider(height: 1),
+      PopupMenuItem<String>(
+        key: const ValueKey<String>('chat-menu-delete'),
+        value: 'delete',
+        child: _ChatMenuLine(
+          icon: Icons.delete_outline_rounded,
+          label: 'Delete',
+          color: c.danger,
+        ),
+      ),
+    ],
+  );
+  if (!context.mounted || action == null) return;
+  switch (action) {
+    case 'rename':
+      final String? name = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => _RenameChatDialog(initial: session.title),
+      );
+      if (name != null && name.trim().isNotEmpty) {
+        chat.renameSession(session.id, name);
+      }
+      break;
+    case 'pin':
+      chat.togglePinned(session.id);
+      break;
+    case 'multiselect':
+      onMultiSelect?.call();
+      break;
+    case 'delete':
+      if (!context.mounted) return;
+      final bool confirmed = await showNexusConfirm(
+        context,
+        title: 'Delete chat?',
+        message: session.syncable
+            ? 'This deletes “${session.title}” here and on paired devices '
+                  'that synced it. There is no cloud copy, and nothing can '
+                  'be recovered.'
+            : 'This deletes “${session.title}” on this device. Nothing was '
+                  'uploaded, and nothing can be recovered.',
+        confirmLabel: 'Delete',
+      );
+      if (confirmed) {
+        chat.deleteSessions(<String>[session.id]);
+      }
+      break;
+  }
+}
 
 /// The conversations drawer: New chat, then every past chat grouped by the day
 /// it was last spoken in.
@@ -4583,11 +5015,13 @@ class _ChatDrawer extends StatefulWidget {
   const _ChatDrawer({
     required this.chat,
     required this.onNewChat,
+    required this.onNewIncognito,
     required this.onSelect,
   });
 
   final ChatLog chat;
   final VoidCallback onNewChat;
+  final VoidCallback onNewIncognito;
   final ValueChanged<String> onSelect;
 
   @override
@@ -4619,112 +5053,15 @@ class _ChatDrawerState extends State<_ChatDrawer> {
   /// the bottom of the screen. Four short actions belong beside the chat they
   /// act on; a sheet made the user travel the whole screen to reach them and
   /// covered the list they were choosing from.
-  Future<void> _openMenu(
-    ChatSession session,
-    BuildContext anchorContext,
-  ) async {
-    final c = context.ui;
-    final RenderBox? row = anchorContext.findRenderObject() as RenderBox?;
-    final RenderBox? overlay =
-        Overlay.of(context).context.findRenderObject() as RenderBox?;
-    final RelativeRect position = row == null || overlay == null
-        ? const RelativeRect.fromLTRB(32, 120, 32, 32)
-        : RelativeRect.fromRect(
-            Rect.fromPoints(
-              row.localToGlobal(Offset.zero, ancestor: overlay),
-              row.localToGlobal(
-                row.size.bottomRight(Offset.zero),
-                ancestor: overlay,
-              ),
-            ),
-            Offset.zero & overlay.size,
-          );
-    final String? action = await showMenu<String>(
-      context: context,
-      position: position,
-      color: c.surface,
-      elevation: 6,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.all(NexusLayout.tile),
-      ),
-      items: <PopupMenuEntry<String>>[
-        PopupMenuItem<String>(
-          key: const ValueKey<String>('chat-menu-rename'),
-          value: 'rename',
-          child: _ChatMenuLine(
-            icon: Icons.edit_outlined,
-            label: 'Rename',
-            color: c.textStrong,
-          ),
-        ),
-        PopupMenuItem<String>(
-          key: const ValueKey<String>('chat-menu-pin'),
-          value: 'pin',
-          child: _ChatMenuLine(
-            icon: session.pinned
-                ? Icons.push_pin_rounded
-                : Icons.push_pin_outlined,
-            label: session.pinned ? 'Unpin' : 'Pin',
-            color: c.textStrong,
-          ),
-        ),
-        PopupMenuItem<String>(
-          key: const ValueKey<String>('chat-menu-multiselect'),
-          value: 'multiselect',
-          child: _ChatMenuLine(
-            icon: Icons.checklist_rounded,
-            label: 'Multi-select',
-            color: c.textStrong,
-          ),
-        ),
-        const PopupMenuDivider(height: 1),
-        PopupMenuItem<String>(
-          key: const ValueKey<String>('chat-menu-delete'),
-          value: 'delete',
-          child: _ChatMenuLine(
-            icon: Icons.delete_outline_rounded,
-            label: 'Delete',
-            color: c.danger,
-          ),
-        ),
-      ],
-    );
-    if (!mounted || action == null) return;
-    switch (action) {
-      case 'rename':
-        await _rename(session);
-        break;
-      case 'pin':
-        widget.chat.togglePinned(session.id);
-        break;
-      case 'multiselect':
-        _startSelecting(session.id);
-        break;
-      case 'delete':
-        final bool confirmed = await showNexusConfirm(
-          context,
-          title: 'Delete chat?',
-          message:
-              'This deletes “${session.title}” on this device. Nothing was '
-              'uploaded, and nothing can be recovered.',
-          confirmLabel: 'Delete',
-        );
-        if (confirmed && mounted) {
-          widget.chat.deleteSessions(<String>[session.id]);
-        }
-        break;
-    }
-  }
-
-  Future<void> _rename(ChatSession session) async {
-    final String? name = await showDialog<String>(
-      context: context,
-      builder: (dialogContext) => _RenameChatDialog(initial: session.title),
-    );
-    if (name != null && name.trim().isNotEmpty) {
-      widget.chat.renameSession(session.id, name);
-    }
-  }
+  Future<void> _openMenu(ChatSession session, BuildContext anchorContext) =>
+      _openChatRowMenu(
+        context,
+        chat: widget.chat,
+        session: session,
+        anchorContext: anchorContext,
+        includeMultiSelect: true,
+        onMultiSelect: () => _startSelecting(session.id),
+      );
 
   void _toggleGroup(List<ChatSession> group) {
     final bool all = group.every(
@@ -4749,7 +5086,8 @@ class _ChatDrawerState extends State<_ChatDrawer> {
       title: 'Delete ${count == 1 ? 'chat' : 'chats'}?',
       message:
           'This deletes ${count == 1 ? '1 conversation' : '$count conversations'} '
-          'on this device. Nothing was uploaded, and nothing can be recovered.',
+          'on this device, and removes synced chats from paired devices too. '
+          'Nothing can be recovered.',
       confirmLabel: 'Delete',
     );
     if (!confirmed || !mounted) return;
@@ -4766,8 +5104,8 @@ class _ChatDrawerState extends State<_ChatDrawer> {
       context,
       title: 'Delete all chats?',
       message:
-          'This deletes every conversation on this device. Nothing was '
-          'uploaded, and nothing can be recovered.',
+          'This deletes every conversation on this device, and removes synced '
+          'chats from paired devices too. Nothing can be recovered.',
       confirmLabel: 'Delete all',
     );
     if (!confirmed || !mounted) return;
@@ -4854,25 +5192,42 @@ class _ChatDrawerState extends State<_ChatDrawer> {
             if (!_selecting)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
-                child: FilledButton.icon(
-                  key: kNexusNewChat,
-                  onPressed: widget.onNewChat,
-                  style: FilledButton.styleFrom(
-                    backgroundColor: c.accent,
-                    // The accent may be white (or any pale custom colour): white
-                    // type on it is an invisible button. The palette's onAccent
-                    // is the contrast pair the rest of the app already uses.
-                    foregroundColor: c.onAccent,
-                    minimumSize: const Size.fromHeight(48),
-                    shape: const RoundedRectangleBorder(
-                      borderRadius: BorderRadius.all(NexusLayout.tile),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    FilledButton.icon(
+                      key: kNexusNewChat,
+                      onPressed: widget.onNewChat,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: c.accent,
+                        // The accent may be white (or any pale custom colour):
+                        // white type on it is an invisible button. The
+                        // palette's onAccent is the contrast pair the rest of
+                        // the app already uses.
+                        foregroundColor: c.onAccent,
+                        minimumSize: const Size.fromHeight(48),
+                        shape: const RoundedRectangleBorder(
+                          borderRadius: BorderRadius.all(NexusLayout.tile),
+                        ),
+                      ),
+                      icon: const Icon(
+                        Icons.add_comment_outlined,
+                        size: NexusLayout.icon,
+                      ),
+                      label: const Text('New Chat'),
                     ),
-                  ),
-                  icon: const Icon(
-                    Icons.add_comment_outlined,
-                    size: NexusLayout.icon,
-                  ),
-                  label: const Text('New Chat'),
+                    const SizedBox(height: 6),
+                    TextButton.icon(
+                      key: kNexusNewIncognitoChat,
+                      onPressed: widget.onNewIncognito,
+                      style: TextButton.styleFrom(
+                        foregroundColor: c.textMuted,
+                        minimumSize: const Size.fromHeight(40),
+                      ),
+                      icon: const Icon(Icons.visibility_off_outlined, size: 17),
+                      label: const Text('New incognito chat'),
+                    ),
+                  ],
                 ),
               ),
             Expanded(
@@ -5014,8 +5369,8 @@ class _ChatDrawerState extends State<_ChatDrawer> {
                 _selecting
                     ? 'Tap more chats to add them. Use the checkbox on a date '
                           'to pick the whole group.'
-                    : 'Chats stay on this device. Long-press one to rename, '
-                          'pin, multi-select, or delete.',
+                    : 'Chats stay here unless synced. Long-press one to '
+                          'rename, pin, multi-select, or delete.',
                 style: NexusType.rowMeta(c).copyWith(fontSize: 11),
               ),
             ),
@@ -5151,6 +5506,25 @@ class _ChatDrawerRow extends StatelessWidget {
                       ),
                     ),
                   ),
+                  // A local-only or private chat is marked at a glance so a
+                  // filter set once is still visible weeks later.
+                  if (session.incognito) ...<Widget>[
+                    const SizedBox(width: 6),
+                    Icon(
+                      Icons.visibility_off_rounded,
+                      key: ValueKey<String>('chat-incognito-${session.id}'),
+                      size: 13,
+                      color: c.textMuted,
+                    ),
+                  ] else if (session.localOnly) ...<Widget>[
+                    const SizedBox(width: 6),
+                    Icon(
+                      Icons.lock_outline_rounded,
+                      key: ValueKey<String>('chat-local-${session.id}'),
+                      size: 13,
+                      color: c.textMuted,
+                    ),
+                  ],
                   // The only mark a pinned chat gets. A row at the top of the
                   // list is already in the pinned position; the glyph is what
                   // explains the exception to the date order without a heading
@@ -6876,11 +7250,14 @@ class _PermissionRequestCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 6),
-          for (final NexusPermission permission in request.permissions) ...<Widget>[
+          for (final NexusPermission permission
+              in request.permissions) ...<Widget>[
             Text(
               '${permission.labelFor(platform)} — '
               '${permission.descriptionFor(platform)}',
-              key: ValueKey<String>('permission-request-item-${permission.name}'),
+              key: ValueKey<String>(
+                'permission-request-item-${permission.name}',
+              ),
               style: NexusType.rowMeta(c).copyWith(height: 1.35),
             ),
             const SizedBox(height: 4),
@@ -7348,7 +7725,10 @@ class _DevicesTabState extends State<DevicesTab> {
             _PeerRequestCard(
               action: widget.peerRequest!,
               peerName: _nameOf(widget.peerRequest!.from),
-              platform: _platformOf(widget.peerRequest!.from),
+              // The card asks about a permission on THIS device, so its name
+              // and description follow this device's platform, never the
+              // requesting peer's.
+              platform: widget.mesh?.identity.platform ?? '',
               onAnswered: widget.onPeerRequestAnswered,
             ),
             const SizedBox(height: 10),
@@ -7857,10 +8237,7 @@ class _ConnectedDeviceCardState extends State<_ConnectedDeviceCard> {
                               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                               textStyle: NexusType.rowMeta(c),
                             ),
-                            icon: const Icon(
-                              Icons.link_off_rounded,
-                              size: 16,
-                            ),
+                            icon: const Icon(Icons.link_off_rounded, size: 16),
                             label: const Text(
                               'Unpair',
                               maxLines: 1,

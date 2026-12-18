@@ -91,6 +91,9 @@ jobs:
         # bundle a person runs. A process that has exited, or one that logged
         # an exception, is a failed launch — the same rule the emulator script
         # used with `pidof` and `FATAL EXCEPTION`.
+        env:
+          # Headless runner has no keyring; libsecret aborts the process.
+          NEXUS_IDENTITY_SEED_FILE: "1"
         run: |
           set -euo pipefail
           flutter build linux --debug

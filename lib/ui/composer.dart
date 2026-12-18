@@ -61,7 +61,6 @@ class _Composer extends StatelessWidget {
     required this.controller,
     required this.focusNode,
     required this.hasText,
-    required this.brainNote,
     required this.onSend,
     required this.listening,
     required this.micEnabled,
@@ -118,12 +117,6 @@ class _Composer extends StatelessWidget {
   /// anything — so the reason is visible without a long press.
   final String? micNotice;
 
-  /// The sentence for when there is no refusal: where the next answer will
-  /// come from. Built by the screen from the real brain status, because
-  /// "your PC answers" stopped being true the day the model moved onto the
-  /// phone.
-  final String brainNote;
-
   /// The X on the left of the pill while a dictation is open: clear the field
   /// and close the microphone. Deliberately not the stop button with a
   /// different glyph — the whole point of two controls is that "keep this" and
@@ -177,6 +170,7 @@ class _Composer extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
+    final String? notice = micNotice;
     final focused = focusNode.hasFocus;
     return Padding(
       padding: const EdgeInsets.fromLTRB(
@@ -192,28 +186,21 @@ class _Composer extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              Padding(
-                padding: EdgeInsets.only(bottom: pending.isEmpty ? 8 : 0),
-                // Cross-faded rather than swapped, so the hint arriving and
-                // leaving is a fade and not a flicker. The key is the sentence
-                // itself, which is what makes a change of sentence a change of
-                // child for the switcher to animate.
-                child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 240),
-                  child: Text(
-                    // The note changed with the brain: it used to say the
-                    // composer reached nobody, then that the PC answers, and
-                    // now it names whichever of the two really will — the phone
-                    // itself when its model is loaded, the PC when that is what
-                    // is reachable. The refusal still wins here, because why the
-                    // microphone cannot be used is the more urgent fact.
-                    micNotice ?? brainNote,
-                    key: ValueKey<String>(micNotice ?? brainNote),
-                    textAlign: TextAlign.center,
-                    style: NexusType.rowMeta(c).copyWith(fontSize: 11.5),
+              if (notice != null)
+                Padding(
+                  padding: EdgeInsets.only(
+                    bottom: pending.isEmpty ? 6 : 0,
+                  ),
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 240),
+                    child: Text(
+                      notice,
+                      key: ValueKey<String>(notice),
+                      textAlign: TextAlign.center,
+                      style: NexusType.rowMeta(c).copyWith(fontSize: 11.5),
+                    ),
                   ),
                 ),
-              ),
               // The thumbnail waits above the pill, not inside it: a picture in
               // the text run would be a character the keyboard could delete, and
               // a picture inside the capsule makes the capsule a two-storey box.
@@ -722,14 +709,6 @@ class _AttachmentSheet extends StatefulWidget {
 }
 
 class _AttachmentSheetState extends State<_AttachmentSheet> {
-  /// The sheet's own ink, independent of the app's brightness: a dark sheet
-  /// under a light theme is a deliberate surface, not a theme failure.
-  static const Color _ground = Color(0xFF1F1F1E);
-  static const Color _row = Color(0xFF2C2C2A);
-  static const Color _ink = Color(0xFFF5F5F2);
-  static const Color _muted = Color(0xFFA8A8A2);
-  static const Color _hairline = Color(0xFF3A3A37);
-
   late final ComposerSettings _settings = ComposerSettings.instance;
 
   @override
@@ -769,14 +748,16 @@ class _AttachmentSheetState extends State<_AttachmentSheet> {
     // switch that becomes live without closing the chat.
     final ModelCapabilities caps = ModelCapabilities.current;
     final bool webLocked = !caps.supportsWebSearch;
+    final NexusUiColors c = context.ui;
     return SafeArea(
       top: false,
       child: Padding(
         padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
         child: Container(
-          decoration: const BoxDecoration(
-            color: _ground,
-            borderRadius: BorderRadius.all(Radius.circular(26)),
+          decoration: BoxDecoration(
+            color: c.surface,
+            border: Border.all(color: c.hairline),
+            borderRadius: const BorderRadius.all(Radius.circular(26)),
           ),
           padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
           child: Column(
@@ -788,9 +769,9 @@ class _AttachmentSheetState extends State<_AttachmentSheet> {
                   width: 38,
                   height: 4,
                   margin: const EdgeInsets.only(bottom: 12),
-                  decoration: const BoxDecoration(
-                    color: Color(0xFF4A4A47),
-                    borderRadius: BorderRadius.all(Radius.circular(2)),
+                  decoration: BoxDecoration(
+                    color: c.hairline,
+                    borderRadius: const BorderRadius.all(Radius.circular(2)),
                   ),
                 ),
               ),
@@ -831,7 +812,7 @@ class _AttachmentSheetState extends State<_AttachmentSheet> {
                 ],
               ),
               const SizedBox(height: 10),
-              Divider(height: 1, thickness: 1, color: _hairline),
+              Divider(height: 1, thickness: 1, color: c.hairline),
               const SizedBox(height: 4),
               _SheetSwitchRow(
                 key: kSheetWebSearch,
@@ -889,8 +870,9 @@ class _AttachCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final NexusUiColors c = context.ui;
     return Material(
-      color: _AttachmentSheetState._row,
+      color: c.raised,
       borderRadius: const BorderRadius.all(Radius.circular(18)),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
@@ -900,18 +882,14 @@ class _AttachCard extends StatelessWidget {
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: <Widget>[
-              Icon(
-                icon,
-                size: NexusLayout.iconLarge,
-                color: _AttachmentSheetState._ink,
-              ),
+              Icon(icon, size: NexusLayout.iconLarge, color: c.textStrong),
               const SizedBox(height: 8),
               Text(
                 label,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: GoogleFonts.inter(
-                  color: _AttachmentSheetState._ink,
+                  color: c.textStrong,
                   fontSize: 14,
                   fontWeight: FontWeight.w500,
                 ),
@@ -955,9 +933,8 @@ class _SheetSwitchRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final Color ink = locked
-        ? _AttachmentSheetState._muted
-        : _AttachmentSheetState._ink;
+    final NexusUiColors c = context.ui;
+    final Color ink = locked ? c.textMuted : c.textStrong;
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -967,7 +944,7 @@ class _SheetSwitchRow extends StatelessWidget {
           padding: const EdgeInsets.fromLTRB(6, 8, 6, 8),
           child: Row(
             children: <Widget>[
-              Icon(icon, size: 20, color: _AttachmentSheetState._muted),
+              Icon(icon, size: 20, color: c.textMuted),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
@@ -987,7 +964,7 @@ class _SheetSwitchRow extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: GoogleFonts.inter(
-                        color: _AttachmentSheetState._muted,
+                        color: c.textMuted,
                         fontSize: 11.5,
                       ),
                     ),
@@ -995,10 +972,10 @@ class _SheetSwitchRow extends StatelessWidget {
                 ),
               ),
               if (locked)
-                const Icon(
+                Icon(
                   Icons.lock_outline_rounded,
                   size: NexusLayout.icon,
-                  color: _AttachmentSheetState._muted,
+                  color: c.textMuted,
                 )
               else
                 Switch(value: value, onChanged: onChanged),
@@ -1081,16 +1058,23 @@ class _RoundAction extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
-    final Color fill = !enabled ? c.raised : (outlined ? c.surface : c.accent);
+    // The small filled action circle takes the theme's highlight colour; it
+    // is the one solid button in the composer, so the pink stays a small
+    // accent instead of painting a large surface.
+    final Color fill = !enabled
+        ? c.raised
+        : (outlined ? c.surface : c.highlight);
     final Color glyph = !enabled
         ? c.textMuted
-        : (outlined ? c.accent : c.onAccent);
+        : (outlined ? c.highlight : c.onHighlight);
     final circle = Material(
       color: fill,
       shape: outlined
           ? CircleBorder(
               side: BorderSide(
-                color: enabled ? c.accent.withValues(alpha: 0.45) : c.hairline,
+                color: enabled
+                    ? c.highlight.withValues(alpha: 0.45)
+                    : c.hairline,
               ),
             )
           : const CircleBorder(),
@@ -1113,7 +1097,7 @@ class _RoundAction extends StatelessWidget {
           ? TooltipTriggerMode.manual
           : TooltipTriggerMode.longPress,
       child: listening
-          ? _ListeningRing(color: c.onAccent, child: circle)
+          ? _ListeningRing(color: c.onHighlight, child: circle)
           : circle,
     );
   }
@@ -1384,7 +1368,7 @@ class _LevelSlot extends StatelessWidget {
       child: ValueListenableBuilder<double>(
         valueListenable: level,
         builder: (BuildContext context, double value, Widget? child) =>
-            _LevelBars(key: kNexusLevelBars, level: value, color: c.accent),
+            _LevelBars(key: kNexusLevelBars, level: value, color: c.highlight),
       ),
     );
   }

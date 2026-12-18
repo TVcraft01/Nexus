@@ -23,12 +23,16 @@ import 'package:nexus/core/device_actions.dart';
 import 'package:nexus/core/device_capabilities.dart';
 import 'package:nexus/core/fast_path.dart' show kNoWeatherText;
 import 'package:nexus/core/file_link.dart';
+import 'package:nexus/core/huggingface_catalog.dart';
+import 'package:nexus/core/identity.dart';
 import 'package:nexus/core/llm.dart';
 import 'package:nexus/core/local_ai_service.dart';
 import 'package:nexus/core/local_library.dart';
 import 'package:nexus/core/log_service.dart';
 import 'package:nexus/core/memory_service.dart';
 import 'package:nexus/core/mic_access.dart';
+import 'package:nexus/core/model_capabilities.dart';
+import 'package:nexus/core/model_gallery_state.dart';
 import 'package:nexus/core/ollama_service.dart';
 import 'package:nexus/core/on_device_ai_service.dart';
 import 'package:nexus/core/on_device_model.dart';
@@ -38,6 +42,7 @@ import 'package:nexus/core/paired_devices.dart';
 import 'package:nexus/core/screen_capture.dart';
 import 'package:nexus/core/services/icon_service.dart';
 import 'package:nexus/core/speech.dart';
+import 'package:nexus/core/store.dart';
 import 'package:nexus/core/system_actions.dart';
 import 'package:nexus/core/system_prompt.dart';
 import 'package:nexus/core/version.dart';
@@ -47,7 +52,10 @@ import 'package:nexus/core/voice_settings.dart';
 import 'package:nexus/main_ui.dart';
 import 'package:nexus/ui/artifact_page.dart';
 import 'package:nexus/ui/text_file_page.dart';
+import 'package:nexus/mesh/mesh_service.dart' show MeshService;
 import 'package:nexus/mesh/updater.dart' show UpdateCheck, UpdateInfo;
+import 'package:nexus/split/split_lab_service.dart';
+import 'package:nexus/split/split_protocol.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// A recognizer that holds the utterance open until it is told what to do with
@@ -181,6 +189,41 @@ class _FakeOllama extends OllamaService {
       return stalled.future;
     }
     return Future<String>.value(reply);
+  }
+}
+
+/// A phone with a local model file present, for the split fallback path.
+class _FakeLocalBrain extends _FakeOllama implements LocalModelPresence {
+  @override
+  Future<bool> isModelPresent() async => true;
+}
+
+/// A lab seam for HomeTab tests: records the prompt and returns a canned
+/// outcome, with no iroh endpoint or model file.
+class _FakeSplitLab extends SplitLabService {
+  _FakeSplitLab()
+    : super(
+        mesh: MeshService(
+          identity: DeviceInfo(
+            id: 'phone-1',
+            name: 'Phone',
+            platform: 'android',
+          ),
+          store: NexusStore(
+            explicitPath:
+                '${Directory.systemTemp.path}/nexus_fake_split_'
+                '${DateTime.now().microsecondsSinceEpoch}.json',
+          ),
+        ),
+      );
+
+  SplitChatOutcome next = const SplitChatOutcome.notApplicable();
+  final List<String> prompts = <String>[];
+
+  @override
+  Future<SplitChatOutcome> answerChat(String prompt) async {
+    prompts.add(prompt);
+    return next;
   }
 }
 
@@ -533,6 +576,12 @@ void main() {
   late Directory filesRoot;
   late File notes;
 
+  /// An empty model folder for the whole file. The real directory comes from a
+  /// platform channel a widget test does not have, and the array of model
+  /// checks would wait on it forever; an empty folder answers "no model" at
+  /// once, which is what these tests expect.
+  late Directory modelsRoot;
+
   setUpAll(() {
     // The shell asks google_fonts for Inter; in a test there is no network, so
     // tell the package not to try and let text fall back to the test font.
@@ -543,10 +592,12 @@ void main() {
     filesRoot = Directory.systemTemp.createTempSync('nexus_files');
     notes = File('${filesRoot.path}/notes.txt')
       ..writeAsStringSync('Remember the milk.');
+    modelsRoot = Directory.systemTemp.createTempSync('nexus_models_empty');
   });
 
   tearDownAll(() {
     if (filesRoot.existsSync()) filesRoot.deleteSync(recursive: true);
+    if (modelsRoot.existsSync()) modelsRoot.deleteSync(recursive: true);
   });
 
   /// Every test in this file gets the same canned PC. The answer path is walked
@@ -610,6 +661,12 @@ void main() {
     // The Files tab reads whatever this says, so every test starts with the
     // temp folders rather than with the machine's own Documents.
     LocalLibrary.override = () => _TempLibrary(filesRoot, notes);
+    OnDeviceModel.debugDirectoryOverride = () async => modelsRoot;
+    // The shell's brain probe asks the real files and a real socket. In these
+    // tests the brain is the fake, so the probe says what the picker says.
+    ModelCapabilities.debugReset();
+    AiStatus.debugProbeOverride = () async =>
+        AiStatus(AiSource.onDevice, model: ModelChoice.instance.choice.label);
   });
   tearDown(() {
     AdvancedMode.instance.resetForTest();
@@ -627,6 +684,9 @@ void main() {
     SystemPrompt.debugReset();
     LogService.debugReset();
     LocalLibrary.override = null;
+    OnDeviceModel.debugDirectoryOverride = null;
+    AiStatus.debugProbeOverride = null;
+    ModelCapabilities.debugReset();
   });
 
   /// A phone-shaped surface — the layout the shell is designed against.
@@ -891,7 +951,7 @@ void main() {
       ollama.unreachable = true;
       await pumpShell(tester);
 
-      await tester.enterText(find.byType(TextField), 'hello?');
+      await tester.enterText(find.byType(TextField), 'what is a mesh?');
       await tester.pump();
       await tapTheButton(tester, sendButton());
       await tester.pumpAndSettle();
@@ -915,8 +975,14 @@ void main() {
       // make it read as a warning at a glance.
       final BoxDecoration decoration =
           tester.widget<Container>(notice).decoration! as BoxDecoration;
-      expect(decoration.color, kNexusErrorWash);
-      expect((decoration.border! as Border).top.color, kNexusErrorRim);
+      final NexusUiColors palette = Theme.of(
+        tester.element(notice),
+      ).extension<NexusUiColors>()!;
+      expect(decoration.color, Color.lerp(palette.surface, palette.danger, 0.14));
+      expect(
+        (decoration.border! as Border).top.color,
+        palette.danger.withValues(alpha: 0.45),
+      );
       expect(
         tester
             .widget<Text>(
@@ -927,7 +993,7 @@ void main() {
             )
             .style!
             .color,
-        kNexusErrorInk,
+        palette.danger,
       );
       expect(
         find.descendant(
@@ -960,6 +1026,93 @@ void main() {
     },
   );
 
+    /// A real-looking local model (present on the phone) with a canned answer.
+  testWidgets('split answers normal chat and the local model is not asked', (
+    tester,
+  ) async {
+    final _FakeSplitLab split = _FakeSplitLab()
+      ..next = const SplitChatOutcome.split('Paris is the capital.');
+    final _FakeLocalBrain local = _FakeLocalBrain()
+      ..reply = 'Local answer.';
+    LocalAiService.override = () => local;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: NexusTheme.light(),
+        home: Scaffold(body: HomeTab(splitLab: split)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.byType(TextField),
+      'What is the capital of France?',
+    );
+    await tester.pump();
+    await tapTheButton(tester, sendButton());
+    await tester.pumpAndSettle();
+
+    expect(split.prompts, <String>['What is the capital of France?']);
+    expect(find.text('Paris is the capital.'), findsOneWidget);
+    expect(local.prompts, isEmpty);
+    expect(find.byKey(kNexusErrorBubble), findsNothing);
+  });
+
+  testWidgets(
+    'PC off: one plain line says why and the phone model answers',
+    (tester) async {
+      final _FakeSplitLab split = _FakeSplitLab()
+        ..next = const SplitChatOutcome.fallback(
+          kSplitChatFallbackPcUnreachable,
+          code: SplitErrorCode.noDirectRoute,
+        );
+      final _FakeLocalBrain local = _FakeLocalBrain()
+        ..reply = 'Local answer.';
+      LocalAiService.override = () => local;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NexusTheme.light(),
+          home: Scaffold(body: HomeTab(splitLab: split)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField), 'why is the sky blue');
+      await tester.pump();
+      await tapTheButton(tester, sendButton());
+      await tester.pumpAndSettle();
+
+      expect(split.prompts, <String>['why is the sky blue']);
+      expect(find.text(kSplitChatFallbackPcUnreachable), findsOneWidget);
+      expect(find.text('Local answer.'), findsOneWidget);
+      expect(local.prompts, <String>['why is the sky blue']);
+      expect(find.byKey(kNexusErrorBubble), findsNothing);
+      final Finder line = find.text(kSplitChatFallbackPcUnreachable);
+      final Text lineText = tester.widget<Text>(line);
+      expect(lineText.style?.decoration, isNot(TextDecoration.underline));
+    },
+  );
+
+  testWidgets('a fast-path reply never calls the split', (tester) async {
+    final _FakeSplitLab split = _FakeSplitLab()
+      ..next = const SplitChatOutcome.split('The split should not answer.');
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: NexusTheme.light(),
+        home: Scaffold(body: HomeTab(splitLab: split)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byType(TextField), 'what is the weather');
+    await tester.pump();
+    await tapTheButton(tester, sendButton());
+    await tester.pumpAndSettle();
+
+    expect(split.prompts, isEmpty);
+    expect(find.text(kNoWeatherText), findsOneWidget);
+    expect(ollama.prompts, isEmpty);
+  });
+
   /// The real chain, with a phone that has no model file: the first brain on
   /// the device throws [ModelNotFoundException] and the PC answers instead.
   /// The fake brain above proves the shell shows an answer; this proves the
@@ -980,14 +1133,14 @@ void main() {
     );
     await pumpShell(tester);
 
-    await tester.enterText(find.byType(TextField), 'hello?');
+    await tester.enterText(find.byType(TextField), 'what is a mesh?');
     await tester.pump();
     await tapTheButton(tester, sendButton());
     await tester.pumpAndSettle();
 
     expect(find.text('From the PC, over Wi-Fi.'), findsOneWidget);
     expect(pc.prompts, <String>[
-      'hello?',
+      'what is a mesh?',
     ], reason: 'the device had no model, so the PC was asked');
     expect(find.byKey(kNexusErrorBubble), findsNothing);
   });
@@ -1014,7 +1167,7 @@ void main() {
     );
     await pumpShell(tester);
 
-    await tester.enterText(find.byType(TextField), 'hello?');
+    await tester.enterText(find.byType(TextField), 'what is a mesh?');
     await tester.pump();
     await tapTheButton(tester, sendButton());
     await tester.pumpAndSettle();
@@ -1022,7 +1175,7 @@ void main() {
     expect(find.byKey(kNexusErrorBubble), findsOneWidget);
     expect(find.text(kNexusOllamaUnreachableText), findsOneWidget);
     expect(pc.prompts, <String>[
-      'hello?',
+      'what is a mesh?',
     ], reason: 'the PC is asked before the user is told there is no brain');
     expect(speech.said, isEmpty);
   });
@@ -1058,11 +1211,52 @@ void main() {
     await tester.pump();
     await tester.pump();
     await tester.scrollUntilVisible(
-      find.text('AI status'),
+      find.byKey(kNexusModelGalleryRow),
       200,
       scrollable: find.byType(Scrollable).first,
     );
     await tester.pump();
+  }
+
+  /// The model gallery on its own, with a fixed catalog and a temp folder, so
+  /// the download, use and delete rows can be walked without a socket or a
+  /// real model file.
+  Future<void> pumpGallery(
+    WidgetTester tester,
+    OnDeviceAiService onDevice, {
+    VlmVisionService? vision,
+    int? ramBytes = 8 * 1024 * 1024 * 1024,
+    bool visionSupported = true,
+  }) async {
+    tester.view.physicalSize = const Size(1170, 2532);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    final Directory visionDir = Directory.systemTemp.createTempSync(
+      'nexus_gallery_vision',
+    );
+    addTearDown(() {
+      if (visionDir.existsSync()) visionDir.deleteSync(recursive: true);
+    });
+    final VlmVisionService eyes =
+        vision ??
+        VlmVisionService.test(
+          filesFor: (VisionModelPair pair) =>
+              VisionModelFiles(pair, directory: () async => visionDir),
+        );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: NexusTheme.light(),
+        home: ModelGalleryPage(
+          onDevice: onDevice,
+          vision: eyes,
+          ramProbe: () async => ramBytes,
+          pcPeers: const <PairedDevice>[],
+          catalogLoader: () async => HuggingFaceCatalog.saved(),
+          visionSupportedOverride: visionSupported,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
   }
 
   testWidgets('the Brain section reports the model on this device', (
@@ -1080,51 +1274,20 @@ void main() {
 
     await pumpBrainSettings(tester, onDevice);
 
-    // The phone has the model: the status says so, and the row that frees the
-    // space is there instead of a download button.
-    expect(find.text('On-Device AI: Qwen 2.5 (Loaded)'), findsOneWidget);
-    expect(find.text('Delete model'), findsOneWidget);
-    expect(find.text('Download model'), findsNothing);
-
-    // The title is the danger colour, so the row is recognisable as destructive
-    // before it is read.
-    final Text title = tester.widget<Text>(find.text('Delete model'));
-    expect(title.style?.color, NexusUiColors.light.danger);
+    // The phone has the model: the AI section names it and its size, and the
+    // one way to manage models is the gallery button.
     expect(
-      NexusUiColors.light.danger,
-      isNot(NexusUiColors.light.textStrong),
-      reason: 'a destructive row must not look like every other row',
+      find.text(
+        '${OnDeviceModelChoice.qwen.label} — '
+        '${OnDeviceModelChoice.qwen.megabytes} MB',
+      ),
+      findsOneWidget,
     );
-
-    // It asks first, and it says what the megabytes cost: a model that goes away
-    // takes offline answers with it.
-    await tester.tap(find.text('Delete model'));
-    await tester.pumpAndSettle();
-    expect(find.text(kNexusDeleteModelTitle), findsOneWidget);
-    expect(find.textContaining('free up 1 MB'), findsOneWidget);
-    expect(find.textContaining('not be able to chat offline'), findsOneWidget);
-
-    // Backing out leaves the file alone — the default answer to "are you sure"
-    // has to be no.
-    await tester.tap(find.text('Cancel'));
-    await tester.pumpAndSettle();
-    expect(File('${dir.path}/$kOnDeviceModelFileName').existsSync(), isTrue);
-    expect(find.text('On-Device AI: Qwen 2.5 (Loaded)'), findsOneWidget);
-
-    // Confirming does it.
-    await tester.tap(find.text('Delete model'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(kNexusConfirmAction));
-    await tester.pump();
-    await tester.pump();
-
-    // The file is gone, and the row that asked for it is gone with it: the
-    // next question falls back to the PC, which with no PC on this network is
-    // exactly what the status reports.
-    expect(File('${dir.path}/$kOnDeviceModelFileName').existsSync(), isFalse);
-    expect(find.text('On-Device AI: Qwen 2.5 (Loaded)'), findsNothing);
-    expect(find.text('No AI: Download a model in Settings.'), findsOneWidget);
-    expect(find.text('Download model'), findsOneWidget);
+    expect(find.text('Current chat model'), findsOneWidget);
+    expect(find.byKey(kNexusModelGalleryRow), findsOneWidget);
+    expect(find.text(kModelGalleryTitle), findsOneWidget);
+    expect(find.text('Delete model'), findsNothing);
+    expect(find.text('Download model'), findsNothing);
   });
 
   testWidgets('the download row shows real progress, then the model arrives', (
@@ -1141,33 +1304,45 @@ void main() {
       ),
     );
 
-    await pumpBrainSettings(tester, onDevice);
-    await tester.tap(find.text('Download model'));
+    await pumpGallery(tester, onDevice);
+    final Finder download = find.byKey(
+      const ValueKey<String>('download-qwen2.5-0.5b'),
+    );
+    await tester.scrollUntilVisible(
+      download,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.tap(download);
     await tester.pump();
+    await tester.pump(const Duration(milliseconds: 10));
 
     // Mid-download: the bar is on screen and a quarter full, which is the one
     // thing a 470 MB wait has to show the user.
-    expect(find.byKey(kNexusBrainProgress), findsOneWidget);
     expect(
-      tester
-          .widget<FractionallySizedBox>(find.byKey(kNexusBrainProgress))
-          .widthFactor,
-      closeTo(0.25, 0.001),
+      find.byKey(const ValueKey<String>('model-progress-qwen2.5-0.5b')),
+      findsOneWidget,
     );
     expect(
-      find.text('25% of ${kPhoneModel.megabytes} MB — keep Nexus open'),
+      find.text(
+        '25% of ${OnDeviceModelChoice.qwen.megabytes} MB — keep Nexus open',
+      ),
       findsOneWidget,
     );
 
     await tester.pumpAndSettle();
 
-    // Done: the file is there, the bar is gone, and the rows are the ones a
-    // device that owns its model shows.
+    // Done: the file is there, the bar is gone, and the row says Downloaded.
     expect(File('${dir.path}/$kOnDeviceModelFileName').existsSync(), isTrue);
-    expect(find.byKey(kNexusBrainProgress), findsNothing);
-    expect(find.text('On-Device AI: Qwen 2.5 (Loaded)'), findsOneWidget);
-    expect(find.text('Delete model'), findsOneWidget);
-    expect(find.text('Download model'), findsNothing);
+    expect(
+      find.byKey(const ValueKey<String>('model-progress-qwen2.5-0.5b')),
+      findsNothing,
+    );
+    expect(find.text('Downloaded · in use'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey<String>('delete-qwen2.5-0.5b')),
+      findsOneWidget,
+    );
   });
 
   testWidgets(
@@ -1178,37 +1353,38 @@ void main() {
         if (dir.existsSync()) dir.deleteSync(recursive: true);
       });
       File('${dir.path}/$kOnDeviceModelFileName').writeAsBytesSync(<int>[7]);
+      File('${dir.path}/${OnDeviceModelChoice.llama.fileName}')
+          .writeAsBytesSync(<int>[7]);
       final OnDeviceAiService onDevice = OnDeviceAiService(
         model: OnDeviceModel(directory: () async => dir),
       );
 
-      await pumpBrainSettings(tester, onDevice);
+      await pumpGallery(tester, onDevice);
 
       // Both choices are listed, by the names the task names them.
       expect(find.text('Qwen 2.5 0.5B'), findsOneWidget);
       expect(find.text('Llama 3.2 1B'), findsOneWidget);
       expect(modelChoice.choice, OnDeviceModelChoice.qwen);
+      expect(find.text('Downloaded · in use'), findsOneWidget);
 
-      // The 1B is not downloaded, but it can still be chosen: selecting it is a
-      // decision, and the Download row below is how it is honoured.
-      await tester.tap(find.text('Llama 3.2 1B'));
-      await tester.pumpAndSettle();
-
-      expect(modelChoice.choice, OnDeviceModelChoice.llama);
+      // The 1B is downloaded too; choosing it moves the in-use mark.
+      final Finder useLlama = find.byKey(
+        const ValueKey<String>('use-llama-3.2-1b'),
+      );
       await tester.scrollUntilVisible(
-        find.text('Download model'),
+        useLlama,
         200,
         scrollable: find.byType(Scrollable).first,
       );
+      await tester.tap(useLlama);
+      await tester.pumpAndSettle();
+
+      expect(modelChoice.choice, OnDeviceModelChoice.llama);
+      expect(find.text('Downloaded · in use'), findsOneWidget);
       expect(
-        find.textContaining('Llama 3.2 1B — ${kLlamaModel.megabytes} MB'),
+        find.byKey(const ValueKey<String>('use-qwen2.5-0.5b')),
         findsOneWidget,
-        reason: 'the download row is about the model that is selected',
-      );
-      expect(
-        find.text('Delete model'),
-        findsNothing,
-        reason: 'the selected model is not on this device',
+        reason: 'the other downloaded model can be chosen back',
       );
     },
   );
@@ -1238,9 +1414,12 @@ void main() {
       ),
     );
 
-    await pumpBrainSettings(tester, onDevice, vision: vision);
+    await pumpGallery(tester, onDevice, vision: vision);
+    final Finder download = find.byKey(
+      const ValueKey<String>('download-smolvlm-500m'),
+    );
     await tester.scrollUntilVisible(
-      find.text(kVisionSmallLabel),
+      download,
       200,
       scrollable: find.byType(Scrollable).first,
     );
@@ -1248,9 +1427,12 @@ void main() {
     // Nothing downloaded: the row itself is the download, and it says so.
     expect(find.text(kVisionSmallLabel), findsOneWidget);
     expect(find.text(kVisionLargeLabel), findsOneWidget);
-    expect(find.text('Delete SmolVLM 500M'), findsNothing);
+    expect(
+      find.byKey(const ValueKey<String>('delete-smolvlm-500m')),
+      findsNothing,
+    );
 
-    await tester.tap(find.text(kVisionSmallLabel));
+    await tester.tap(download);
     await tester.pumpAndSettle();
 
     // Both halves, in order: the weights then the projector.
@@ -1263,18 +1445,25 @@ void main() {
       File('${dir.path}/${kVisionSmall.projectorFileName}').existsSync(),
       isTrue,
     );
-    expect(find.text('Delete SmolVLM 500M'), findsOneWidget);
+    final Finder delete = find.byKey(
+      const ValueKey<String>('delete-smolvlm-500m'),
+    );
+    await tester.scrollUntilVisible(
+      delete,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(delete, findsOneWidget);
     expect(
-      find.text('Delete Moondream2 1.8B'),
+      find.byKey(const ValueKey<String>('delete-moondream2-1.8b')),
       findsNothing,
       reason: 'only the downloaded model has something to delete',
     );
 
-    await tester.tap(find.text('Delete SmolVLM 500M'));
+    await tester.tap(delete);
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(kNexusConfirmAction));
-    await tester.pump();
-    await tester.pump();
+    await tester.pumpAndSettle();
 
     expect(
       File('${dir.path}/${kVisionSmall.weightsFileName}').existsSync(),
@@ -1284,7 +1473,10 @@ void main() {
       File('${dir.path}/${kVisionSmall.projectorFileName}').existsSync(),
       isFalse,
     );
-    expect(find.text('Delete SmolVLM 500M'), findsNothing);
+    expect(
+      find.byKey(const ValueKey<String>('delete-smolvlm-500m')),
+      findsNothing,
+    );
   });
 
   testWidgets('the download fetches the selected model under its own name', (
@@ -1302,13 +1494,16 @@ void main() {
     );
     await modelChoice.select(OnDeviceModelChoice.llama);
 
-    await pumpBrainSettings(tester, onDevice);
+    await pumpGallery(tester, onDevice);
+    final Finder download = find.byKey(
+      const ValueKey<String>('download-llama-3.2-1b'),
+    );
     await tester.scrollUntilVisible(
-      find.text('Download model'),
+      download,
       200,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.tap(find.text('Download model'));
+    await tester.tap(download);
     await tester.pumpAndSettle();
 
     expect(
@@ -1320,7 +1515,10 @@ void main() {
       isFalse,
       reason: 'the small model was never downloaded',
     );
-    expect(find.text('Delete model'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey<String>('delete-llama-3.2-1b')),
+      findsOneWidget,
+    );
   });
 
   testWidgets('Delete removes the selected model and leaves the other one', (
@@ -1340,17 +1538,19 @@ void main() {
     );
     await modelChoice.select(OnDeviceModelChoice.llama);
 
-    await pumpBrainSettings(tester, onDevice);
+    await pumpGallery(tester, onDevice);
+    final Finder delete = find.byKey(
+      const ValueKey<String>('delete-llama-3.2-1b'),
+    );
     await tester.scrollUntilVisible(
-      find.text('Delete model'),
+      delete,
       200,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.tap(find.text('Delete model'));
+    await tester.tap(delete);
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(kNexusConfirmAction));
-    await tester.pump();
-    await tester.pump();
+    await tester.pumpAndSettle();
 
     expect(
       File('${dir.path}/${OnDeviceModelChoice.llama.fileName}').existsSync(),
@@ -1362,7 +1562,11 @@ void main() {
       isTrue,
       reason: 'the other model is not the user\'s answer to this question',
     );
-    expect(modelChoice.choice, OnDeviceModelChoice.llama);
+    expect(
+      modelChoice.choice,
+      OnDeviceModelChoice.qwen,
+      reason: 'the remaining downloaded model becomes the chat model',
+    );
   });
 
   testWidgets('a download that cannot start says so, and keeps no file', (
@@ -1376,19 +1580,27 @@ void main() {
       model: OnDeviceModel(directory: () async => dir),
     );
 
-    await pumpBrainSettings(tester, onDevice);
-    expect(find.text('Download model'), findsOneWidget);
+    await pumpGallery(tester, onDevice);
+    final Finder download = find.byKey(
+      const ValueKey<String>('download-qwen2.5-0.5b'),
+    );
+    await tester.scrollUntilVisible(
+      download,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(download, findsOneWidget);
 
     // The test binding refuses every HTTP request, which is the honest shape of
     // a phone with no connection — the same failure a user gets on a plane.
-    await tester.tap(find.text('Download model'));
+    await tester.tap(download);
     await tester.pumpAndSettle();
 
-    expect(find.text('Download failed'), findsOneWidget);
-    expect(find.textContaining('nothing was kept'), findsOneWidget);
+    expect(find.textContaining('Download failed'), findsOneWidget);
+    expect(find.textContaining('Nothing was kept'), findsOneWidget);
     expect(File('${dir.path}/$kOnDeviceModelFileName').existsSync(), isFalse);
     expect(
-      find.text('Download model'),
+      find.byKey(const ValueKey<String>('download-qwen2.5-0.5b')),
       findsOneWidget,
       reason: 'the row stays, so the user can try again',
     );
@@ -1763,17 +1975,18 @@ void main() {
     expect(newest.bottom, lessThanOrEqualTo(viewport.bottom));
   });
 
-  testWidgets('only the active tab is purple; the rest are grey', (
+  testWidgets('only the active tab carries the theme primary; the rest are muted', (
     tester,
   ) async {
     await pumpShell(tester);
+    final Color primary = NexusThemes.dusk.primary;
 
-    expect(tabIconColor(tester, Icons.home_rounded), kNexusAccent);
-    expect(tabIconColor(tester, Icons.folder_outlined), isNot(kNexusAccent));
+    expect(tabIconColor(tester, Icons.home_rounded), primary);
+    expect(tabIconColor(tester, Icons.folder_outlined), isNot(primary));
 
     await openTab(tester, 'Files', 1);
-    expect(tabIconColor(tester, Icons.folder_rounded), kNexusAccent);
-    expect(tabIconColor(tester, Icons.home_outlined), isNot(kNexusAccent));
+    expect(tabIconColor(tester, Icons.folder_rounded), primary);
+    expect(tabIconColor(tester, Icons.home_outlined), isNot(primary));
   });
 
   testWidgets('rotating the phone keeps the draft and the thread position', (
@@ -2109,98 +2322,27 @@ void main() {
     expect(find.text('Pair a device'), findsOneWidget);
   });
 
-  /// The switch on a named Settings row.
-  Switch switchOn(WidgetTester tester, String row) => tester.widget<Switch>(
-    find.descendant(
-      of: find.ancestor(of: find.text(row), matching: find.byType(NexusRow)),
-      matching: find.byType(Switch),
-    ),
-  );
-
-  Future<void> tapSwitchOn(WidgetTester tester, String row) async {
-    await tester.tap(
-      find.descendant(
-        of: find.ancestor(of: find.text(row), matching: find.byType(NexusRow)),
-        matching: find.byType(Switch),
-      ),
-    );
-    await tester.pumpAndSettle();
-  }
-
-  testWidgets('appearance follows the phone until the user says otherwise', (
+  testWidgets('Settings shows the theme picker instead of dark and accent rows', (
     tester,
   ) async {
     await pumpShell(tester);
     await openTab(tester, 'Settings', 3);
 
-    // The default is the phone's own answer — and a widget test's platform is
-    // (by default) a light one, so the light frame is what "follow" means here.
-    expect(find.text('Use your device’s light or dark setting'), findsOneWidget);
-    expect(switchOn(tester, 'Use your device’s light or dark setting').value, isTrue);
-    expect(
-      tester.widget<Scaffold>(find.byType(Scaffold).first).backgroundColor,
-      NexusUiColors.light.background,
-    );
-    // The manual switch reports the state and refuses to pretend otherwise: an
-    // enabled switch that bounced straight back would look broken.
-    expect(switchOn(tester, 'Dark mode').value, isFalse);
-    expect(switchOn(tester, 'Dark mode').onChanged, isNull);
-    expect(
-      find.text('Turn off the row above to choose.'),
-      findsOneWidget,
-    );
-    // Disabled and visibly greyed, not merely inert: a Material switch with
-    // `onChanged: null` still looks almost enabled, and a control that looks
-    // live but ignores taps is the thing users report as broken.
-    expect(
-      tester.widget<Opacity>(find.byKey(kNexusDarkModeLocked)).opacity,
-      lessThan(0.5),
-    );
+    expect(find.byKey(kNexusPickTheme), findsOneWidget);
+    expect(find.text('Theme'), findsOneWidget);
+    expect(find.textContaining('Dusk'), findsOneWidget);
+    expect(find.text('Accent colour'), findsNothing);
+    expect(find.text('Dark mode'), findsNothing);
+    expect(find.text('Use your device’s light or dark setting'), findsNothing);
 
-    // Taking appearance back in hand, then darkening it.
-    await tapSwitchOn(tester, 'Use your device’s light or dark setting');
-    expect(switchOn(tester, 'Use your device’s light or dark setting').value, isFalse);
-    expect(switchOn(tester, 'Dark mode').onChanged, isNotNull);
-    expect(
-      tester.widget<Opacity>(find.byKey(kNexusDarkModeLocked)).opacity,
-      1.0,
-      reason: 'once the user is in charge the switch is fully live again',
-    );
-
-    await tapSwitchOn(tester, 'Dark mode');
-    expect(
-      tester.widget<Scaffold>(find.byType(Scaffold).first).backgroundColor,
-      NexusUiColors.dark.background,
-    );
-    expect(switchOn(tester, 'Dark mode').value, isTrue);
+    await tester.tap(find.byKey(kNexusPickTheme));
+    await tester.pumpAndSettle();
+    expect(find.byKey(kNexusThemePicker), findsOneWidget);
+    expect(find.text('Cyan'), findsOneWidget);
+    expect(find.text('Daylight'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
   });
-
-  testWidgets(
-    'the theme switch shows it is working, then gets out of the way',
-    (tester) async {
-      await pumpShell(tester);
-      await openTab(tester, 'Settings', 3);
-      await tapSwitchOn(tester, 'Use your device’s light or dark setting');
-
-      await tester.tap(
-        find.descendant(
-          of: find.ancestor(
-            of: find.text('Dark mode'),
-            matching: find.byType(NexusRow),
-          ),
-          matching: find.byType(Switch),
-        ),
-      );
-      // The frame that is applying the new theme: the switch is a spinner while
-      // the screen catches up, and the row is still there to be looked at.
-      await tester.pump();
-      expect(find.byKey(kNexusThemeBusy), findsOneWidget);
-
-      await tester.pumpAndSettle();
-      expect(find.byKey(kNexusThemeBusy), findsNothing);
-      expect(switchOn(tester, 'Dark mode').value, isTrue);
-    },
-  );
 
   testWidgets('opening a tab asks its screen to look again', (tester) async {
     await pumpShell(tester);
@@ -2250,15 +2392,23 @@ void main() {
     }
 
     await pumpAt(0);
-    expect(find.textContaining('Your own devices answer'), findsOneWidget);
+    expect(find.text('No model installed'), findsOneWidget);
+    // The line that used to sit above the composer is gone for good: the chip
+    // in the top pill is where the model shows, and the gallery is only in
+    // Settings and on an error.
+    expect(find.textContaining('— ready'), findsNothing);
+    expect(find.textContaining('Open Model gallery'), findsNothing);
 
     // The model is downloaded — or the PC's Ollama comes up — while the screen
-    // stays alive: coming back to Home is the moment to read it again, because
-    // the line under the composer is a promise about the next answer.
-    AiStatus.debugProbeOverride = () async => const AiStatus(AiSource.onDevice);
+    // stays alive: coming back to Home is the moment to read it again, so the
+    // top pill names the model that will answer the next question.
+    AiStatus.debugProbeOverride = () async =>
+        const AiStatus(AiSource.onDevice, model: 'Llama 3.2 1B');
     await pumpAt(1);
-    expect(find.textContaining('This device answers'), findsOneWidget);
-    expect(find.textContaining('Your own devices answer'), findsNothing);
+    expect(find.text('Llama 3.2 1B'), findsOneWidget);
+    expect(find.text('No model installed'), findsNothing);
+    expect(find.textContaining('— ready'), findsNothing);
+    expect(find.textContaining('Open Model gallery'), findsNothing);
   });
 
   testWidgets('the Brain rows follow a model that arrives while open', (
@@ -2292,7 +2442,7 @@ void main() {
       await tester.pump();
       await tester.pump();
       await tester.scrollUntilVisible(
-        find.text('AI status'),
+        find.byKey(kNexusModelGalleryRow),
         200,
         scrollable: find.byType(Scrollable).first,
       );
@@ -2300,8 +2450,8 @@ void main() {
     }
 
     await pumpAt(0);
-    expect(find.text('Download model'), findsOneWidget);
-    expect(find.text('Delete model'), findsNothing);
+    expect(find.text(kNoModelInstalledLabel), findsOneWidget);
+    expect(find.byKey(kNexusModelGalleryRow), findsOneWidget);
 
     // The model lands while the screen is still open — a download finishing in
     // the background is exactly that — and the next visit to the tab is the
@@ -2310,8 +2460,14 @@ void main() {
         .writeAsBytesSync(List<int>.filled(4096, 7));
     await pumpAt(1);
 
-    expect(find.text('Delete model'), findsOneWidget);
-    expect(find.text('Download model'), findsNothing);
+    expect(
+      find.text(
+        '${OnDeviceModelChoice.qwen.label} — '
+        '${OnDeviceModelChoice.qwen.megabytes} MB',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text(kNoModelInstalledLabel), findsNothing);
   });
 
   testWidgets('the About row names the build, not an empty shell', (
@@ -2339,77 +2495,49 @@ void main() {
     expect(find.textContaining('no model attached'), findsNothing);
   });
 
-  testWidgets('the colour wheel applies the pick on Done, not while dragging', (
+  testWidgets('picking Cyan paints the whole app and keeps the picker until chosen', (
     tester,
   ) async {
     await pumpShell(tester);
     await openTab(tester, 'Settings', 3);
 
-    expect(find.text('Accent colour'), findsOneWidget);
-    expect(find.textContaining('choose accent color'), findsOneWidget);
     expect(
       tabIconColor(tester, Icons.settings_rounded),
-      NexusAccent.purple.light,
-      reason: 'the shell starts on the shipped purple',
+      NexusThemes.dusk.primary,
+      reason: 'the shell starts on Dusk',
     );
 
-    await tester.tap(find.byKey(kNexusPickColor));
+    await tester.tap(find.byKey(kNexusPickTheme));
     await tester.pumpAndSettle();
+    expect(find.byKey(kNexusThemePicker), findsOneWidget);
+    expect(find.text('Create your own theme'), findsOneWidget);
 
-    // The wheel is the control: a real one, in a dialog, with the hex bar that
-    // makes a picked colour repeatable.
-    expect(find.byKey(kNexusColorWheel), findsOneWidget);
-
-    // Pick a colour by touching the wheel, which is what a user does — a tap in
-    // the ring, away from the centre where saturation is zero.
-    final Rect wheel = tester.getRect(find.byKey(kNexusColorWheel));
-    await tester.tapAt(
-      Offset(wheel.left + wheel.width * 0.78, wheel.top + wheel.height * 0.28),
-    );
-    await tester.pumpAndSettle();
-
-    // Nothing is repainted yet: the wheel used to apply on every drag event,
-    // which made the whole app stutter while the user was still choosing. The
-    // dialog previews the colour; the app keeps the one it had until Done.
+    // Opening the picker changes nothing until a theme is chosen.
     expect(
       tabIconColor(tester, Icons.settings_rounded),
-      NexusAccent.purple.light,
-      reason: 'a preview must not repaint the app before it is confirmed',
+      NexusThemes.dusk.primary,
     );
 
-    // Done is the one moment the pick becomes the accent — and it is not a
-    // private repaint of one widget: the whole scheme follows, which is what
-    // Material's own controls read.
-    await tester.tap(find.text('Done'));
+    await tester.tap(find.byKey(nexusThemeOptionKey('cyan')));
     await tester.pumpAndSettle();
-    expect(find.byKey(kNexusColorWheel), findsNothing);
-    final Color painted = tabIconColor(tester, Icons.settings_rounded);
+    expect(find.byKey(kNexusThemePicker), findsNothing);
     expect(
-      painted,
-      isNot(NexusAccent.purple.light),
-      reason: 'the confirmed colour has to be the accent',
+      tabIconColor(tester, Icons.settings_rounded),
+      NexusThemes.cyan.primary,
     );
     expect(
       Theme.of(tester.element(find.byType(NexusTabBar))).colorScheme.primary,
-      painted,
+      NexusThemes.cyan.primary,
     );
-
-    // Reset is a pending choice too: it paints nothing until Done, and then it
-    // is the way back to the shipped purple.
-    await tester.tap(find.byKey(kNexusPickColor));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(kNexusResetAccent));
-    await tester.pumpAndSettle();
     expect(
-      tabIconColor(tester, Icons.settings_rounded),
-      painted,
-      reason: 'Reset previews the shipped purple without applying it',
+      Theme.of(
+        tester.element(find.byType(Scaffold).first),
+      ).extension<NexusUiColors>()!.background,
+      NexusThemes.cyan.background,
     );
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
     expect(
-      tabIconColor(tester, Icons.settings_rounded),
-      NexusAccent.purple.light,
+      tester.widget<Scaffold>(find.byType(Scaffold).first).backgroundColor,
+      NexusThemes.cyan.background,
     );
   });
 
@@ -2481,17 +2609,14 @@ void main() {
     await openTab(tester, 'Settings', 3);
 
     expect(controller.offset, 0);
-    expect(find.text('Use your device’s light or dark setting'), findsOneWidget);
+    expect(find.byKey(kNexusPickTheme), findsOneWidget);
   });
 
-  testWidgets('the composer pill is the theme\'s surface in both themes', (
+  testWidgets('the composer pill is the theme\'s surface in every theme', (
     tester,
   ) async {
     await pumpShell(tester);
 
-    // The pill, found by what it is rather than where it is: the composer's own
-    // container, painted in the theme's surface colour. It used to be a dark
-    // tone under a light frame, which is the bug this pins shut.
     Finder pillIn(Color color) => find.byWidgetPredicate(
       (Widget widget) =>
           widget is AnimatedContainer &&
@@ -2499,20 +2624,26 @@ void main() {
           (widget.decoration! as BoxDecoration).color == color,
     );
 
-    expect(pillIn(NexusUiColors.light.surface), findsWidgets);
+    final NexusUiColors dusk = NexusUiColors.fromTheme(NexusThemes.dusk);
+    expect(pillIn(dusk.surface), findsWidgets);
     expect(
       pillIn(const Color(0xFF111113)),
       findsNothing,
-      reason: 'nothing in the light composer may be painted the live room',
+      reason: 'nothing in the composer may be painted the live room',
     );
 
     await openTab(tester, 'Settings', 3);
-    await tapSwitchOn(tester, 'Use your device’s light or dark setting');
-    await tapSwitchOn(tester, 'Dark mode');
+    await tester.tap(find.byKey(kNexusPickTheme));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(nexusThemeOptionKey('daylight')));
+    await tester.pumpAndSettle();
     await openTab(tester, 'Home', 0);
 
-    expect(pillIn(NexusUiColors.dark.surface), findsWidgets);
-    expect(pillIn(NexusUiColors.light.surface), findsNothing);
+    final NexusUiColors daylight = NexusUiColors.fromTheme(
+      NexusThemes.daylight,
+    );
+    expect(pillIn(daylight.surface), findsWidgets);
+    expect(pillIn(dusk.surface), findsNothing);
   });
 
   testWidgets('voice settings is a real page you can open and leave', (
@@ -3164,18 +3295,21 @@ void main() {
 
     await pumpBrainSettings(tester, onDevice);
 
-    // The status row stays — "where do the answers come from" still has an
-    // answer on this device — and the download half of the section is replaced
-    // by one sentence naming the other way to get one.
-    expect(find.text('AI status'), findsOneWidget);
-    expect(find.text(kNoOnDeviceAiText), findsOneWidget);
-    expect(find.text('Download model'), findsNothing);
-    expect(find.text('Delete model'), findsNothing);
-    expect(find.byKey(kNexusBrainProgress), findsNothing);
+    // The AI section still says where answers come from, and the gallery is
+    // where the phone's limits are explained.
+    expect(find.text(kNoModelInstalledLabel), findsOneWidget);
+    expect(find.byKey(kNexusModelGalleryRow), findsOneWidget);
 
-    // The sentence about needing a download is gone with the button: the status
-    // detail may not point at what is not on screen.
-    expect(find.textContaining('Download the model below'), findsNothing);
+    await pumpGallery(tester, onDevice, visionSupported: false);
+    expect(find.text('Cannot run on this phone'), findsWidgets);
+    expect(
+      find.byKey(const ValueKey<String>('download-qwen2.5-0.5b')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey<String>('delete-qwen2.5-0.5b')),
+      findsNothing,
+    );
   });
 
   testWidgets('an iPhone gets no Voice section, and no dead switches', (
@@ -3204,9 +3338,9 @@ void main() {
     expect(find.text('Speak replies'), findsNothing);
 
     // Nothing else was taken with it: the page is still Settings, with the
-    // Brain section it came for.
+    // AI section it came for.
     expect(find.text('Settings'), findsOneWidget);
-    expect(find.text('AI status'), findsOneWidget);
+    expect(find.byKey(kNexusModelGalleryRow), findsOneWidget);
   });
 
   testWidgets('a refused microphone leaves the button inert and says why', (
@@ -4025,14 +4159,11 @@ void main() {
     expect(liveOverlay, findsOneWidget);
     expect(mic.listens, 1);
     expect(focus.hasFocus, isFalse);
-    // The page follows the app's own brightness: this shell is in light mode,
-    // so the live room is the light surface and not the immersive black it used
-    // to be in every theme — that black page under a light frame was the bug.
+    // The live page keeps its own immersive dark ground whatever the theme is.
     expect(
       tester.widget<Scaffold>(liveOverlay).backgroundColor,
-      NexusUiColors.light.surface,
+      kNexusLiveGround,
     );
-    expect(kNexusLiveGround, isNot(NexusUiColors.light.surface));
     expect(liveText(tester), 'Listening…');
     expect(
       tester.widget<Text>(find.byKey(kNexusLiveStatus)).data,
@@ -4756,7 +4887,7 @@ void main() {
     expect(mic.listens, 2);
   });
 
-  testWidgets('live conversation takes the dark ground in dark mode', (
+  testWidgets('live conversation keeps its dark ground under any theme', (
     tester,
   ) async {
     grantMic();
@@ -4764,15 +4895,6 @@ void main() {
     SpeechInput.override = () => mic;
     addTearDown(() => SpeechInput.override = null);
     await pumpShell(tester);
-
-    // Hand appearance back to nobody (the phone is light in a test), then take
-    // it in hand and darken it: the live page is the theme's, so dark mode gets
-    // the immersive ground it was designed around while light mode gets the
-    // light one above.
-    await openTab(tester, 'Settings', 3);
-    await tapSwitchOn(tester, 'Use your device’s light or dark setting');
-    await tapSwitchOn(tester, 'Dark mode');
-    await openTab(tester, 'Home', 0);
 
     await openLive(tester);
     expect(
@@ -5391,7 +5513,7 @@ void main() {
     expect(find.text('Four.'), findsOneWidget);
 
     ollama.reply = 'Anything else?';
-    await tester.enterText(find.byType(TextField), 'thanks');
+    await tester.enterText(find.byType(TextField), 'tell me about the moon');
     await tester.pump();
     await tapTheButton(tester, sendButton());
     await tester.pumpAndSettle();
@@ -5556,12 +5678,12 @@ void main() {
     }
 
     ollama.reply = '{"action":"set_timer","seconds":300}';
-    await ask('set a timer for five minutes');
+    await ask('set a timer for 5 minutes');
     expect(find.text('Timer set for 5 minutes.'), findsOneWidget);
     expect(phone.calls.single.$1, AgentActions.timerSet);
 
     ollama.reply = 'Anything else?';
-    await ask('thanks');
+    await ask('tell me about the moon');
 
     // The next question is asked with the exchange behind it, action line
     // included: "Timer set for 5 minutes." was the reply to the question, and a
@@ -5570,7 +5692,7 @@ void main() {
     // the flashlight" by setting the timer again.
     final List<AiTurn> history = ollama.histories.last;
     expect(history.map((AiTurn turn) => turn.text), <String>[
-      'set a timer for five minutes',
+      'set a timer for 5 minutes',
       'Timer set for 5 minutes.',
     ]);
     expect(
@@ -5997,7 +6119,7 @@ void main() {
     expect(mic.listens, 2);
   });
 
-  testWidgets('the live page\'s buttons stay readable on a pale accent', (
+  testWidgets('the live page\'s buttons use readable ink on the theme highlight', (
     tester,
   ) async {
     // Found on the A25: a near-white accent (#FBF5FF) filled the Resume pill
@@ -6011,21 +6133,7 @@ void main() {
     final _GatedSpeechOutput speech = _GatedSpeechOutput();
     SpeechOutput.override = () => speech;
     addTearDown(() => SpeechOutput.override = null);
-    tester.view.physicalSize = const Size(1170, 2532);
-    tester.view.devicePixelRatio = 3;
-    addTearDown(tester.view.reset);
-    const Color pale = Color(0xFFFBF5FF);
-    await tester.pumpWidget(
-      NexusUiApp(initialAccent: NexusAccent.custom(pale)),
-    );
-    await tester.pumpAndSettle();
-    // The reported screen was the dark live page, and that is where the accent
-    // is the raw pick (on a light page a pale seed is deepened into readable
-    // ink first, so white is still correct there).
-    await openTab(tester, 'Settings', 3);
-    await tapSwitchOn(tester, 'Use your device’s light or dark setting');
-    await tapSwitchOn(tester, 'Dark mode');
-    await openTab(tester, 'Home', 0);
+    await pumpShell(tester);
     await openLive(tester);
 
     ollama.reply = 'A long answer that is still being read out.';
@@ -6303,30 +6411,32 @@ void main() {
     expect(LogService.instance.developerUnlocked, isFalse);
   });
 
-  testWidgets('the accent preview is a small swatch that opens the wheel', (
+  testWidgets('the theme preview is a small swatch that opens the picker', (
     tester,
   ) async {
     await pumpShell(tester);
     await openTab(tester, 'Settings', 3);
 
-    // A 40dp tile, not a full-width sheet of colour: the hex block read as a
-    // white panel in dark mode. The row around it is still the whole target.
-    final Size swatch = tester.getSize(find.byKey(kNexusAccentSwatch));
+    final Size swatch = tester.getSize(find.byKey(kNexusThemeSwatch));
     expect(swatch.width, 40);
     expect(swatch.height, 40);
 
-    // A rounded square, like every other leading mark on the screen — a single
-    // disc was the one shape that read as a different kind of control.
     final BoxDecoration swatchPaint =
-        tester.widget<Container>(find.byKey(kNexusAccentSwatch)).decoration!
+        tester.widget<Container>(
+              find.descendant(
+                of: find.byKey(kNexusThemeSwatch),
+                matching: find.byType(Container),
+              ).first,
+            ).decoration!
             as BoxDecoration;
     expect(swatchPaint.shape, BoxShape.rectangle);
     expect(swatchPaint.borderRadius, isNotNull);
-    expect(tester.getSize(find.byKey(kNexusPickColor)).height, lessThan(90));
+    expect(swatchPaint.color, NexusThemes.dusk.background);
+    expect(tester.getSize(find.byKey(kNexusPickTheme)).height, lessThan(90));
 
-    await tester.tap(find.byKey(kNexusPickColor));
+    await tester.tap(find.byKey(kNexusPickTheme));
     await tester.pumpAndSettle();
-    expect(find.byKey(kNexusColorWheel), findsOneWidget);
+    expect(find.byKey(kNexusThemePicker), findsOneWidget);
   });
 
   testWidgets('a newer release becomes a dismissible Home banner', (

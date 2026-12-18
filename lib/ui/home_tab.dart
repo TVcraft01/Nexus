@@ -17,6 +17,8 @@ class HomeTab extends StatefulWidget {
     this.wide = false,
     this.cramped = false,
     this.onOpenSettings,
+    this.mesh,
+    this.splitLab,
   });
 
   /// True when the window has no room for chrome beside an open keyboard.
@@ -51,6 +53,15 @@ class HomeTab extends StatefulWidget {
   /// on its own, and the dialog then offers only the way out.
   final VoidCallback? onOpenSettings;
 
+  /// The mesh this app runs with, so reminders can be stored and shared. Null
+  /// in a widget test that pumps this tab on its own.
+  final MeshService? mesh;
+
+  /// The opt-in Model split lab, when the app has one. Normal chat asks it for
+  /// the split answer only from [_answer]; the fast path never reaches it.
+  /// Null in a widget test that pumps this tab on its own.
+  final SplitLabService? splitLab;
+
   /// Test seam for the silent launch check. The app never sets it; a widget
   /// test supplies a canned release instead of reaching GitHub.
   @visibleForTesting
@@ -68,7 +79,32 @@ const CommandInterpreter _commands = CommandInterpreter();
 ///
 /// [key] is the argument that is missing (`timer.set.seconds`), kept so the
 /// question can be asked again with the same identity rather than as a new one.
-typedef _Clarification = ({String original, String key, String question});
+typedef _Clarification = ({
+  String original,
+  String key,
+  String question,
+  String? suggestion,
+});
+
+/// The clarification key used when Nexus offers its nearest guess for a typo.
+/// The next message "yes" runs the suggestion; "no" cancels it.
+const String _nearClarificationKey = 'near';
+
+/// True when the user's reply accepts a suggested command.
+bool _isYesReply(String text) {
+  final String said = text.trim().toLowerCase();
+  return RegExp(
+    r'^(?:yes|yeah|yep|yup|sure|ok|okay|oui|ouais|run it|do it|go ahead)(?:$|[\s,.!?].*)',
+  ).hasMatch(said);
+}
+
+/// True when the user's reply declines a suggested command.
+bool _isNoReply(String text) {
+  final String said = text.trim().toLowerCase();
+  return RegExp(
+    r"^(?:no|nope|nah|non|cancel|nevermind|never mind|dont|don't|do not)(?:$|[\s,.!?].*)",
+  ).hasMatch(said);
+}
 
 class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   final TextEditingController _message = TextEditingController();
@@ -487,19 +523,68 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// True while a session is live: exactly what the button reads.
   bool get _listening => _micSession != null;
 
-  /// Which brain would answer right now, for the one line above the composer.
-  /// Null until the first check lands; the note says something true either way.
+  /// Which brain would answer right now, for the top pill and header.
+  /// Null until the first check lands.
   AiStatus? _brain;
 
-  /// What the composer says the answer comes from: the same three states the
-  /// Settings row reports, said in the second person. The line used to promise
-  /// the PC — which was true when the PC was the only brain, and became a lie
-  /// the moment the model was on the phone.
-  String get _brainNote => switch (_brain?.source) {
-    AiSource.onDevice => 'This device answers — nothing here goes to a cloud.',
-    AiSource.pc => 'Your PC answers — nothing here goes to a cloud.',
-    _ => 'Your own devices answer — nothing here goes to a cloud.',
+  /// The last on/off action that succeeded in this chat, so "turn it off"
+  /// knows what "it" refers to.
+  SystemActionCall? _lastAction;
+
+  static const Set<String> _followUpActions = <String>{
+    'set_flashlight',
+    'set_wifi',
+    'set_bluetooth',
+    'play_music',
+    'pause_music',
   };
+
+  void _rememberAction(SystemActionCall call, bool ok) {
+    if (ok && _followUpActions.contains(call.action)) _lastAction = call;
+  }
+
+  /// Reminders made here: the engine owns the list and the tick; this screen
+  /// wires it to the store, the mesh, and the thread.
+  final ReminderEngine _reminderEngine = ReminderEngine();
+  final ReminderAlarms _reminderAlarms = ReminderAlarms();
+
+  void _wireReminders() {
+    final MeshService? mesh = widget.mesh;
+    if (mesh == null) return;
+    _reminderEngine
+      ..onPersist = (List<Reminder> list) {
+        mesh.store.agentReminders = <String>[
+          for (final Reminder r in list) jsonEncode(r.toJson()),
+        ];
+        unawaited(mesh.store.save());
+        unawaited(_reminderAlarms.sync(list));
+      }
+      ..onBroadcast = (Reminder reminder) {
+        unawaited(mesh.broadcastReminder(jsonEncode(reminder.toJson())));
+      }
+      ..onFired = _onReminderFired
+      ..seed(mesh.store.agentReminders);
+    mesh.onReminderReceived = _reminderEngine.adopt;
+    unawaited(_reminderAlarms.sync(_reminderEngine.reminders));
+    _reminderEngine.start();
+    unawaited(
+      Future<void>.microtask(() {
+        if (mounted) _reminderEngine.check();
+      }),
+    );
+  }
+
+  void _onReminderFired(Reminder reminder) {
+    if (!mounted) return;
+    unawaited(_reminderAlarms.notifyNow(reminder));
+    setState(
+      () => _thread.add(
+        NexusMockMessage('Reminder: ${reminder.text}.', system: true),
+      ),
+    );
+    _persistThread();
+    _scrollToLatest();
+  }
 
   Future<void> _readBrain() async {
     final LocalAiService brain = LocalAiService.current;
@@ -507,6 +592,11 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // it first: when a paired PC is online, the route is PC even though a model
     // file is on the phone, and a device-first probe would report the wrong
     // source on the chip and in the line above the composer.
+    final int? ram = await readDeviceRamBytes();
+    await readAndSyncModelGalleryState(
+      model: const OnDeviceModel(),
+      ramBytes: ram,
+    );
     final bool onPc = brain is HiveRouter && await brain.refresh();
     final AiStatus status = onPc
         ? const AiStatus(AiSource.pc)
@@ -524,6 +614,25 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   void _onHiveCompute() {
     if (!mounted) return;
     unawaited(_readBrain());
+  }
+
+  /// The selected model changed somewhere (gallery, Settings): re-read so the
+  /// chip and the line above the composer say the same thing everywhere.
+  void _onModelChoiceChanged() {
+    if (!mounted) return;
+    unawaited(_readBrain());
+  }
+
+  /// Opens the real model gallery. The return trip re-reads the model state so
+  /// a download or delete done there is reflected here at once.
+  Future<void> _openModelGallery() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (BuildContext routeContext) => const ModelGalleryPage(),
+      ),
+    );
+    if (!mounted) return;
+    await _readBrain();
   }
 
   /// A route change from the router: a pill in the conversation when the PC
@@ -586,11 +695,13 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // question they wanted to ask.
     unawaited(_checkStartupUpdate());
     ChatLog.instance.addListener(_onChatLog);
+    _wireReminders();
     _receivedFiles = FileTransferService.instance.incoming.listen(
       _onFileReceived,
     );
     _hiveNotices = HiveRouter.notices.listen(_onHiveNotice);
     HiveRouter.compute.addListener(_onHiveCompute);
+    ModelChoice.instance.addListener(_onModelChoiceChanged);
     final LocalAiService brain = LocalAiService.current;
     if (brain is HiveRouter) {
       _hiveWatch = Timer.periodic(const Duration(seconds: 15), (_) {
@@ -759,6 +870,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     unawaited(_hiveNotices?.cancel());
     _hiveNotices = null;
     HiveRouter.compute.removeListener(_onHiveCompute);
+    ModelChoice.instance.removeListener(_onModelChoiceChanged);
+    _reminderEngine.dispose();
+    _reminderAlarms.reset();
+    widget.mesh?.onReminderReceived = null;
     _hiveWatch?.cancel();
     _hiveWatch = null;
     _message
@@ -841,6 +956,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       }
       return;
     }
+    final Stopwatch sendClock = Stopwatch()..start();
     // The only other haptic: the send. A message leaving the composer is the
     // one moment in the thread that deserves a tick under the thumb.
     unawaited(HapticFeedback.lightImpact());
@@ -857,6 +973,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // not what the user said.
     final _Clarification? asked = _clarification;
     _clarification = null;
+    final bool declinedNear =
+        asked != null &&
+        asked.key == _nearClarificationKey &&
+        _isNoReply(text);
     final String read = asked == null ? text : _answered(asked, text);
     // Anything the user just told Nexus about themselves is remembered before
     // the answer is asked for, so the same turn can already be answered with it.
@@ -900,6 +1020,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
           const SystemActionCall('get_time'),
           _thread.length - 1,
           spoken: spoken,
+          clock: sendClock,
         ),
       );
       return;
@@ -911,6 +1032,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     final String? canned = fastPathReply(read);
     if (canned != null) {
       _sayLocally(canned, _thread.length - 1, spoken: spoken);
+      debugPrint('FAST: reply in ${sendClock.elapsedMilliseconds}ms');
       return;
     }
     // Arithmetic is the shell's too, and for a sharper reason than the clock:
@@ -958,9 +1080,17 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // Strict commands — call, timer, flashlight — are the shell's, not the
     // model's. This is the Siri fast path: recognised before a single token is
     // generated, executed through the same native channel as any other action.
-    final SystemActionCall? known = fastPathAction(read);
+    final SystemActionCall? known =
+        followUpAction(read, _lastAction) ?? fastPathAction(read);
     if (known != null) {
-      unawaited(_runAction(known, _thread.length - 1, spoken: spoken));
+      unawaited(
+        _runAction(
+          known,
+          _thread.length - 1,
+          spoken: spoken,
+          clock: sendClock,
+        ),
+      );
       return;
     }
     // A command the interpreter understood but could not finish — "set a
@@ -969,6 +1099,38 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // prose that asks nothing. The answer arrives on the next send and is read
     // as the other half of this sentence.
     final InterpretResult half = _commands.interpret(read);
+    // A reminder is a strict command too: the engine and its alarm are local,
+    // so waiting for a model to translate "remind me to … at 6pm" is another
+    // delay with nothing behind it.
+    if (half.outcome == InterpretOutcome.matched &&
+        half.command?.action == AgentActions.reminderSet) {
+      final String raw = half.command!.arguments['text'] as String? ?? '';
+      final (String, DateTime)? split = const Reminders().splitTime(
+        raw,
+        Reminders.now(),
+      );
+      if (split == null) {
+        _sayLocally(
+          'I\'ll remind you — but when? Try "remind me to buy milk at 6pm" '
+          'or "remind me to stretch in 20 minutes".',
+          _thread.length - 1,
+          spoken: spoken,
+        );
+      } else {
+        _reminderEngine.register(split.$1, split.$2);
+        _sayLocally(
+          'Reminder set for ${reminderClockLabel(split.$2)} — I\'ll tell you '
+          'then.',
+          _thread.length - 1,
+          spoken: spoken,
+        );
+      }
+      debugPrint(
+        'FAST: reminder ${split == null ? 'needs time' : split.$1} in '
+        '${sendClock.elapsedMilliseconds}ms',
+      );
+      return;
+    }
     // What Nexus can do is the capability registry's answer, not the model's.
     // Asked on this PC, the 1B listed a flashlight, Bluetooth and a volume
     // control — things a Linux desktop has no executor for — because the
@@ -986,6 +1148,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       );
       return;
     }
+    if (declinedNear) {
+      _sayLocally('Okay.', _thread.length - 1, spoken: spoken);
+      return;
+    }
     // A question that quotes something ("How long is \"five\"?") is the
     // interpreter admitting it could not read a word the user did give. That
     // one goes to the model, which usually can read it — "five" is five
@@ -1000,9 +1166,40 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         original: asked?.original ?? read,
         key: half.missingArgKey!,
         question: half.question!,
+        suggestion: null,
       );
       _sayLocally(half.question!, _thread.length - 1, spoken: spoken);
       return;
+    }
+    // A typo of a command Nexus knows is guessed here, in plain code, before
+    // any model is asked: offer the nearest match and wait for a yes. This is
+    // the only path free chat skips; when nothing is close, the model (or its
+    // "no model yet" message) still answers.
+    if (half.outcome == InterpretOutcome.unknown || unreadWord) {
+      final near = CommandInterpreter.closestMeaning(
+        CommandInterpreter.normalizePhrase(read),
+        <String, String>{
+          for (final String phrase in CommandInterpreter.suggestionCatalog)
+            phrase: phrase,
+        },
+      );
+      if (near != null) {
+        final String meaning = near.$1;
+        final String question =
+            'I don\'t understand "$text". Did you mean "$meaning"?';
+        _clarification = (
+          original: read,
+          key: _nearClarificationKey,
+          question: question,
+          suggestion: meaning,
+        );
+        _sayLocally(
+          '$question Reply "yes" to run it, or "no" to cancel.',
+          _thread.length - 1,
+          spoken: spoken,
+        );
+        return;
+      }
     }
     unawaited(_answer(read, _thread.length - 1, spoken: spoken));
   }
@@ -1229,6 +1426,14 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// would turn two requests into one nobody made.
   String _answered(_Clarification asked, String answer) {
     if (answer.isEmpty) return asked.original;
+    if (asked.key == _nearClarificationKey) {
+      if (_isYesReply(answer) && asked.suggestion != null) {
+        return asked.suggestion!;
+      }
+      // Not a yes or no: treat the new message as a fresh ask rather than
+      // gluing it onto the typo that was only guessed at.
+      return answer;
+    }
     if (_commands.interpret(answer).outcome == InterpretOutcome.matched) {
       return answer;
     }
@@ -1474,6 +1679,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   void _loadThreadFrom(ChatLog log) {
     bool repaired = false;
     setState(() {
+      _lastAction = null;
       _liked.clear();
       _disliked.clear();
       _thread
@@ -1493,6 +1699,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
               visionText: entry.visionText,
               visionLabels: entry.visionLabels,
               reasoning: entry.reasoning,
+              sourceLabel: entry.sourceLabel,
             ),
         ]);
     });
@@ -1515,7 +1722,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         entry.filePath != null) {
       return entry.text;
     }
-    final String text = nexusReadableText(entry.text).trim();
+    // Old replies can be nothing but control tags (the raw `</thought>`
+    // lines a previous build saved). Strip them here too, so a restored
+    // thread never shows an empty bubble where an answer used to be.
+    final String text = stripControlTags(nexusReadableText(entry.text)).trim();
     if (text.isEmpty) {
       onRepair();
       return kNexusNoAnswerText;
@@ -1549,6 +1759,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
             visionText: message.visionText,
             visionLabels: message.visionLabels,
             reasoning: message.reasoning,
+            sourceLabel: message.sourceLabel,
           ),
     ]);
   }
@@ -1591,9 +1802,49 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       if (!firstSave) _loadThreadFrom(log);
       return;
     }
+    // A remote merge can add, delete or reorder lines inside the conversation
+    // on screen. Our own saves always leave the thread matching the log, and a
+    // local answer in flight owns the bubbles until it settles.
+    if (_thread.any((NexusMockMessage m) => m.thinking)) return;
+    if (!_threadMatchesLog(log)) {
+      _loadThreadFrom(log);
+      return;
+    }
     if (log.hasChat || _thread.isEmpty) return;
     setState(_thread.clear);
     _scrollToLatest();
+  }
+
+  /// Whether the visible bubbles say the same thing, in the same order, as the
+  /// open session in [log]. Used to notice a sync merge that changed the chat
+  /// on screen without rebuilding the thread on every local save.
+  bool _threadMatchesLog(ChatLog log) {
+    final List<NexusMockMessage> rows = <NexusMockMessage>[
+      for (final NexusMockMessage message in _thread)
+        if (!message.thinking) message,
+    ];
+    final List<ChatEntry> stored = log.entries;
+    if (rows.length != stored.length) return false;
+    for (int i = 0; i < rows.length; i++) {
+      final ChatEntry entry = stored[i];
+      final NexusMockMessage message = rows[i];
+      if (entry.text != message.text ||
+          entry.mine != message.mine ||
+          entry.failed != message.failed ||
+          entry.system != message.system ||
+          entry.ok != message.ok ||
+          entry.imagePath != message.imagePath ||
+          !listEquals(entry.allImagePaths, message.allImagePaths) ||
+          entry.filePath != message.filePath ||
+          entry.attachmentName != message.attachmentName ||
+          entry.visionText != message.visionText ||
+          !listEquals(entry.visionLabels, message.visionLabels) ||
+          entry.reasoning != message.reasoning ||
+          entry.sourceLabel != message.sourceLabel) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /// The conversation *before* the question at [index], as the brain is shown
@@ -1757,15 +2008,62 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // is ChatML) and Ollama through `/api/chat`; nothing here hand-writes
     // `<|im_start|>`, which would template the turns a second time.
     final List<AiTurn> history = _historyBefore(index);
+    // The paired device that answered, when the reply came over the mesh.
+    // Null for a local answer; set by the router before it yields the text.
+    String? sourceLabel;
+    // Normal chat through the split pipeline when the opt-in Model split lab is
+    // on. The fast path already returned above, so strict commands (flashlight,
+    // timers, music) never reach this point and never wait for the PC. When the
+    // PC is off, unreachable or refuses, one plain short line says why and the
+    // phone's own model answers below.
+    bool splitAnswered = false;
+    final SplitLabService? splitLab = widget.splitLab;
+    if (splitLab != null) {
+      final SplitChatOutcome split = await splitLab.answerChat(prompt);
+      if (!mounted || index >= _thread.length) return;
+      if (!shown && !_thread[index].thinking) return;
+      if (split.usedSplit) {
+        buffer.write(split.text ?? '');
+        shown = true;
+        sourceLabel = 'Phone + PC';
+        splitAnswered = true;
+      } else if (split.fallbackLine != null) {
+        final LocalAiService current = LocalAiService.current;
+        final bool localReady = current is LocalModelPresence
+            ? await (current as LocalModelPresence).isModelPresent()
+            : false;
+        if (localReady && mounted && index < _thread.length) {
+          setState(() {
+            _thread.insert(
+              index,
+              NexusMockMessage(split.fallbackLine!, system: true),
+            );
+          });
+          index++;
+          _persistThread();
+        }
+      }
+    }
     // Two attempts at most: a model that does not fit is retried once on the
     // smaller one the user has, and a guard that fires again is the answer.
-    for (int attempt = 0; ; attempt++) {
+    for (int attempt = 0; !splitAnswered; attempt++) {
+      sourceLabel = null;
       try {
-        await for (final String piece
-            in LocalAiService.current.generateResponseStream(
-              asked,
-              history: history,
-            )) {
+        final LocalAiService brain = LocalAiService.current;
+        final SourceAwareAiService? sourceAware =
+            brain is SourceAwareAiService ? brain as SourceAwareAiService : null;
+        final Stream<String> stream = sourceAware != null
+            ? sourceAware.generateResponseStreamWithSource(
+                asked,
+                history: history,
+                onSource: (String? source) {
+                  if (source != null && source.trim().isNotEmpty) {
+                    sourceLabel = source.trim();
+                  }
+                },
+              )
+            : brain.generateResponseStream(asked, history: history);
+        await for (final String piece in stream) {
           // The screen may be gone, and the bubble may have been answered
           // already by a seam that resolved twice: a replaced bubble is left
           // alone.
@@ -1886,6 +2184,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
           index,
           spoken: spoken,
           reasoning: reasoning,
+          sourceLabel: sourceLabel,
         );
         // A reply can both ask for an action and remember a fact; the pills for
         // the facts were already written, so they are shown after the action's
@@ -1935,6 +2234,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         reply,
         failed: failed,
         reasoning: reasoning,
+        sourceLabel: failed ? null : sourceLabel,
       ),
     );
     if (memoryLines.isNotEmpty) {
@@ -1974,10 +2274,12 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     SystemActionCall call,
     int index, {
     required bool spoken,
+    Stopwatch? clock,
   }) => _runActions(
     NexusActionIntercept('', <SystemActionCall>[call]),
     index,
     spoken: spoken,
+    clock: clock,
   );
 
   /// Runs every action [intercept] found, and puts [intercept]'s prose — if any
@@ -1996,6 +2298,8 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     int index, {
     required bool spoken,
     String? reasoning,
+    String? sourceLabel,
+    Stopwatch? clock,
   }) async {
     final String prose = intercept.text.trim();
     if (!mounted || index >= _thread.length) return;
@@ -2007,7 +2311,11 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       setState(() => _thread.removeAt(index));
     } else {
       setState(
-        () => _thread[index] = NexusMockMessage(prose, reasoning: reasoning),
+        () => _thread[index] = NexusMockMessage(
+          prose,
+          reasoning: reasoning,
+          sourceLabel: sourceLabel,
+        ),
       );
       at = index + 1;
       _persistThread();
@@ -2022,10 +2330,17 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       final SystemActionOutcome outcome = await SystemActions.current.execute(
         call,
       );
+      _rememberAction(call, outcome.ok);
       LogService.instance.log(
         'ACTION: ${call.action} ${outcome.ok ? 'ok' : 'failed'} — '
         '${outcome.message}',
       );
+      if (clock != null) {
+        debugPrint(
+          'FAST: ${call.action} ${outcome.ok ? 'ok' : 'failed'} in '
+          '${clock.elapsedMilliseconds}ms — ${outcome.message}',
+        );
+      }
       if (!mounted) return;
       lines.add((outcome.message, outcome.ok));
     }
@@ -2797,12 +3112,14 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // here too, before the model is asked. "Play some music" said into the
     // room must open a player or say it could not — never come back as the
     // model claiming it did, which is exactly what it wrote on the A25.
-    final SystemActionCall? known = fastPathAction(prompt);
+    final SystemActionCall? known =
+        followUpAction(prompt, _lastAction) ?? fastPathAction(prompt);
     if (known != null) {
       if (_leavesTheApp(known)) _holdLiveForAction();
       final SystemActionOutcome outcome = await SystemActions.current.execute(
         known,
       );
+      _rememberAction(known, outcome.ok);
       if (!mounted || !_liveOpen || turn != _liveTurns) return;
       setState(() {
         _liveThinking = false;
@@ -2940,7 +3257,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       if (intercept.calls.any(_leavesTheApp)) _holdLiveForAction();
       final List<SystemActionOutcome> outcomes = <SystemActionOutcome>[];
       for (final SystemActionCall call in intercept.calls) {
-        outcomes.add(await SystemActions.current.execute(call));
+        final SystemActionOutcome outcome = await SystemActions.current
+            .execute(call);
+        _rememberAction(call, outcome.ok);
+        outcomes.add(outcome);
         if (!mounted || !_liveOpen || turn != _liveTurns) return;
       }
       final String prose = intercept.text.trim();
@@ -3537,6 +3857,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
             : _ChatDrawer(
                 chat: ChatLog.instance,
                 onNewChat: _newChat,
+                onNewIncognito: () => _newChat(incognito: true),
                 onSelect: _selectChat,
               ),
         body: SafeArea(
@@ -3545,10 +3866,12 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
             children: <Widget>[
               if (!cramped)
                 _HomeHeader(
+                  brain: _brain,
                   onMenu: widget.wide
                       ? null
                       : () => _homeScaffold.currentState?.openDrawer(),
                 ),
+              if (!cramped) const _ChatSyncChip(),
               if (!cramped && _hiveBanner)
                 _PcConnectedBanner(
                   onDismiss: () => setState(() => _hiveBanner = false),
@@ -3638,6 +3961,11 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                                       ? NexusErrorBubble(
                                           text: message.text,
                                           maxWidth: bubbleWidth,
+                                          onTap: isNoModelMessage(message.text)
+                                              ? () => unawaited(
+                                                  _openModelGallery(),
+                                                )
+                                              : null,
                                         )
                                       // A captured photo or screenshot: a rounded
                                       // picture on the user's side, with the caption
@@ -3704,7 +4032,6 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                 controller: _message,
                 focusNode: _focus,
                 hasText: _hasText,
-                brainNote: _brainNote,
                 onSend: _send,
                 listening: _listening,
                 micEnabled: _micUsable,
@@ -3735,9 +4062,11 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// Starts a fresh conversation from the drawer. The log notifies, the id
   /// changes, and the listener empties the bubbles — one owner of what is on
   /// screen rather than a second clear here that could race it.
-  void _newChat() {
-    Navigator.of(context).pop();
-    ChatLog.instance.newChat();
+  void _newChat({bool incognito = false}) {
+    if (!widget.wide) Navigator.of(context).pop();
+    _clarification = null;
+    _lastAction = null;
+    ChatLog.instance.newChat(incognito: incognito);
   }
 
   /// Records a thumb on the answer at [index]. A thumb is a choice, not two
@@ -4180,7 +4509,10 @@ class _PcUpgradeBanner extends StatelessWidget {
 /// like another way to attach a file. The top-right corner is where a phone puts
 /// a mode, and the speaker glyph says which mode without a label.
 class _HomeHeader extends StatelessWidget {
-  const _HomeHeader({required this.onMenu});
+  const _HomeHeader({required this.brain, required this.onMenu});
+
+  /// The true brain state the chip shows: model ready, PC ready, or no model.
+  final AiStatus? brain;
 
   /// Opens the conversation drawer. Null in the wide layout, where the history
   /// is a permanent column and there is no drawer to open.
@@ -4207,11 +4539,17 @@ class _HomeHeader extends StatelessWidget {
           // The chip sits against the wordmark because it is what Nexus *is*
           // right now, not a control on the other side of the header. It keeps
           // its own intrinsic width and the speaker stays pinned right.
-          // Flexible, not fixed: at 360 px and 200 % text the chip's own
-          // label is wider than the header has left, and a Spacer after a
-          // fixed child is what overflowed by 158 px.
-          const Flexible(child: _HiveChip()),
-          const Spacer(),
+          // Expanded, not Flexible beside a Spacer: the two shared the free
+          // width half and half, so "No model installed" cut to "No model
+          // inst…" on a 411 dp phone. Expanded with a left Align gives the chip
+          // the whole free width; at 360 px and 200 % text it still shrinks
+          // inside that width and ellipsizes instead of overflowing.
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: _HiveChip(brain: brain),
+            ),
+          ),
           const _SpeakRepliesButton(),
         ],
       ),
@@ -4227,7 +4565,9 @@ class _HomeHeader extends StatelessWidget {
 /// the user changing a setting — and the router's [HiveRouter.compute] is the
 /// one source for both the chip and the route itself.
 class _HiveChip extends StatelessWidget {
-  const _HiveChip();
+  const _HiveChip({required this.brain});
+
+  final AiStatus? brain;
 
   @override
   Widget build(BuildContext context) {
@@ -4235,19 +4575,33 @@ class _HiveChip extends StatelessWidget {
     return ValueListenableBuilder<HiveCompute>(
       valueListenable: HiveRouter.compute,
       builder: (BuildContext context, HiveCompute compute, Widget? _) {
-        final bool pc = compute == HiveCompute.pc;
-        final Color ink = pc ? c.accent : c.textMuted;
+        final AiStatus? status = brain;
+        final bool pc =
+            compute == HiveCompute.pc || status?.source == AiSource.pc;
+        final bool ready =
+            status?.source == AiSource.onDevice &&
+            (status?.model ?? '').isNotEmpty;
+        final String label = pc
+            ? 'PC Compute'
+            : ready
+            ? status!.model!
+            : status == null
+            ? 'Checking…'
+            : kNoModelInstalledLabel;
+        final Color ink = pc || ready ? c.accent : c.textMuted;
         return Tooltip(
           message: pc
               ? 'Answers come from your PC'
-              : 'Answers come from this device',
+              : ready
+              ? 'Answers come from this phone'
+              : kNoModelInstalledLabel,
           child: Container(
             key: const ValueKey<String>('hive-chip'),
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
             decoration: BoxDecoration(
-              color: pc ? c.accent.withValues(alpha: 0.12) : c.raised,
+              color: pc || ready ? c.accent.withValues(alpha: 0.12) : c.raised,
               borderRadius: const BorderRadius.all(Radius.circular(20)),
-              border: pc
+              border: pc || ready
                   ? Border.all(color: c.accent.withValues(alpha: 0.3))
                   : null,
             ),
@@ -4255,17 +4609,18 @@ class _HiveChip extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
                 Icon(
-                  pc ? Icons.computer_rounded : Icons.smartphone_rounded,
+                  pc
+                      ? Icons.computer_rounded
+                      : ready
+                      ? Icons.memory_rounded
+                      : Icons.smartphone_rounded,
                   size: 13,
                   color: ink,
                 ),
                 const SizedBox(width: 5),
-                // Flexible: the chip can be given less room than its label
-                // needs (a 360 px header at 200 % text), and a fixed Text in a
-                // min-size Row then overflows instead of ellipsising.
                 Flexible(
                   child: Text(
-                    pc ? 'PC Compute' : 'On-Device',
+                    label,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     softWrap: false,
@@ -4273,7 +4628,9 @@ class _HiveChip extends StatelessWidget {
                       fontSize: 11.5,
                       height: 1.1,
                       color: ink,
-                      fontWeight: pc ? FontWeight.w600 : FontWeight.w400,
+                      fontWeight: pc || ready
+                          ? FontWeight.w600
+                          : FontWeight.w400,
                     ),
                   ),
                 ),
@@ -4282,6 +4639,116 @@ class _HiveChip extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+/// The chat's sync filter state, shown as one small pill under the header.
+/// Tapping it opens the chat settings sheet; the pill is the always-visible
+/// answer to "will this conversation sync?" even weeks after the switch was
+/// set.
+class _ChatSyncChip extends StatelessWidget {
+  const _ChatSyncChip();
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.ui;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: NexusLayout.content),
+          child: ListenableBuilder(
+            listenable: ChatLog.instance,
+            builder: (BuildContext context, Widget? _) {
+              final ChatSession? session = ChatLog.instance.activeSession;
+              return ValueListenableBuilder<bool>(
+                valueListenable: ChatSyncBridge.enabled,
+                builder: (BuildContext context, bool syncOn, Widget? _) {
+                  final bool incognito = session?.incognito == true;
+                  final bool localOnly = session?.localOnly == true;
+                  final IconData icon;
+                  final String label;
+                  final Color ink;
+                  final Color bg;
+                  if (incognito) {
+                    icon = Icons.visibility_off_rounded;
+                    label = 'Incognito';
+                    ink = c.textStrong;
+                    bg = c.raised;
+                  } else if (localOnly) {
+                    icon = Icons.smartphone_rounded;
+                    label = 'This device only';
+                    ink = c.textStrong;
+                    bg = c.raised;
+                  } else if (!syncOn) {
+                    icon = Icons.cloud_off_rounded;
+                    label = 'Sync off';
+                    ink = c.textMuted;
+                    bg = c.raised;
+                  } else {
+                    icon = Icons.cloud_done_outlined;
+                    label = 'Synced';
+                    ink = c.accent;
+                    bg = c.accent.withValues(alpha: 0.10);
+                  }
+                  return Tooltip(
+                    message: 'Chat sync settings',
+                    child: Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        key: kNexusChatSyncChip,
+                        borderRadius: const BorderRadius.all(
+                          Radius.circular(20),
+                        ),
+                        onTap: session == null
+                            ? null
+                            : () => showChatSettingsSheet(
+                                context,
+                                sessionId: session.id,
+                              ),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: bg,
+                            borderRadius: const BorderRadius.all(
+                              Radius.circular(20),
+                            ),
+                            border: Border.all(
+                              color: ink.withValues(alpha: 0.24),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Icon(icon, size: 13, color: ink),
+                              const SizedBox(width: 5),
+                              Text(
+                                label,
+                                maxLines: 1,
+                                style: NexusType.rowMeta(c).copyWith(
+                                  fontSize: 11.5,
+                                  height: 1.1,
+                                  color: ink,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              );
+            },
+          ),
+        ),
+      ),
     );
   }
 }
@@ -4485,20 +4952,6 @@ const String kNexusSpeakTooltip = 'Read aloud';
 
 /// The key on the red notice that stands where a failed answer would have been.
 const Key kNexusErrorBubble = Key('nexus-error-bubble');
-
-/// The failure notice's palette: a light red wash, a red rim, red ink.
-///
-/// Exactly the colours asked for, and named so a test can pin them: `#FFEBEE`
-/// background, `#B3261E` text and `#E6A5A0` border. Dark mode gets its own wash
-/// (`#3A1B1B`) rather than this one, because a pale red block on a black page is
-/// a glare, not a warning — the same reason every other token in this file has
-/// two values.
-const Color kNexusErrorWash = Color(0xFFFFEBEE);
-const Color kNexusErrorInk = Color(0xFFB3261E);
-const Color kNexusErrorRim = Color(0xFFE6A5A0);
-const Color kNexusErrorWashDark = Color(0xFF3A1B1B);
-const Color kNexusErrorInkDark = Color(0xFFFFB4AB);
-const Color kNexusErrorRimDark = Color(0xFF7F3A35);
 
 /// Copies [text] and says so.
 ///

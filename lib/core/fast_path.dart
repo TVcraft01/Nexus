@@ -18,7 +18,7 @@
 library;
 
 import 'package:flutter/foundation.dart'
-    show TargetPlatform, defaultTargetPlatform;
+    show TargetPlatform, defaultTargetPlatform, visibleForTesting;
 
 import 'agent_contract.dart' show AgentActions;
 import 'command_interpreter.dart'
@@ -84,7 +84,64 @@ final RegExp _weather = RegExp(
 String? fastPathReply(String text) {
   final String said = text.trim();
   if (said.isEmpty) return null;
-  return _weather.hasMatch(said) ? kNoWeatherText : null;
+  if (_weather.hasMatch(said)) return kNoWeatherText;
+  final InterpretResult greeting = _phrases.interpret(said);
+  if (greeting.outcome == InterpretOutcome.matched &&
+      greeting.command?.action == AgentActions.greet) {
+    return fastPathSmallTalkReply(said);
+  }
+  return null;
+}
+
+/// The short, fixed reply for everyday small talk (greetings, thanks, "how are
+/// you"). It needs no model and no network, so "hi" never waits on the big
+/// model or on a paired device.
+@visibleForTesting
+String fastPathSmallTalkReply(String said) {
+  final String lower = CommandInterpreter.normalizePhrase(said);
+  if (RegExp(r'\b(thanks?|merci)\b').hasMatch(lower)) {
+    return "You're welcome!";
+  }
+  if (lower.contains('how are you') ||
+      lower.contains('how is it going') ||
+      lower.contains('how do you do')) {
+    return "I'm doing well, thanks! How can I help?";
+  }
+  if (lower == 'good night' || lower == 'bonsoir') return 'Good night!';
+  return 'Hello! How can I help?';
+}
+
+/// "Turn it off" after a command that had an on/off target: the pronoun means
+/// the last command's target (the flashlight, Wi-Fi, Bluetooth, or music).
+///
+/// Returns null when there is no previous target or the sentence is not a
+/// follow-up, so the caller leaves it to the normal interpreter/model.
+SystemActionCall? followUpAction(String text, SystemActionCall? last) {
+  if (last == null) return null;
+  final String said = CommandInterpreter.normalizePhrase(text);
+  final RegExpMatch? match =
+      RegExp(
+        r'^(?:turn|switch|shut|power|put)\s+(?:it|that|this)'
+        r'(?:\s+back)?\s+(on|off)$',
+      ).firstMatch(said) ??
+      RegExp(
+        r'^(?:turn|switch|shut|power)\s+(on|off)\s+(?:it|that|this)$',
+      ).firstMatch(said);
+  if (match == null) return null;
+  final String want = match.group(1)!;
+  switch (last.action) {
+    case 'set_flashlight':
+    case 'set_wifi':
+    case 'set_bluetooth':
+      return SystemActionCall(last.action, <String, Object?>{'state': want});
+  }
+  if (last.action == 'play_music' && want == 'off') {
+    return const SystemActionCall('pause_music');
+  }
+  if (last.action == 'pause_music' && want == 'on') {
+    return const SystemActionCall('play_music');
+  }
+  return null;
 }
 
 /// A strict command in [text], or null when it is a conversation.

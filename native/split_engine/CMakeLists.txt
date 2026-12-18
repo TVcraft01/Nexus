@@ -1,0 +1,45 @@
+cmake_minimum_required(VERSION 3.18)
+project(nexus_split_engine C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+# Build only the llama.cpp libraries; no tools, tests, server or common utils.
+set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
+set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+set(GGML_CUDA OFF CACHE BOOL "" FORCE)
+set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
+set(GGML_METAL OFF CACHE BOOL "" FORCE)
+set(GGML_HIP OFF CACHE BOOL "" FORCE)
+set(GGML_SYCL OFF CACHE BOOL "" FORCE)
+set(GGML_OPENCL OFF CACHE BOOL "" FORCE)
+set(GGML_RPC OFF CACHE BOOL "" FORCE)
+set(GGML_BLAS OFF CACHE BOOL "" FORCE)
+set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+    set(GGML_NATIVE ON CACHE BOOL "" FORCE)
+endif()
+
+add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
+
+add_library(nexus_split SHARED nexus_split.cpp)
+target_include_directories(nexus_split PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/include ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/ggml/include)
+target_compile_definitions(nexus_split PRIVATE LLAMA_SHARED)
+target_link_libraries(nexus_split PRIVATE llama)
+target_compile_options(nexus_split PRIVATE -O2 -fvisibility=hidden)
+if(NOT ANDROID)
+    target_link_libraries(nexus_split PRIVATE pthread dl m)
+endif()
+# Keep these symbols private: the app also loads llamadart's own libllama.so,
+# and the two llama.cpp builds must never bind to each other's symbols.
+target_link_options(nexus_split PRIVATE -Wl,-Bsymbolic -Wl,--exclude-libs,ALL)
+set_target_properties(nexus_split PROPERTIES OUTPUT_NAME nexus_split CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)

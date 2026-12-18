@@ -30,6 +30,15 @@ enum NexusPermission {
 
   /// Let paired devices send questions to this device's AI model.
   shareAiModel,
+
+  /// Let paired devices see and update the conversations marked for sync.
+  /// Local-only and incognito chats are never part of it.
+  syncChats,
+
+  /// Let a paired device use this device as the last stage of a split model
+  /// in the Model split lab. Never implied by [shareAiModel]: normal chat
+  /// does not use the lab, and this permission does not open the chat brain.
+  runSplitModels,
 }
 
 /// How the owner answered a permission request.
@@ -57,6 +66,8 @@ extension NexusPermissionInfo on NexusPermission {
     NexusPermission.readFiles => 'Read files',
     NexusPermission.answerHere => 'Let Nexus answer here',
     NexusPermission.shareAiModel => "Share this device's AI model",
+    NexusPermission.syncChats => 'Sync chats',
+    NexusPermission.runSplitModels => 'Help run split AI models',
   };
 
   /// What granting it will allow, in plain words.
@@ -80,6 +91,12 @@ extension NexusPermissionInfo on NexusPermission {
     NexusPermission.shareAiModel =>
       'Let paired devices send questions to this device’s AI model and get '
           'the answer back.',
+    NexusPermission.syncChats =>
+      'See and update your normal chats on this device. Chats marked “Keep '
+          'this chat on this device only” and incognito chats are never shared.',
+    NexusPermission.runSplitModels =>
+      'Let a paired device use this device as the last stage of a split '
+          'model in the Model split lab. Normal chat never uses it.',
   };
 
   /// The verb phrase used in a sentence: "Allow Kit to control phone actions
@@ -94,6 +111,9 @@ extension NexusPermissionInfo on NexusPermission {
     NexusPermission.answerHere =>
       'ask this device’s Nexus to answer questions',
     NexusPermission.shareAiModel => 'share its AI model with this device',
+    NexusPermission.syncChats => 'sync chats with this device',
+    NexusPermission.runSplitModels =>
+      'help run split AI models on this device',
   };
 }
 

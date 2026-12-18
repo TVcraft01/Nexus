@@ -2,7 +2,7 @@ name: nexus
 description: "Nexus — your devices, one system. A local-first mesh where your devices find, pair, and talk to each other directly — no cloud, no account."
 publish_to: 'none'
 
-version: 1.0.1+160
+version: 1.2.0+170
 
 environment:
   sdk: ^3.13.0
@@ -13,6 +13,7 @@ dependencies:
 
   cupertino_icons: ^1.0.8
   cryptography: ^2.9.0
+  ffi: ^2.1.0
   # Pinned exactly, not a range: the offline-pairing identity seed lives in the
   # platform store (Keystore / Keychain / libsecret), so a major bump is a
   # storage migration, not a patch. 10.3.4 has the namespace and
@@ -37,7 +38,6 @@ dependencies:
   # talks to it directly.
   http: ^1.6.0
   device_info_plus: ^13.3.0
-  flutter_colorpicker: ^1.1.0
   image_picker: ^1.2.4
   file_picker: ^13.1.0
   # Vision (OCR and object labeling) is no longer a pub dependency. The Dart
@@ -54,6 +54,10 @@ dependencies:
     sdk: flutter
   share_plus: ^13.3.1
   dartssh2: ^4.1.0
+  # Peer-to-peer reach between paired devices that are not on the same network.
+  # iroh's own relays are used only when a direct link cannot be punched, and
+  # they forward encrypted bytes they cannot read — see lib/mesh/iroh_link.dart.
+  iroh_flutter: 1.6.0
 
 dev_dependencies:
   flutter_test:
@@ -138,6 +142,11 @@ flutter:
     - assets/splash_mark.png
     - assets/splash_mark_dark.png
     - assets/tray_icon.png
+    - assets/makers/qwen.png
+    - assets/makers/meta.png
+    - assets/makers/huggingface.png
+    - assets/makers/moondream.png
+    - assets/makers/dolphin.png
     - assets/wake/melspectrogram.onnx
     - assets/wake/embedding_model.onnx
     - assets/wake/hey_jarvis_v0.1.onnx

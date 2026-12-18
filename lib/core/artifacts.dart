@@ -19,6 +19,8 @@
 // opening tag instead of printing it in large type.
 import 'package:flutter/foundation.dart' show immutable;
 
+import 'thought.dart' show stripControlTags;
+
 /// One file the assistant wrote, with the two labels the card shows.
 @immutable
 class NexusArtifact {
@@ -118,7 +120,10 @@ NexusArtifactSplit splitNexusArtifacts(String text, {bool streaming = false}) {
   }
 
   return NexusArtifactSplit(
-    prose: _tidy(prose, streaming: streaming),
+    prose: _tidy(
+      stripControlTags(prose, streaming: streaming),
+      streaming: streaming,
+    ),
     artifacts: found,
   );
 }

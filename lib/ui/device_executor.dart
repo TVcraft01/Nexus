@@ -191,7 +191,9 @@ class DeviceExecutor {
       return _setBrightness(prepared);
     }
     if (request.action == AgentActions.flashlightToggle) {
-      return _toggleFlashlight(prepared['state']?.toString());
+      return _toggleFlashlight(
+        prepared['state']?.toString() ?? prepared['mode']?.toString(),
+      );
     }
     if (request.action == AgentActions.wifiToggle) {
       return _toggleWifi(prepared['state']?.toString());
@@ -800,12 +802,44 @@ class DeviceExecutor {
   }
 
   Future<ActionResult> _toggleFlashlight(String? state) async {
+    final raw = state?.trim().toLowerCase();
+    final String mode;
+    if (raw == 'on' || raw == 'true' || raw == '1') {
+      mode = 'on';
+    } else if (raw == 'off' || raw == 'false' || raw == '0') {
+      mode = 'off';
+    } else {
+      // No state means a real toggle. The phone reads its current torch state
+      // and flips it; defaulting to "on" is what left the light stuck on.
+      mode = 'toggle';
+    }
     try {
       if (defaultTargetPlatform == TargetPlatform.android) {
         // Use MethodChannel → Kotlin CameraManager torch (works without root)
-        return await _deviceBackend.run(AgentActions.flashlightToggle, {
-          'mode': state ?? 'on',
-        });
+        final ActionResult result = await _deviceBackend.run(
+          AgentActions.flashlightToggle,
+          {'mode': mode},
+        );
+        if (!result.ok) return result;
+        final String? actual = result.data?['state']?.toString().toLowerCase();
+        final bool? on;
+        if (actual == 'on') {
+          on = true;
+        } else if (actual == 'off') {
+          on = false;
+        } else if (mode == 'on') {
+          on = true;
+        } else if (mode == 'off') {
+          on = false;
+        } else {
+          on = null;
+        }
+        if (on == null) return result;
+        return ActionResult(
+          true,
+          on ? 'Flashlight on.' : 'Flashlight off.',
+          data: result.data,
+        );
       }
       if (defaultTargetPlatform == TargetPlatform.linux ||
           defaultTargetPlatform == TargetPlatform.windows) {

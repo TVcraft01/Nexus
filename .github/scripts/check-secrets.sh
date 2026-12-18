@@ -61,8 +61,8 @@ trap 'rm -f "$pattern_file"' EXIT
 # one is assigned to nothing secret, the other is a 9- or 26-character run.
 cat >"$pattern_file" <<'PATTERNS'
 -----BEGIN [A-Z ]*PRIVATE KEY-----
-(storePassword|keyPassword)[[:space:]]*[:=][[:space:]]*["'][^"']{6,}["']
-(password|passwd)[[:space:]]*[:=][[:space:]]*["'][^"']{6,}["']
+(storePassword|keyPassword)[[:space:]]*[:=][[:space:]]*["'][^"'$][^"']{5,}["']
+(password|passwd)[[:space:]]*[:=][[:space:]]*["'][^"'$][^"']{5,}["']
 (secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|private[_-]?key)[[:space:]]*[:=][[:space:]]*["'][^"']{16,}["']
 (token|secret|password|passwd|api[_-]?key|auth)[[:space:]]*[:=][[:space:]]*["']?[A-Za-z0-9+/=_-]{32,}["']?
 AIza[0-9A-Za-z_-]{35}

@@ -20,11 +20,15 @@ class _FakeDeviceBackend implements DeviceActionBackend {
   bool previewOk = true;
   (double, double)? location;
   List<Map<String, dynamic>> calendarEvents = const [];
+  ActionResult? torchReply;
   @override
   Future<ActionResult> run(String action, Map<String, dynamic> args) async {
     calls.add((action, args));
     if (action == AgentActions.calendarRead) {
       return ActionResult(true, 'ok', data: {'events': calendarEvents});
+    }
+    if (action == AgentActions.flashlightToggle && torchReply != null) {
+      return torchReply!;
     }
     if (action == 'mediaPreview') {
       return previewOk
@@ -261,6 +265,58 @@ void main() {
     expect(action, AgentActions.volumeSet);
     expect(args['mode'], 'set');
     expect(args['level'], 50);
+  });
+
+  test('flashlight on and off use the same action and clear wording', () async {
+    final on = await executor.run(req(
+      AgentActions.flashlightToggle,
+      {'state': 'on'},
+    ));
+    expect(device.calls.last.$1, AgentActions.flashlightToggle);
+    expect(device.calls.last.$2, {'mode': 'on'});
+    expect(on.ok, isTrue);
+    expect(on.message, 'Flashlight on.');
+
+    final off = await executor.run(req(
+      AgentActions.flashlightToggle,
+      {'state': 'off'},
+    ));
+    expect(device.calls.last.$1, AgentActions.flashlightToggle);
+    expect(device.calls.last.$2, {'mode': 'off'});
+    expect(off.ok, isTrue);
+    expect(off.message, 'Flashlight off.');
+  });
+
+  test('a phone-targeted off mode is not defaulted back to on', () async {
+    final out = await executor.run(req(
+      AgentActions.flashlightToggle,
+      {'mode': 'off'},
+    ));
+    expect(device.calls.last.$1, AgentActions.flashlightToggle);
+    expect(device.calls.last.$2, {'mode': 'off'});
+    expect(out.ok, isTrue);
+    expect(out.message, 'Flashlight off.');
+  });
+
+  test('a bare flashlight action is a toggle, not a forced on', () async {
+    final out = await executor.run(req(AgentActions.flashlightToggle));
+    expect(device.calls.last.$1, AgentActions.flashlightToggle);
+    expect(device.calls.last.$2, {'mode': 'toggle'});
+    expect(out.ok, isTrue);
+  });
+
+  test('the flashlight reply follows the state the phone reached', () async {
+    device.torchReply = const ActionResult(
+      true,
+      'Flashlight off.',
+      data: {'state': 'off'},
+    );
+    final out = await executor.run(req(
+      AgentActions.flashlightToggle,
+      {'mode': 'toggle'},
+    ));
+    expect(out.ok, isTrue);
+    expect(out.message, 'Flashlight off.');
   });
 
   test('a named song searches the catalog and opens the top hit', () async {
