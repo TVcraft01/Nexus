@@ -213,6 +213,13 @@ IdentitySeedStore identitySeedStoreForThisPlatform({
 }) {
   final secure = PlatformIdentitySeedStore(storage);
   if (Platform.isLinux) {
+    // A headless Linux test desktop with no keyring service can opt into the
+    // existing 0600 file fallback directly, avoiding a native libsecret throw.
+    final String seedMode =
+        (Platform.environment['NEXUS_IDENTITY_SEED_FILE'] ?? '').trim();
+    if (seedMode == '1' || seedMode == 'file') {
+      return FileIdentitySeedStore(explicitPath: linuxFallbackPath);
+    }
     return FallbackIdentitySeedStore(
       primary: secure,
       fallback: FileIdentitySeedStore(explicitPath: linuxFallbackPath),

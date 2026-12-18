@@ -29,6 +29,8 @@ import '../mesh/iroh_link.dart';
 import '../mesh/mesh_service.dart';
 import 'split_lab_service.dart';
 import 'split_metrics.dart';
+import 'split_protocol.dart';
+import 'llama_split_engine.dart';
 
 const String _channel = 'dev.nexus.nexus/installer';
 
@@ -194,9 +196,11 @@ Future<int> _runLinuxLab({required String role, required String dir}) async {
       await services.store.save();
       services.mesh.reloadPairedDevices();
       await _writeAtomic(File('$dir/stage.ready'), 'ready');
+      final bool realMode =
+          Platform.environment['NEXUS_SPLIT_LAB_REAL'] == '1';
       if (!await _waitForFile(
         File('$dir/coord.done'),
-        const Duration(seconds: 90),
+        Duration(seconds: realMode ? 300 : 90),
       )) {
         // ignore: avoid_print
         print('SPLIT_E2E stage error: coordinator never finished');
@@ -215,9 +219,17 @@ Future<int> _runLinuxLab({required String role, required String dir}) async {
     }
 
     // Coordinator: phone role in the lab pair.
-    if (!await _waitForFile(File('$dir/stage.ticket'), const Duration(seconds: 60)) ||
+    final bool realMode =
+        Platform.environment['NEXUS_SPLIT_LAB_REAL'] == '1';
+    if (!await _waitForFile(
+          File('$dir/stage.ticket'),
+          Duration(seconds: realMode ? 120 : 60),
+        ) ||
         !await _waitForFile(File('$dir/pairing.key'), const Duration(seconds: 10)) ||
-        !await _waitForFile(File('$dir/stage.ready'), const Duration(seconds: 60))) {
+        !await _waitForFile(
+          File('$dir/stage.ready'),
+          Duration(seconds: realMode ? 120 : 60),
+        )) {
       // ignore: avoid_print
       print('SPLIT_E2E coord error: stage never became ready');
       return 6;
@@ -237,6 +249,16 @@ Future<int> _runLinuxLab({required String role, required String dir}) async {
     });
     await services.store.save();
     services.mesh.reloadPairedDevices();
+
+    if (realMode) {
+      final int code = await _runLinuxReal(
+        dir: dir,
+        lab: lab,
+        peerId: peerId,
+        services: services,
+      );
+      return code;
+    }
 
     final SplitRunResult result = await lab.runOnPeer(peerId);
     final PcReferenceResult pc = await lab.runOnOneDevice();
@@ -280,6 +302,135 @@ Future<int> _runLinuxLab({required String role, required String dir}) async {
       await stopAppServices(services);
     }
   }
+}
+
+Future<int> _runLinuxReal({
+  required String dir,
+  required SplitLabService lab,
+  required String peerId,
+  required AppServices services,
+}) async {
+  final int runs =
+      (int.tryParse(Platform.environment['NEXUS_SPLIT_LAB_RUNS'] ?? '1') ?? 1)
+          .clamp(1, 10);
+  final String prompt =
+      (Platform.environment['NEXUS_SPLIT_LAB_PROMPT'] ?? kRealDefaultPrompt)
+          .trim();
+  final List<Map<String, Object?>> splitRuns = <Map<String, Object?>>[];
+  final List<Map<String, Object?>> baselineRuns = <Map<String, Object?>>[];
+  final List<List<int>> splitTokens = <List<int>>[];
+  final List<List<int>> baselineTokens = <List<int>>[];
+  bool allOk = true;
+
+  for (int i = 0; i < runs; i++) {
+    final RealRunReport report = await lab.runRealOnPeer(
+      peerId,
+      prompt: prompt.isEmpty ? kRealDefaultPrompt : prompt,
+    );
+    final SplitMetrics m = report.result.metrics;
+    splitTokens.add(List<int>.from(report.result.tokens));
+    splitRuns.add(<String, Object?>{
+      'run': i + 1,
+      'ok': report.ok,
+      'errorCode': report.result.errorCode,
+      'tokens': report.result.tokens.length,
+      'loadMs': report.loadMs,
+      'phoneModelBytes': report.phoneModelBytes,
+      'phoneKvBytes': report.phoneKvBytes,
+      'prepareMs': m.prepareMs,
+      'prefixMs': m.prefixMs,
+      'prefillMs': m.prefillMs,
+      'firstTokenMs': m.firstTokenMs,
+      'totalMs': m.totalMs,
+      'tokensPerSecond': m.tokensPerSecond,
+      'decodeTokensPerSecond': m.decodeTokensPerSecond,
+      'meanStepRttMs': m.meanStepRttMs,
+      'minStepRttMs': m.minStepRttMs,
+      'maxStepRttMs': m.maxStepRttMs,
+      'jitterMs': m.jitterMs,
+      'bytesPerToken': m.lastRunBytesPerToken,
+      'tokenIntervalsMs': m.tokenIntervalsMs,
+      'stepRttMs': m.stepRttMs,
+    });
+    // ignore: avoid_print
+    print('SPLIT_REAL split ${jsonEncode(splitRuns.last)}');
+    if (!report.ok) {
+      allOk = false;
+      if (report.result.errorCode == SplitErrorCode.noDirectRoute ||
+          report.result.errorCode == SplitErrorCode.disconnected) {
+        break;
+      }
+    }
+  }
+
+  for (int i = 0; i < runs; i++) {
+    final RealBaselineResult? b = await lab.runRealOnOneDevice(
+      prompt: prompt.isEmpty ? kRealDefaultPrompt : prompt,
+    );
+    if (b == null) {
+      allOk = false;
+      // ignore: avoid_print
+      print('SPLIT_REAL baseline run=${i + 1} ok=false');
+      break;
+    }
+    baselineTokens.add(List<int>.from(b.tokens));
+    final bool matchesSplit =
+        i < splitTokens.length && _sameTokens(splitTokens[i], b.tokens);
+    if (!matchesSplit) allOk = false;
+    baselineRuns.add(<String, Object?>{
+      'run': i + 1,
+      'ok': true,
+      'tokens': b.tokens.length,
+      'tokenMatchSplit': matchesSplit,
+      'loadMs': b.loadMs,
+      'modelBytes': b.modelBytes,
+      'modelKvBytes': b.modelKvBytes,
+      'prefillMs': b.prefillMs,
+      'firstTokenMs': b.firstTokenMs,
+      'totalMs': b.totalMs,
+      'tokensPerSecond': b.tokensPerSecond,
+      'decodeTokensPerSecond': b.decodeTokensPerSecond,
+      'meanStepRttMs': b.meanStepRttMs,
+      'tokenIntervalsMs': b.tokenIntervalsMs,
+      'stepRttMs': b.stepRttMs,
+    });
+    // ignore: avoid_print
+    print('SPLIT_REAL baseline ${jsonEncode(baselineRuns.last)}');
+  }
+
+  final bool baselineMatchAll =
+      splitTokens.isNotEmpty &&
+      baselineTokens.isNotEmpty &&
+      splitTokens.every(
+        (List<int> t) => baselineTokens.every((List<int> b) => _sameTokens(t, b)),
+      );
+  if (!baselineMatchAll) allOk = false;
+  final bool ok =
+      allOk && splitRuns.isNotEmpty && splitRuns.every((Map<String, Object?> r) => r['ok'] == true);
+  await services.store.save();
+  await _writeAtomic(
+    File('$dir/result.json'),
+    jsonEncode(<String, Object?>{
+      'ok': ok,
+      'mode': 'real',
+      'model': kRealModelLabel,
+      'modelHash': kRealModelHash,
+      'layerCut': kRealLayerCut,
+      'totalLayers': kRealTotalLayers,
+      'runs': runs,
+      'split': splitRuns,
+      'baseline': baselineRuns,
+      'tokenMatchSplitVsPcAlone': baselineMatchAll,
+      'realMetrics': lab.realMetrics.toJson(),
+    }),
+  );
+  await _writeAtomic(File('$dir/coord.done'), ok ? 'ok' : 'fail');
+  // ignore: avoid_print
+  print(
+    'SPLIT_REAL done ok=$ok runs=${splitRuns.length} '
+    'baselineRuns=${baselineRuns.length} tokenMatch=$baselineMatchAll',
+  );
+  return ok ? 0 : 1;
 }
 
 Future<int> _runPhone(String role) async {

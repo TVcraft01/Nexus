@@ -1,9 +1,11 @@
 # Nexus model split — phase B design
 
-Status: **first opt-in lab built** (the "Model split lab" screen, default off).
-Phase A (task routing) is unchanged and is still the only chat path. The full
-design below is the phase B target; the built lab is the small first version
-described at the end under "First version: Model split lab".
+Status: **opt-in lab built; real Llama 3.2 1B GGUF split measured on the phone
+and PC** (the "Model split lab" screen, default off). Phase A (task routing) is
+unchanged and is still the only chat path. The full design below is the phase B
+target; the lab started with the small reference version described under
+"First version: Model split lab", and step 2 adds the real GGUF split described
+under "Step 2: real Llama 3.2 1B split (built and measured)".
 
 ## What phase A does
 
@@ -354,20 +356,249 @@ also checks that `fastPathAction` and `fastPathReply` stay local.
   the phone is locked, unlock the phone once, keep Nexus open and on the
   charger, and keep the PC reachable.
 
+## Step 2: real Llama 3.2 1B split (built and measured)
+
+Status: **built and measured on the real Samsung A25 and Linux PC**. One
+boundary, `layerCut=8`, `totalLayers=16`. It stays opt-in in the Model split
+lab; normal chat and Phase A are unchanged.
+
+### What runs where
+
+- **Model:** Llama 3.2 1B Instruct, Q4_K_M (807,694,368 bytes, pinned in
+  `lib/core/llm.dart`). It is downloaded by the existing model gallery; it is
+  not in the APK. The phone downloaded it in 771 MB form; the PC uses the same
+  file.
+- **Phone (coordinator):** tokenizer and Llama 3.2 chat template, token
+  embedding, KV cache, decoder layers 0–7. It sends only the 2048-wide `f32`
+  hidden state across the boundary.
+- **PC (stage):** KV cache, decoder layers 8–15, final norm, output head and
+  greedy sampling. It returns one sampled token per step, never logits.
+- **Fixed lab run:** fixed lab prompt rendered with the Llama 3.2 template
+  (45 prompt tokens), greedy sampling, context 512, 32 new tokens max. The
+  model stops at EOS after 8 tokens. The same prompt and settings are used for
+  the PC-alone baseline.
+- **Transport and guards:** direct iroh only (relays and hosted discovery off),
+  encrypted ALPN `nexus/split/1`, sealed `nexus/split/v1` frames, the same
+  `Help run split AI models` permission (checked before prepare and on every
+  step), hard deadlines and no retry. Normal chat and Phase A never route
+  through it.
+
+### Native helper
+
+- `native/split_engine/` is built from pinned
+  `nodea-sh/llama.cpp` commit `c841f35e48957dae98e006f80831d6d6df16f8eb` with
+  `llama-layer-range.patch` (Llama path only). The patch adds load of one
+  layer range, prefix capture of the hidden state after layer 7, suffix
+  consumption of hidden rows and greedy sampling, and full-model mode for the
+  PC-alone baseline.
+- The thin C ABI exports 18 `NEXUS` symbols. It is linked with
+  `-Wl,-Bsymbolic -Wl,--exclude-libs,ALL` and hidden visibility so it does not
+  collide with llamadart's `libllama.so`. MIT licence and notice are kept in
+  `native/split_engine/`.
+- `llama_chat_apply_template` crashed inside the Flutter Linux app process
+  (`std::out_of_range` through the Flutter bundled unwinder). The helper now
+  renders the exact Llama 3.2 template itself (BOS, the fixed system block,
+  the user turn and the assistant header). Do not switch it back.
+- Built for Linux x64 (`build/split_engine_linux/libnexus_split.so`, 8.3 MB)
+  and Android arm64-v8a/x86_64 with NDK 29; Android libs are stripped into
+  `android/app/src/main/jniLibs/` (ignored by git). `tool/fetch_split_engine.sh`
+  and `tool/build_split_engine.sh` rebuild them; Linux CMake and Gradle hook
+  the build.
+- Native calls run in a worker isolate (`LlamaSplitWorker`), never on the UI
+  isolate. Loaded weight and KV bytes are computed from GGUF tensor ownership
+  in the layer range and reported by the helper.
+
+### Protocol and metrics changes
+
+- `split_protocol.dart`: prefill cap raised to 64 prompt tokens and 512 KiB
+  tensor (2048-wide `f32` rows); frame cap 1 MiB; wire schema, ALPN, envelope
+  and message types stay the same. Token positions use the real prompt length
+  plus generated count (`kSplitMaxPos = 1024`).
+- `split_coordinator.dart`, `split_stage.dart`: model/tokenizer/layer-cut/hidden
+  spec checks; real deadlines prepare 30 s, prefill 30 s, step 15 s, idle 30 s
+  with hard timers and busy reset; per-token progress and permission re-check on
+  every step.
+- `split_lab_service.dart`: real prefix/suffix workers are loaded per session
+  and cached; real metrics are kept separate from reference metrics; PC-alone
+  full run uses the same prompt and settings.
+- Found and fixed while measuring: `tokensPerSecond` used cumulative tokens over
+  one run's `totalMs` (inflating runs 2 and 3); it now uses `lastRunTokens`.
+  `jitterMs` now uses per-token `stepRttMs` when present instead of mixing the
+  prefill round-trip into per-token jitter.
+- `lib/core/identity_seed_store.dart`: opt-in `NEXUS_IDENTITY_SEED_FILE=1` on
+  Linux uses the existing 0600 file fallback directly. The lab desktop session
+  had no keyring service, and the libsecret plugin's native throw aborted the
+  Flutter process. Normal Linux behaviour is unchanged without the variable.
+
+### How it was measured
+
+Conditions: Samsung A25 on Wi-Fi (`10.1.3.173`), charger connected (battery
+53–57%, charging), Nexus foreground, screen on; Linux PC idle
+(`10.1.3.189`), fixed iroh UDP port 51823, same model file. Phone runs used the
+release APK (`adb install -r`, data kept); the PC stage ran the Linux release
+bundle with `NEXUS_IDENTITY_SEED_FILE=1`. Firewall rule added on the changed
+subnet: `ufw allow from 10.1.3.0/24 to any port 51823 proto udp comment 'Nexus
+iroh fixed port'` (the older 10.66.167.0/24 rule is still present).
+
+Exact commands:
+
+```sh
+NEXUS_SPLIT_LAB_RUNS=3 tool/split_lab_real_e2e.sh \
+  /home/tvcraft01/nexus-build/models/llama-3.2-1b-instruct-q4_k_m.gguf \
+  docs/evidence/model_split_llama1b_20261218
+NEXUS_IDENTITY_SEED_FILE=1 ./build/linux/x64/release/bundle/nexus
+adb -s 10.1.3.173:5555 install -r build/app/outputs/flutter-apk/app-release.apk
+adb -s 10.1.3.173:5555 shell dumpsys meminfo dev.nexus.nexus
+grep -E 'VmRSS|VmHWM' /proc/<pc-nexus-pid>/status
+```
+
+### Real phone + PC split runs (release APK)
+
+Each run generated 8 tokens and answered "Paris is the capital of France."
+(`layerCut=8`, `totalLayers=16`, 45 prompt tokens, 32 max new tokens).
+
+| Run | First token ms | Prepare ms | Phone prefix ms | Prefill ms | Decode tok/s | Overall tok/s | RTT mean/min/max ms | Jitter ms | Bytes/token |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 4069 | 811 | 2838 | 417 | 5.6 | 1.5 | 53 / 32 / 116 | 19 | 98,854.0 |
+| 2 | 4312 | 37 | 3884 | 381 | 5.0 | 1.4 | 51 / 36 / 105 | 17 | 98,854.0 |
+| 3 | 3078 | 45 | 2647 | 384 | 5.0 | 1.8 | 59 / 38 / 128 | 37 | 98,854.0 |
+| **Median** | **4069** | **45** | **2838** | **384** | **5.0** | **1.5** | **53 / 36 / 116** | **19** | **98,854.0** |
+| **Range** | 3078–4312 | 37–811 | 2647–3884 | 381–417 | 5.0–5.6 | 1.4–1.8 | min 32–38, max 105–128 | 17–37 | 98,854.0 |
+
+- Total wall time per run (8 tokens / overall speed): about 5.3 s, 5.7 s and
+  4.4 s. Run 1 includes the first-time prepare (811 ms); runs 2 and 3 prepare
+  in 37–45 ms. The phone prefix (layers 0–7 on the A25 CPU) dominates first
+  token: 2.6–3.9 s.
+- Per-token RTT is the PC round trip only (`stepRttMs`); phone prefix compute
+  is inside the decode interval but not inside RTT. Decode is 5.0–5.6 tok/s;
+  overall with first token is 1.4–1.8 tok/s.
+- Bytes per token is the lab's wire metric for the last run: total bytes both
+  directions divided by the 8 generated tokens, including the sealed prefill
+  tensor. The raw hidden state is 2048 × 4 = 8,192 B per token and
+  45 × 8,192 = 368,640 B for the prefill; framing and sealed JSON/base64 add
+  the rest.
+- Loaded on phone: 507,662,336 B weights (484 MB) + 8,388,608 B KV (8.0 MB).
+  Loaded on PC stage: 507,670,528 B weights + 8,388,608 B KV.
+
+### PC-alone baseline (same model, prompt and settings)
+
+Run by `tool/split_lab_real_e2e.sh` on the same Linux PC with the full model
+loaded in one process; the script also confirms the split token ids equal the
+PC-alone token ids for all 3 pairs (`tokenMatchSplitVsPcAlone=true`).
+
+| Run | First token ms (prefill) | Total ms | Decode tok/s | Overall tok/s | Mean step RTT ms | Load ms | Token match |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | 251 | 440 | 37.0 | 18.2 | 27 | 458 | yes |
+| 2 | 223 | 416 | 36.3 | 19.2 | 28 | 0 | yes |
+| 3 | 245 | 431 | 37.6 | 18.6 | 27 | 0 | yes |
+| **Median** | **245** | **431** | **37.0** | **18.6** | **27** | — | all yes |
+| **Range** | 223–251 | 416–440 | 36.3–37.6 | 18.2–19.2 | 27–28 | — | — |
+
+Loaded on PC alone: 799,862,912 B weights (762.8 MB) + 16,777,216 B KV
+(16.0 MB). Step RTT samples for the PC-alone runs are `/proc`-free local timer
+intervals (first token is prefill); no network is involved. The split is much
+slower than the PC alone on this hardware (median overall 1.5 vs 18.6 tok/s,
+decode 5.0 vs 37.0 tok/s, first token 4069 vs 245 ms), so the gate keeps
+Phase A.
+
+Linux two-process split evidence (same PC both sides, real iroh, fixed
+workload) is in `linux_real_result.json`: 3/3 runs 8 tokens,
+`tokenMatchSplitVsPcAlone=true`; first token 812/477/499 ms, decode
+24.2/24.2/24.4 tok/s, overall 7.27/10.43/10.18 tok/s, step RTT mean 23–24 ms
+(max 22–25 ms, jitter 0–1 ms), 98,854.0 bytes/token.
+
+### Memory on both devices
+
+Phone (`dumpsys meminfo dev.nexus.nexus`, total PSS/RSS):
+
+| Point | PSS kB | RSS kB |
+| --- | ---: | ---: |
+| Before model load (fresh app) | 177,999 | 238,863 |
+| After run 1 (model + KV loaded) | 876,723 | 818,535 |
+| After run 3 | 967,366 | 906,647 |
+
+Native heap on the phone: 48,043 kB before, 71,763 kB after run 1,
+70,397 kB after run 3. Phone PSS grows by about 699 MB after load; RSS by
+about 580–680 MB (the GGUF file is mapped). The phone memory check passed at
+layer 8, so the cut was not moved to layer 6.
+
+PC (Linux GUI process): VmRSS 214,712 kB (209.7 MiB) before load, 1,237,952 kB
+(1,208.9 MiB) after run 1, 1,242,144 kB after run 3; VmHWM 220,256 kB before,
+1,338,188 kB peak (1,280 MiB peak).
+
+### Failure checks
+
+Unit/fake seam tests cover missing PC stage, dead stage after the first token,
+revoked permission before and mid-run, missing phone/PC model, low memory,
+model mismatch and timeouts (`test/split_lab_service_test.dart`,
+`test/split_state_machine_test.dart`, `test/split_real_model_test.dart`).
+
+Real phone + PC failure checks were then run with the release APK on the
+Samsung A25 and the Linux PC release bundle as stage (paired, split lab on,
+fixed UDP port 51823, `Help run split AI models` granted on the PC). The
+network was back on `10.66.167.0/24` for these checks: phone `10.66.167.108`,
+PC `10.66.167.21`; the older `10.66.167.0/24` UDP 51823 rule covered it. No
+prompt or tensor values were logged.
+
+| Check | What was done | Phone sentence | When it showed | UI after |
+| --- | --- | --- | --- | --- |
+| Stop PC stage before run | Closed the PC app, then tapped "Run Llama split" | “The PC stage is not reachable. Start Nexus on the PC and turn on the Model split lab, then try again.” | 10–11 s after the tap | Run button active again; no hang (`phone_failure_pc_off.png`) |
+| Kill PC stage after the first token | Started a run, then killed the PC app 4.3 s after the tap while the phone showed generation had started (generating token 2) | “The PC stage stopped before the answer finished. Try on the PC.” | 14–15 s after the tap (about 10 s after the PC stopped, at the step deadline) | Run button active again; no hang (`phone_failure_stage_stopped.png`) |
+| Revoke permission mid-run | Started a run, then turned off “Help run split AI models” in the PC Permissions screen 2.2 s after the tap while the prompt was running; PC log: `NEXUS split: stage refused permission_revoked` | “Permission to help run split AI models was removed on the PC. The run stopped.” | Sentence and reset button visible by 6.8 s after the tap | Run button active again; no hang (`phone_failure_permission.png`) |
+
+One earlier shutdown attempt at 4.5 s hit before the first token and returned
+the pre-token timeout sentence instead; the table row above is from the run
+where generation had already started. After the checks, `Help run split AI
+models` was restored on the PC, and the PC store kept the split lab on and
+fixed port 51823. Phone app data was kept.
+
+### Tests
+
+Focused split matrix (run from `nexus-fix`):
+
+```sh
+flutter test test/split_protocol_test.dart test/split_reference_model_test.dart \
+  test/split_state_machine_test.dart test/split_metrics_test.dart \
+  test/split_lab_service_test.dart test/split_lab_page_test.dart \
+  test/split_guard_test.dart test/split_real_model_test.dart \
+  test/split_llama_worker_test.dart
+```
+
+Result: 70 tests passed, 1 skipped (real GGUF worker smoke skips without
+`NEXUS_SPLIT_MODEL_PATH`). Run separately with
+`NEXUS_SPLIT_MODEL_PATH=…/llama-3.2-1b-instruct-q4_k_m.gguf flutter test
+test/split_llama_worker_test.dart`: 1 test passed, `match=true`, 8 tokens,
+45 prompt tokens. The iroh regression tests
+(`test/iroh_fixed_port_test.dart test/authenticated_presence_test.dart
+test/iroh_real_link_test.dart`): 19 tests passed. `flutter analyze`: 203
+issues, 0 errors, 8 warnings, all pre-existing in `lib/main_ui.dart` and
+`lib/ui/settings_tab.dart`; no warnings in changed files.
+
+Evidence: `docs/evidence/model_split_llama1b_20261218/` — see its README.
+
 ## Honest status
 
 - Phase A is implemented and testable on the phone and PC, unchanged.
-- The first phase B lab is built and default off. It uses a tiny reference
-  model; it does not split a real GGUF model and does not answer chat.
-- iroh now runs direct-local only on both mesh and split ALPNs: relays and
-  hosted discovery are disabled, and the Settings status sentence says so.
--   Reference-model measurements above come from the two-process Linux run and
-  the real phone + PC runs. The tensor-shape estimates earlier in this document
-  are not measurements; replace them only with real runs on the target phone
-  and PC. The first real run used a debug build on the phone only to show the
-  public ticket during the test, and the release APK was reinstalled afterwards
-  with the app data kept. The later fixed-port run used the release APK on the
-  phone with no ticket display.
+- The phase B lab is built and default off. It has the tiny reference model
+  (tests and the reference button) and the real Llama 3.2 1B GGUF split
+  (`layerCut=8`, `totalLayers=16`); normal chat still never routes through it.
+- Real phone + PC measurements: 3 split runs on the Samsung A25 + Linux PC ran
+  the fixed prompt to 8 tokens and the same answer. Median first token
+  4069 ms, decode 5.0 tokens/s, overall 1.5 tokens/s, per-token RTT mean
+  53 ms. PC alone on the same model and prompt: median first token 245 ms,
+  decode 37.0 tokens/s, overall 18.6 tokens/s; split token ids matched
+  PC-alone token ids in all 3 pairs. The split is much slower than the PC alone
+  on this Wi-Fi and hardware, so the gate keeps Phase A.
+- iroh runs direct-local only on both mesh and split ALPNs: relays and hosted
+  discovery are disabled, and the Settings status sentence says so. The PC
+  fixed UDP port is 51823; the `10.66.167.0/24` and `10.1.3.0/24` rules were
+  added for the two phone networks used during testing.
+- Real failure checks passed: PC stage off before the run, PC stage killed
+  after the first token, and permission revoked mid-run each showed a plain
+  sentence and reset the buttons with no hang. Still not measured: phone lock
+  or backgrounding mid-run, Wi-Fi loss mid-run, thermal throttling, battery
+  use, and more than two devices. The tensor-shape estimates earlier in this
+  document are not measurements; replace them only with real runs.
 - The likely outcome on Wi-Fi is still that pipeline splitting helps only for
   models too large for one device and only on a stable, low-jitter link. For
   everyday chat, phase A's whole-question routing is simpler, faster and easier

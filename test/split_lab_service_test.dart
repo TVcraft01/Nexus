@@ -14,6 +14,8 @@ import 'package:nexus/core/store.dart';
 import 'package:nexus/mesh/iroh_link.dart';
 import 'package:nexus/mesh/mesh_service.dart';
 import 'package:nexus/split/reference_model.dart';
+import 'package:nexus/split/llama_split_engine.dart';
+import 'package:nexus/split/split_models.dart';
 import 'package:nexus/split/split_lab_service.dart';
 import 'package:nexus/split/split_metrics.dart';
 import 'package:nexus/split/split_protocol.dart';
@@ -257,7 +259,15 @@ class _Labs {
   }
 }
 
-Future<_Labs> _buildLabs({bool enabled = true, bool grant = true}) async {
+Future<_Labs> _buildLabs({
+  bool enabled = true,
+  bool grant = true,
+  Future<String?> Function()? realModelPathPc,
+  Future<String?> Function()? realModelPathPhone,
+  Future<int?> Function()? freeMemory,
+  SplitPrefixCompute Function()? realPrefixFactory,
+  SplitSuffixCompute Function()? realSuffixFactory,
+}) async {
   final Directory tmp = await Directory.systemTemp.createTemp('nexus_split_lab');
   final _FakeNetwork net = _FakeNetwork();
   final IrohLink linkPc = IrohLink(net.bind);
@@ -313,9 +323,20 @@ Future<_Labs> _buildLabs({bool enabled = true, bool grant = true}) async {
   await meshPc.start();
   await meshPhone.start();
 
-  final SplitLabService labPc = SplitLabService(mesh: meshPc, iroh: linkPc);
-  final SplitLabService labPhone =
-      SplitLabService(mesh: meshPhone, iroh: linkPhone);
+  final SplitLabService labPc = SplitLabService(
+    mesh: meshPc,
+    iroh: linkPc,
+    realModelPathOverride: realModelPathPc,
+    freeMemoryOverride: freeMemory,
+    realSuffixFactory: realSuffixFactory,
+  );
+  final SplitLabService labPhone = SplitLabService(
+    mesh: meshPhone,
+    iroh: linkPhone,
+    realModelPathOverride: realModelPathPhone,
+    freeMemoryOverride: freeMemory,
+    realPrefixFactory: realPrefixFactory,
+  );
   if (enabled) {
     await labPc.setEnabled(true);
     await labPhone.setEnabled(true);
@@ -350,6 +371,130 @@ Future<List<int>> _pairKey() => deriveSplitKey(
   myId: 'phone-1',
   peerId: 'pc-1',
 );
+
+
+/// Fake real-model halves with the real Llama 3.2 1B metadata and shapes.
+class _FakeRealPrefix implements SplitPrefixCompute {
+  int tokenizeCalls = 0;
+  int hiddenPromptCalls = 0;
+  int hiddenTokenCalls = 0;
+
+  @override
+  String get modelHash => kRealModelHash;
+  @override
+  String get tokenizerHash => kRealTokenizerHash;
+  @override
+  int get layerCut => kRealLayerCut;
+  @override
+  int get totalLayers => kRealTotalLayers;
+  @override
+  int get hiddenDim => kRealHiddenDim;
+  @override
+  int get vocabSize => kRealVocabSize;
+
+  @override
+  SplitTensor specTensor() =>
+      SplitTensor(<int>[hiddenDim], Float32List(hiddenDim));
+
+  @override
+  Future<List<int>> tokenize(String prompt) async {
+    tokenizeCalls++;
+    return <int>[11, 12, 13];
+  }
+
+  @override
+  Future<List<Float32List>> hiddenForPrompt(List<int> tokens) async {
+    hiddenPromptCalls++;
+    return <Float32List>[
+      for (final int token in tokens)
+        Float32List(hiddenDim)..[0] = token.toDouble(),
+    ];
+  }
+
+  @override
+  Future<Float32List> hiddenForToken(int token, int pos) async {
+    hiddenTokenCalls++;
+    return Float32List(hiddenDim)
+      ..[0] = token.toDouble()
+      ..[1] = pos.toDouble();
+  }
+
+  @override
+  Future<List<int>?> runOneDevice(
+    List<int> tokens, {
+    required int maxTokens,
+  }) async => null;
+
+  @override
+  Future<void> reset() async {}
+
+  @override
+  Future<String> detokenize(List<int> tokens) async => 'The capital is Paris.';
+
+  @override
+  Future<void> dispose() async {}
+}
+
+class _FakeRealSuffix implements SplitSuffixCompute {
+  _FakeRealSuffix({this.onFirstStep, this.throwOnStep = false});
+
+  final void Function()? onFirstStep;
+  final bool throwOnStep;
+  int resetCalls = 0;
+  int prefillCalls = 0;
+  int stepCalls = 0;
+  int promptRows = 0;
+
+  @override
+  String get modelHash => kRealModelHash;
+  @override
+  String get tokenizerHash => kRealTokenizerHash;
+  @override
+  int get layerCut => kRealLayerCut;
+  @override
+  int get totalLayers => kRealTotalLayers;
+  @override
+  int get hiddenDim => kRealHiddenDim;
+  @override
+  int get vocabSize => kRealVocabSize;
+  @override
+  int get eosToken => kRealEosToken;
+
+  @override
+  Future<void> reset() async {
+    resetCalls++;
+    stepCalls = 0;
+    promptRows = 0;
+  }
+
+  @override
+  Future<int> samplePrefill(List<Float32List> rows) async {
+    prefillCalls++;
+    promptRows = rows.length;
+    expect(rows.every((Float32List r) => r.length == kRealHiddenDim), isTrue);
+    return 100;
+  }
+
+  @override
+  Future<int> sampleStep(Float32List hidden, int pos) async {
+    expect(hidden.length, kRealHiddenDim);
+    if (throwOnStep) {
+      throw const SplitModelException(
+        SplitErrorCode.stageError,
+        'The PC stage stopped.',
+      );
+    }
+    if (stepCalls == 0) {
+      stepCalls = 1;
+      onFirstStep?.call();
+      return 101;
+    }
+    return kRealEosToken;
+  }
+
+  @override
+  Future<void> dispose() async {}
+}
 
 void main() {
   test('store defaults the lab off', () async {
@@ -665,6 +810,221 @@ void main() {
         await raw.cancel();
         await raw.pipe.close();
       }
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('real Llama flow runs with fake halves and keeps its metrics separate',
+      () async {
+    final _FakeRealPrefix prefix = _FakeRealPrefix();
+    final _FakeRealSuffix suffix = _FakeRealSuffix();
+    final _Labs labs = await _buildLabs(
+      realModelPathPhone: () async => '/fake/model.gguf',
+      realModelPathPc: () async => '/fake/model.gguf',
+      freeMemory: () async => 8 * 1024 * 1024 * 1024,
+      realPrefixFactory: () => prefix,
+      realSuffixFactory: () => suffix,
+    );
+    try {
+      final RealRunReport report = await labs.labPhone.runRealOnPeer('pc-1');
+      expect(report.ok, isTrue, reason: report.result.errorCode);
+      expect(report.answer, 'The capital is Paris.');
+      expect(report.result.tokens, <int>[100, 101, kRealEosToken]);
+      expect(report.result.metrics.prepareMs, greaterThanOrEqualTo(0));
+      expect(report.result.metrics.prefixMs, greaterThanOrEqualTo(0));
+      expect(report.result.metrics.prefillMs, greaterThanOrEqualTo(0));
+      expect(report.result.metrics.firstTokenMs, greaterThan(0));
+      expect(report.result.metrics.lastRunBytesPerToken, greaterThan(0));
+      expect(report.result.metrics.stepRttMs, hasLength(2));
+      expect(report.plainFailure, isEmpty);
+      expect(labs.labPhone.realMetrics.runs, 1);
+      expect(labs.labPhone.metrics.runs, 0);
+      expect(prefix.tokenizeCalls, 1);
+      expect(prefix.hiddenPromptCalls, 1);
+      expect(prefix.hiddenTokenCalls, 2);
+      expect(suffix.prefillCalls, 1);
+      expect(suffix.promptRows, 3);
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('missing phone model gives the download sentence', () async {
+    final _Labs labs = await _buildLabs(
+      realModelPathPhone: () async => null,
+      realModelPathPc: () async => '/fake/model.gguf',
+      freeMemory: () async => 8 * 1024 * 1024 * 1024,
+      realPrefixFactory: _FakeRealPrefix.new,
+      realSuffixFactory: _FakeRealSuffix.new,
+    );
+    try {
+      final RealRunReport report = await labs.labPhone.runRealOnPeer('pc-1');
+      expect(report.ok, isFalse);
+      expect(report.result.errorCode, SplitErrorCode.modelMissing);
+      expect(
+        report.plainFailure,
+        'Llama 3.2 1B is not on this phone yet. Download it first.',
+      );
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('missing PC stage gives the unreachable sentence', () async {
+    final _Labs labs = await _buildLabs(
+      realModelPathPhone: () async => '/fake/model.gguf',
+      realModelPathPc: () async => '/fake/model.gguf',
+      freeMemory: () async => 8 * 1024 * 1024 * 1024,
+      realPrefixFactory: _FakeRealPrefix.new,
+      realSuffixFactory: _FakeRealSuffix.new,
+    );
+    try {
+      labs.storePhone.upsertPaired(<String, dynamic>{
+        'id': 'pc-1',
+        'name': 'PC',
+        'platform': 'linux',
+        'address': '127.0.0.1',
+        'addresses': <String>['127.0.0.1'],
+        'port': 0,
+        'pairingSecret': 'shared-secret',
+        'irohTicket': '',
+      });
+      labs.meshPhone.reloadPairedDevices();
+      final RealRunReport report = await labs.labPhone.runRealOnPeer('pc-1');
+      expect(report.ok, isFalse);
+      expect(report.result.errorCode, SplitErrorCode.noDirectRoute);
+      expect(
+        report.plainFailure,
+        'The PC stage is not reachable. Start Nexus on the PC and turn on the '
+        'Model split lab, then try again.',
+      );
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('PC missing the model gives the PC download sentence', () async {
+    final _Labs labs = await _buildLabs(
+      realModelPathPhone: () async => '/fake/model.gguf',
+      realModelPathPc: () async => null,
+      freeMemory: () async => 8 * 1024 * 1024 * 1024,
+      realPrefixFactory: _FakeRealPrefix.new,
+    );
+    try {
+      final RealRunReport report = await labs.labPhone.runRealOnPeer('pc-1');
+      expect(report.ok, isFalse);
+      expect(report.result.errorCode, SplitErrorCode.modelMissing);
+      expect(
+        report.plainFailure,
+        'The PC does not have Llama 3.2 1B. Download it on the PC, then try '
+        'again.',
+      );
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('low free memory refuses before loading any weights', () async {
+    final _FakeRealPrefix prefix = _FakeRealPrefix();
+    final _Labs labs = await _buildLabs(
+      realModelPathPhone: () async => '/fake/model.gguf',
+      realModelPathPc: () async => '/fake/model.gguf',
+      freeMemory: () async => 64 * 1024 * 1024,
+      realPrefixFactory: () => prefix,
+      realSuffixFactory: _FakeRealSuffix.new,
+    );
+    try {
+      final RealRunReport report = await labs.labPhone.runRealOnPeer('pc-1');
+      expect(report.ok, isFalse);
+      expect(report.result.errorCode, SplitErrorCode.notEnoughMemory);
+      expect(
+        report.plainFailure,
+        'Not enough free memory to load the model layers. Close other apps '
+        'and try again.',
+      );
+      expect(prefix.tokenizeCalls, 0);
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('missing split permission gives the grant sentence', () async {
+    final _Labs labs = await _buildLabs(
+      realModelPathPhone: () async => '/fake/model.gguf',
+      realModelPathPc: () async => '/fake/model.gguf',
+      freeMemory: () async => 8 * 1024 * 1024 * 1024,
+      realPrefixFactory: _FakeRealPrefix.new,
+      realSuffixFactory: _FakeRealSuffix.new,
+    );
+    try {
+      labs.storePc.revokePermission('phone-1', NexusPermission.runSplitModels);
+      final RealRunReport report = await labs.labPhone.runRealOnPeer('pc-1');
+      expect(report.ok, isFalse);
+      expect(report.result.errorCode, SplitErrorCode.permissionRequired);
+      expect(
+        report.plainFailure,
+        'The PC has not allowed “Help run split AI models”. Grant it on the PC, '
+        'then try again.',
+      );
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('permission revoked after the first token stops with the plain sentence',
+      () async {
+    late _Labs labs;
+    final _FakeRealSuffix suffix = _FakeRealSuffix(
+      onFirstStep: () {
+        labs.storePc.revokePermission(
+          'phone-1',
+          NexusPermission.runSplitModels,
+        );
+      },
+    );
+    labs = await _buildLabs(
+      realModelPathPhone: () async => '/fake/model.gguf',
+      realModelPathPc: () async => '/fake/model.gguf',
+      freeMemory: () async => 8 * 1024 * 1024 * 1024,
+      realPrefixFactory: _FakeRealPrefix.new,
+      realSuffixFactory: () => suffix,
+    );
+    try {
+      final RealRunReport report = await labs.labPhone.runRealOnPeer('pc-1');
+      expect(report.ok, isFalse);
+      expect(report.result.errorCode, SplitErrorCode.permissionRevoked);
+      expect(report.result.tokensBeforeFailure, 2);
+      expect(report.result.failureAction, SplitFailureAction.stopAndOfferPc);
+      expect(
+        report.plainFailure,
+        'Permission to help run split AI models was removed on the PC. The run '
+        'stopped.',
+      );
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('dead PC stage after the first token gives the stopped sentence',
+      () async {
+    final _Labs labs = await _buildLabs(
+      realModelPathPhone: () async => '/fake/model.gguf',
+      realModelPathPc: () async => '/fake/model.gguf',
+      freeMemory: () async => 8 * 1024 * 1024 * 1024,
+      realPrefixFactory: _FakeRealPrefix.new,
+      realSuffixFactory: () => _FakeRealSuffix(throwOnStep: true),
+    );
+    try {
+      final RealRunReport report = await labs.labPhone.runRealOnPeer('pc-1');
+      expect(report.ok, isFalse);
+      expect(report.result.errorCode, SplitErrorCode.stageError);
+      expect(report.result.tokensBeforeFailure, 1);
+      expect(report.result.failureAction, SplitFailureAction.stopAndOfferPc);
+      expect(
+        report.plainFailure,
+        'The PC stage stopped before the answer finished. Try on the PC.',
+      );
     } finally {
       await labs.close();
     }
