@@ -24,6 +24,7 @@ import 'package:nexus/core/device_capabilities.dart';
 import 'package:nexus/core/fast_path.dart' show kNoWeatherText;
 import 'package:nexus/core/file_link.dart';
 import 'package:nexus/core/huggingface_catalog.dart';
+import 'package:nexus/core/identity.dart';
 import 'package:nexus/core/llm.dart';
 import 'package:nexus/core/local_ai_service.dart';
 import 'package:nexus/core/local_library.dart';
@@ -41,6 +42,7 @@ import 'package:nexus/core/paired_devices.dart';
 import 'package:nexus/core/screen_capture.dart';
 import 'package:nexus/core/services/icon_service.dart';
 import 'package:nexus/core/speech.dart';
+import 'package:nexus/core/store.dart';
 import 'package:nexus/core/system_actions.dart';
 import 'package:nexus/core/system_prompt.dart';
 import 'package:nexus/core/version.dart';
@@ -50,7 +52,10 @@ import 'package:nexus/core/voice_settings.dart';
 import 'package:nexus/main_ui.dart';
 import 'package:nexus/ui/artifact_page.dart';
 import 'package:nexus/ui/text_file_page.dart';
+import 'package:nexus/mesh/mesh_service.dart' show MeshService;
 import 'package:nexus/mesh/updater.dart' show UpdateCheck, UpdateInfo;
+import 'package:nexus/split/split_lab_service.dart';
+import 'package:nexus/split/split_protocol.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// A recognizer that holds the utterance open until it is told what to do with
@@ -184,6 +189,41 @@ class _FakeOllama extends OllamaService {
       return stalled.future;
     }
     return Future<String>.value(reply);
+  }
+}
+
+/// A phone with a local model file present, for the split fallback path.
+class _FakeLocalBrain extends _FakeOllama implements LocalModelPresence {
+  @override
+  Future<bool> isModelPresent() async => true;
+}
+
+/// A lab seam for HomeTab tests: records the prompt and returns a canned
+/// outcome, with no iroh endpoint or model file.
+class _FakeSplitLab extends SplitLabService {
+  _FakeSplitLab()
+    : super(
+        mesh: MeshService(
+          identity: DeviceInfo(
+            id: 'phone-1',
+            name: 'Phone',
+            platform: 'android',
+          ),
+          store: NexusStore(
+            explicitPath:
+                '${Directory.systemTemp.path}/nexus_fake_split_'
+                '${DateTime.now().microsecondsSinceEpoch}.json',
+          ),
+        ),
+      );
+
+  SplitChatOutcome next = const SplitChatOutcome.notApplicable();
+  final List<String> prompts = <String>[];
+
+  @override
+  Future<SplitChatOutcome> answerChat(String prompt) async {
+    prompts.add(prompt);
+    return next;
   }
 }
 
@@ -985,6 +1025,93 @@ void main() {
       expect(micButton(), findsOneWidget);
     },
   );
+
+    /// A real-looking local model (present on the phone) with a canned answer.
+  testWidgets('split answers normal chat and the local model is not asked', (
+    tester,
+  ) async {
+    final _FakeSplitLab split = _FakeSplitLab()
+      ..next = const SplitChatOutcome.split('Paris is the capital.');
+    final _FakeLocalBrain local = _FakeLocalBrain()
+      ..reply = 'Local answer.';
+    LocalAiService.override = () => local;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: NexusTheme.light(),
+        home: Scaffold(body: HomeTab(splitLab: split)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.byType(TextField),
+      'What is the capital of France?',
+    );
+    await tester.pump();
+    await tapTheButton(tester, sendButton());
+    await tester.pumpAndSettle();
+
+    expect(split.prompts, <String>['What is the capital of France?']);
+    expect(find.text('Paris is the capital.'), findsOneWidget);
+    expect(local.prompts, isEmpty);
+    expect(find.byKey(kNexusErrorBubble), findsNothing);
+  });
+
+  testWidgets(
+    'PC off: one plain line says why and the phone model answers',
+    (tester) async {
+      final _FakeSplitLab split = _FakeSplitLab()
+        ..next = const SplitChatOutcome.fallback(
+          kSplitChatFallbackPcUnreachable,
+          code: SplitErrorCode.noDirectRoute,
+        );
+      final _FakeLocalBrain local = _FakeLocalBrain()
+        ..reply = 'Local answer.';
+      LocalAiService.override = () => local;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NexusTheme.light(),
+          home: Scaffold(body: HomeTab(splitLab: split)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField), 'why is the sky blue');
+      await tester.pump();
+      await tapTheButton(tester, sendButton());
+      await tester.pumpAndSettle();
+
+      expect(split.prompts, <String>['why is the sky blue']);
+      expect(find.text(kSplitChatFallbackPcUnreachable), findsOneWidget);
+      expect(find.text('Local answer.'), findsOneWidget);
+      expect(local.prompts, <String>['why is the sky blue']);
+      expect(find.byKey(kNexusErrorBubble), findsNothing);
+      final Finder line = find.text(kSplitChatFallbackPcUnreachable);
+      final Text lineText = tester.widget<Text>(line);
+      expect(lineText.style?.decoration, isNot(TextDecoration.underline));
+    },
+  );
+
+  testWidgets('a fast-path reply never calls the split', (tester) async {
+    final _FakeSplitLab split = _FakeSplitLab()
+      ..next = const SplitChatOutcome.split('The split should not answer.');
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: NexusTheme.light(),
+        home: Scaffold(body: HomeTab(splitLab: split)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byType(TextField), 'what is the weather');
+    await tester.pump();
+    await tapTheButton(tester, sendButton());
+    await tester.pumpAndSettle();
+
+    expect(split.prompts, isEmpty);
+    expect(find.text(kNoWeatherText), findsOneWidget);
+    expect(ollama.prompts, isEmpty);
+  });
 
   /// The real chain, with a phone that has no model file: the first brain on
   /// the device throws [ModelNotFoundException] and the PC answers instead.
