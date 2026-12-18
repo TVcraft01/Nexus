@@ -935,8 +935,14 @@ void main() {
       // make it read as a warning at a glance.
       final BoxDecoration decoration =
           tester.widget<Container>(notice).decoration! as BoxDecoration;
-      expect(decoration.color, kNexusErrorWash);
-      expect((decoration.border! as Border).top.color, kNexusErrorRim);
+      final NexusUiColors palette = Theme.of(
+        tester.element(notice),
+      ).extension<NexusUiColors>()!;
+      expect(decoration.color, Color.lerp(palette.surface, palette.danger, 0.14));
+      expect(
+        (decoration.border! as Border).top.color,
+        palette.danger.withValues(alpha: 0.45),
+      );
       expect(
         tester
             .widget<Text>(
@@ -947,7 +953,7 @@ void main() {
             )
             .style!
             .color,
-        kNexusErrorInk,
+        palette.danger,
       );
       expect(
         find.descendant(
@@ -1842,17 +1848,18 @@ void main() {
     expect(newest.bottom, lessThanOrEqualTo(viewport.bottom));
   });
 
-  testWidgets('only the active tab is purple; the rest are grey', (
+  testWidgets('only the active tab carries the theme primary; the rest are muted', (
     tester,
   ) async {
     await pumpShell(tester);
+    final Color primary = NexusThemes.dusk.primary;
 
-    expect(tabIconColor(tester, Icons.home_rounded), kNexusAccent);
-    expect(tabIconColor(tester, Icons.folder_outlined), isNot(kNexusAccent));
+    expect(tabIconColor(tester, Icons.home_rounded), primary);
+    expect(tabIconColor(tester, Icons.folder_outlined), isNot(primary));
 
     await openTab(tester, 'Files', 1);
-    expect(tabIconColor(tester, Icons.folder_rounded), kNexusAccent);
-    expect(tabIconColor(tester, Icons.home_outlined), isNot(kNexusAccent));
+    expect(tabIconColor(tester, Icons.folder_rounded), primary);
+    expect(tabIconColor(tester, Icons.home_outlined), isNot(primary));
   });
 
   testWidgets('rotating the phone keeps the draft and the thread position', (
@@ -2188,98 +2195,27 @@ void main() {
     expect(find.text('Pair a device'), findsOneWidget);
   });
 
-  /// The switch on a named Settings row.
-  Switch switchOn(WidgetTester tester, String row) => tester.widget<Switch>(
-    find.descendant(
-      of: find.ancestor(of: find.text(row), matching: find.byType(NexusRow)),
-      matching: find.byType(Switch),
-    ),
-  );
-
-  Future<void> tapSwitchOn(WidgetTester tester, String row) async {
-    await tester.tap(
-      find.descendant(
-        of: find.ancestor(of: find.text(row), matching: find.byType(NexusRow)),
-        matching: find.byType(Switch),
-      ),
-    );
-    await tester.pumpAndSettle();
-  }
-
-  testWidgets('appearance follows the phone until the user says otherwise', (
+  testWidgets('Settings shows the theme picker instead of dark and accent rows', (
     tester,
   ) async {
     await pumpShell(tester);
     await openTab(tester, 'Settings', 3);
 
-    // The default is the phone's own answer — and a widget test's platform is
-    // (by default) a light one, so the light frame is what "follow" means here.
-    expect(find.text('Use your device’s light or dark setting'), findsOneWidget);
-    expect(switchOn(tester, 'Use your device’s light or dark setting').value, isTrue);
-    expect(
-      tester.widget<Scaffold>(find.byType(Scaffold).first).backgroundColor,
-      NexusUiColors.light.background,
-    );
-    // The manual switch reports the state and refuses to pretend otherwise: an
-    // enabled switch that bounced straight back would look broken.
-    expect(switchOn(tester, 'Dark mode').value, isFalse);
-    expect(switchOn(tester, 'Dark mode').onChanged, isNull);
-    expect(
-      find.text('Turn off the row above to choose.'),
-      findsOneWidget,
-    );
-    // Disabled and visibly greyed, not merely inert: a Material switch with
-    // `onChanged: null` still looks almost enabled, and a control that looks
-    // live but ignores taps is the thing users report as broken.
-    expect(
-      tester.widget<Opacity>(find.byKey(kNexusDarkModeLocked)).opacity,
-      lessThan(0.5),
-    );
+    expect(find.byKey(kNexusPickTheme), findsOneWidget);
+    expect(find.text('Theme'), findsOneWidget);
+    expect(find.textContaining('Dusk'), findsOneWidget);
+    expect(find.text('Accent colour'), findsNothing);
+    expect(find.text('Dark mode'), findsNothing);
+    expect(find.text('Use your device’s light or dark setting'), findsNothing);
 
-    // Taking appearance back in hand, then darkening it.
-    await tapSwitchOn(tester, 'Use your device’s light or dark setting');
-    expect(switchOn(tester, 'Use your device’s light or dark setting').value, isFalse);
-    expect(switchOn(tester, 'Dark mode').onChanged, isNotNull);
-    expect(
-      tester.widget<Opacity>(find.byKey(kNexusDarkModeLocked)).opacity,
-      1.0,
-      reason: 'once the user is in charge the switch is fully live again',
-    );
-
-    await tapSwitchOn(tester, 'Dark mode');
-    expect(
-      tester.widget<Scaffold>(find.byType(Scaffold).first).backgroundColor,
-      NexusUiColors.dark.background,
-    );
-    expect(switchOn(tester, 'Dark mode').value, isTrue);
+    await tester.tap(find.byKey(kNexusPickTheme));
+    await tester.pumpAndSettle();
+    expect(find.byKey(kNexusThemePicker), findsOneWidget);
+    expect(find.text('Cyan'), findsOneWidget);
+    expect(find.text('Daylight'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
   });
-
-  testWidgets(
-    'the theme switch shows it is working, then gets out of the way',
-    (tester) async {
-      await pumpShell(tester);
-      await openTab(tester, 'Settings', 3);
-      await tapSwitchOn(tester, 'Use your device’s light or dark setting');
-
-      await tester.tap(
-        find.descendant(
-          of: find.ancestor(
-            of: find.text('Dark mode'),
-            matching: find.byType(NexusRow),
-          ),
-          matching: find.byType(Switch),
-        ),
-      );
-      // The frame that is applying the new theme: the switch is a spinner while
-      // the screen catches up, and the row is still there to be looked at.
-      await tester.pump();
-      expect(find.byKey(kNexusThemeBusy), findsOneWidget);
-
-      await tester.pumpAndSettle();
-      expect(find.byKey(kNexusThemeBusy), findsNothing);
-      expect(switchOn(tester, 'Dark mode').value, isTrue);
-    },
-  );
 
   testWidgets('opening a tab asks its screen to look again', (tester) async {
     await pumpShell(tester);
@@ -2432,77 +2368,49 @@ void main() {
     expect(find.textContaining('no model attached'), findsNothing);
   });
 
-  testWidgets('the colour wheel applies the pick on Done, not while dragging', (
+  testWidgets('picking Cyan paints the whole app and keeps the picker until chosen', (
     tester,
   ) async {
     await pumpShell(tester);
     await openTab(tester, 'Settings', 3);
 
-    expect(find.text('Accent colour'), findsOneWidget);
-    expect(find.textContaining('choose accent color'), findsOneWidget);
     expect(
       tabIconColor(tester, Icons.settings_rounded),
-      NexusAccent.purple.light,
-      reason: 'the shell starts on the shipped purple',
+      NexusThemes.dusk.primary,
+      reason: 'the shell starts on Dusk',
     );
 
-    await tester.tap(find.byKey(kNexusPickColor));
+    await tester.tap(find.byKey(kNexusPickTheme));
     await tester.pumpAndSettle();
+    expect(find.byKey(kNexusThemePicker), findsOneWidget);
+    expect(find.text('Create your own theme'), findsOneWidget);
 
-    // The wheel is the control: a real one, in a dialog, with the hex bar that
-    // makes a picked colour repeatable.
-    expect(find.byKey(kNexusColorWheel), findsOneWidget);
-
-    // Pick a colour by touching the wheel, which is what a user does — a tap in
-    // the ring, away from the centre where saturation is zero.
-    final Rect wheel = tester.getRect(find.byKey(kNexusColorWheel));
-    await tester.tapAt(
-      Offset(wheel.left + wheel.width * 0.78, wheel.top + wheel.height * 0.28),
-    );
-    await tester.pumpAndSettle();
-
-    // Nothing is repainted yet: the wheel used to apply on every drag event,
-    // which made the whole app stutter while the user was still choosing. The
-    // dialog previews the colour; the app keeps the one it had until Done.
+    // Opening the picker changes nothing until a theme is chosen.
     expect(
       tabIconColor(tester, Icons.settings_rounded),
-      NexusAccent.purple.light,
-      reason: 'a preview must not repaint the app before it is confirmed',
+      NexusThemes.dusk.primary,
     );
 
-    // Done is the one moment the pick becomes the accent — and it is not a
-    // private repaint of one widget: the whole scheme follows, which is what
-    // Material's own controls read.
-    await tester.tap(find.text('Done'));
+    await tester.tap(find.byKey(nexusThemeOptionKey('cyan')));
     await tester.pumpAndSettle();
-    expect(find.byKey(kNexusColorWheel), findsNothing);
-    final Color painted = tabIconColor(tester, Icons.settings_rounded);
+    expect(find.byKey(kNexusThemePicker), findsNothing);
     expect(
-      painted,
-      isNot(NexusAccent.purple.light),
-      reason: 'the confirmed colour has to be the accent',
+      tabIconColor(tester, Icons.settings_rounded),
+      NexusThemes.cyan.primary,
     );
     expect(
       Theme.of(tester.element(find.byType(NexusTabBar))).colorScheme.primary,
-      painted,
+      NexusThemes.cyan.primary,
     );
-
-    // Reset is a pending choice too: it paints nothing until Done, and then it
-    // is the way back to the shipped purple.
-    await tester.tap(find.byKey(kNexusPickColor));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(kNexusResetAccent));
-    await tester.pumpAndSettle();
     expect(
-      tabIconColor(tester, Icons.settings_rounded),
-      painted,
-      reason: 'Reset previews the shipped purple without applying it',
+      Theme.of(
+        tester.element(find.byType(Scaffold).first),
+      ).extension<NexusUiColors>()!.background,
+      NexusThemes.cyan.background,
     );
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
     expect(
-      tabIconColor(tester, Icons.settings_rounded),
-      NexusAccent.purple.light,
+      tester.widget<Scaffold>(find.byType(Scaffold).first).backgroundColor,
+      NexusThemes.cyan.background,
     );
   });
 
@@ -2574,17 +2482,14 @@ void main() {
     await openTab(tester, 'Settings', 3);
 
     expect(controller.offset, 0);
-    expect(find.text('Use your device’s light or dark setting'), findsOneWidget);
+    expect(find.byKey(kNexusPickTheme), findsOneWidget);
   });
 
-  testWidgets('the composer pill is the theme\'s surface in both themes', (
+  testWidgets('the composer pill is the theme\'s surface in every theme', (
     tester,
   ) async {
     await pumpShell(tester);
 
-    // The pill, found by what it is rather than where it is: the composer's own
-    // container, painted in the theme's surface colour. It used to be a dark
-    // tone under a light frame, which is the bug this pins shut.
     Finder pillIn(Color color) => find.byWidgetPredicate(
       (Widget widget) =>
           widget is AnimatedContainer &&
@@ -2592,20 +2497,26 @@ void main() {
           (widget.decoration! as BoxDecoration).color == color,
     );
 
-    expect(pillIn(NexusUiColors.light.surface), findsWidgets);
+    final NexusUiColors dusk = NexusUiColors.fromTheme(NexusThemes.dusk);
+    expect(pillIn(dusk.surface), findsWidgets);
     expect(
       pillIn(const Color(0xFF111113)),
       findsNothing,
-      reason: 'nothing in the light composer may be painted the live room',
+      reason: 'nothing in the composer may be painted the live room',
     );
 
     await openTab(tester, 'Settings', 3);
-    await tapSwitchOn(tester, 'Use your device’s light or dark setting');
-    await tapSwitchOn(tester, 'Dark mode');
+    await tester.tap(find.byKey(kNexusPickTheme));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(nexusThemeOptionKey('daylight')));
+    await tester.pumpAndSettle();
     await openTab(tester, 'Home', 0);
 
-    expect(pillIn(NexusUiColors.dark.surface), findsWidgets);
-    expect(pillIn(NexusUiColors.light.surface), findsNothing);
+    final NexusUiColors daylight = NexusUiColors.fromTheme(
+      NexusThemes.daylight,
+    );
+    expect(pillIn(daylight.surface), findsWidgets);
+    expect(pillIn(dusk.surface), findsNothing);
   });
 
   testWidgets('voice settings is a real page you can open and leave', (
@@ -4121,14 +4032,11 @@ void main() {
     expect(liveOverlay, findsOneWidget);
     expect(mic.listens, 1);
     expect(focus.hasFocus, isFalse);
-    // The page follows the app's own brightness: this shell is in light mode,
-    // so the live room is the light surface and not the immersive black it used
-    // to be in every theme — that black page under a light frame was the bug.
+    // The live page keeps its own immersive dark ground whatever the theme is.
     expect(
       tester.widget<Scaffold>(liveOverlay).backgroundColor,
-      NexusUiColors.light.surface,
+      kNexusLiveGround,
     );
-    expect(kNexusLiveGround, isNot(NexusUiColors.light.surface));
     expect(liveText(tester), 'Listening…');
     expect(
       tester.widget<Text>(find.byKey(kNexusLiveStatus)).data,
@@ -4852,7 +4760,7 @@ void main() {
     expect(mic.listens, 2);
   });
 
-  testWidgets('live conversation takes the dark ground in dark mode', (
+  testWidgets('live conversation keeps its dark ground under any theme', (
     tester,
   ) async {
     grantMic();
@@ -4860,15 +4768,6 @@ void main() {
     SpeechInput.override = () => mic;
     addTearDown(() => SpeechInput.override = null);
     await pumpShell(tester);
-
-    // Hand appearance back to nobody (the phone is light in a test), then take
-    // it in hand and darken it: the live page is the theme's, so dark mode gets
-    // the immersive ground it was designed around while light mode gets the
-    // light one above.
-    await openTab(tester, 'Settings', 3);
-    await tapSwitchOn(tester, 'Use your device’s light or dark setting');
-    await tapSwitchOn(tester, 'Dark mode');
-    await openTab(tester, 'Home', 0);
 
     await openLive(tester);
     expect(
@@ -6093,7 +5992,7 @@ void main() {
     expect(mic.listens, 2);
   });
 
-  testWidgets('the live page\'s buttons stay readable on a pale accent', (
+  testWidgets('the live page\'s buttons use readable ink on the theme highlight', (
     tester,
   ) async {
     // Found on the A25: a near-white accent (#FBF5FF) filled the Resume pill
@@ -6107,21 +6006,7 @@ void main() {
     final _GatedSpeechOutput speech = _GatedSpeechOutput();
     SpeechOutput.override = () => speech;
     addTearDown(() => SpeechOutput.override = null);
-    tester.view.physicalSize = const Size(1170, 2532);
-    tester.view.devicePixelRatio = 3;
-    addTearDown(tester.view.reset);
-    const Color pale = Color(0xFFFBF5FF);
-    await tester.pumpWidget(
-      NexusUiApp(initialAccent: NexusAccent.custom(pale)),
-    );
-    await tester.pumpAndSettle();
-    // The reported screen was the dark live page, and that is where the accent
-    // is the raw pick (on a light page a pale seed is deepened into readable
-    // ink first, so white is still correct there).
-    await openTab(tester, 'Settings', 3);
-    await tapSwitchOn(tester, 'Use your device’s light or dark setting');
-    await tapSwitchOn(tester, 'Dark mode');
-    await openTab(tester, 'Home', 0);
+    await pumpShell(tester);
     await openLive(tester);
 
     ollama.reply = 'A long answer that is still being read out.';
@@ -6399,30 +6284,32 @@ void main() {
     expect(LogService.instance.developerUnlocked, isFalse);
   });
 
-  testWidgets('the accent preview is a small swatch that opens the wheel', (
+  testWidgets('the theme preview is a small swatch that opens the picker', (
     tester,
   ) async {
     await pumpShell(tester);
     await openTab(tester, 'Settings', 3);
 
-    // A 40dp tile, not a full-width sheet of colour: the hex block read as a
-    // white panel in dark mode. The row around it is still the whole target.
-    final Size swatch = tester.getSize(find.byKey(kNexusAccentSwatch));
+    final Size swatch = tester.getSize(find.byKey(kNexusThemeSwatch));
     expect(swatch.width, 40);
     expect(swatch.height, 40);
 
-    // A rounded square, like every other leading mark on the screen — a single
-    // disc was the one shape that read as a different kind of control.
     final BoxDecoration swatchPaint =
-        tester.widget<Container>(find.byKey(kNexusAccentSwatch)).decoration!
+        tester.widget<Container>(
+              find.descendant(
+                of: find.byKey(kNexusThemeSwatch),
+                matching: find.byType(Container),
+              ).first,
+            ).decoration!
             as BoxDecoration;
     expect(swatchPaint.shape, BoxShape.rectangle);
     expect(swatchPaint.borderRadius, isNotNull);
-    expect(tester.getSize(find.byKey(kNexusPickColor)).height, lessThan(90));
+    expect(swatchPaint.color, NexusThemes.dusk.background);
+    expect(tester.getSize(find.byKey(kNexusPickTheme)).height, lessThan(90));
 
-    await tester.tap(find.byKey(kNexusPickColor));
+    await tester.tap(find.byKey(kNexusPickTheme));
     await tester.pumpAndSettle();
-    expect(find.byKey(kNexusColorWheel), findsOneWidget);
+    expect(find.byKey(kNexusThemePicker), findsOneWidget);
   });
 
   testWidgets('a newer release becomes a dismissible Home banner', (

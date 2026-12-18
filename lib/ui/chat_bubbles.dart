@@ -1840,10 +1840,11 @@ class NexusErrorBubble extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
-    final bool dark = Theme.of(context).brightness == Brightness.dark;
-    final Color wash = dark ? kNexusErrorWashDark : kNexusErrorWash;
-    final Color ink = dark ? kNexusErrorInkDark : kNexusErrorInk;
-    final Color rim = dark ? kNexusErrorRimDark : kNexusErrorRim;
+    // Derived from the theme's danger token so the warning follows every
+    // built-in and custom theme instead of keeping a fixed light/dark pair.
+    final Color wash = Color.lerp(c.surface, c.danger, 0.14)!;
+    final Color ink = c.danger;
+    final Color rim = c.danger.withValues(alpha: 0.45);
     final String shown = stripControlTags(text);
     final VoidCallback? tap = onTap;
     return Align(

@@ -4908,20 +4908,6 @@ const String kNexusSpeakTooltip = 'Read aloud';
 /// The key on the red notice that stands where a failed answer would have been.
 const Key kNexusErrorBubble = Key('nexus-error-bubble');
 
-/// The failure notice's palette: a light red wash, a red rim, red ink.
-///
-/// Exactly the colours asked for, and named so a test can pin them: `#FFEBEE`
-/// background, `#B3261E` text and `#E6A5A0` border. Dark mode gets its own wash
-/// (`#3A1B1B`) rather than this one, because a pale red block on a black page is
-/// a glare, not a warning — the same reason every other token in this file has
-/// two values.
-const Color kNexusErrorWash = Color(0xFFFFEBEE);
-const Color kNexusErrorInk = Color(0xFFB3261E);
-const Color kNexusErrorRim = Color(0xFFE6A5A0);
-const Color kNexusErrorWashDark = Color(0xFF3A1B1B);
-const Color kNexusErrorInkDark = Color(0xFFFFB4AB);
-const Color kNexusErrorRimDark = Color(0xFF7F3A35);
-
 /// Copies [text] and says so.
 ///
 /// The snack bar is the acknowledgement: a clipboard write is otherwise
