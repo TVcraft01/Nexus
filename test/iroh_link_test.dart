@@ -159,14 +159,18 @@ class _FixedBrain extends LocalBrain {
 }
 
 /// A loopback port nobody is listening on: the LAN has no route to it.
-Future<int> _deadPort() async {
-  final ServerSocket probe = await ServerSocket.bind(
-    InternetAddress.loopbackIPv4,
-    0,
-  );
-  final int port = probe.port;
-  await probe.close();
-  return port;
+/// [avoid] keeps it away from a port that is about to be bound.
+Future<int> _deadPort({Set<int> avoid = const <int>{}}) async {
+  for (int i = 0; i < 50; i++) {
+    final ServerSocket probe = await ServerSocket.bind(
+      InternetAddress.loopbackIPv4,
+      0,
+    );
+    final int port = probe.port;
+    await probe.close();
+    if (!avoid.contains(port)) return port;
+  }
+  throw StateError('no closed loopback port outside $avoid');
 }
 
 Future<void> _until(bool Function() test, {int tries = 100}) async {
@@ -358,28 +362,45 @@ void main() {
       linkB.dispose();
     });
 
-    /// Two meshes that already hold each other's pairing, with the LAN route
-    /// [portA] states. Nothing here pairs over the network: the pairing record
-    /// is the fact these tests start from.
+    /// Two meshes that already hold each other's pairing. Nothing here pairs
+    /// over the network: the pairing record is the fact these tests start
+    /// from. [lanToA] points B's row for A at A's real listener; false points
+    /// it at a closed port. A's row for B is not used: B calls A first and A
+    /// answers on the same inbound socket. The port A really bound is read
+    /// after start because _bindServer tries the canonical port first.
     Future<void> buildMeshes({
-      required int portA,
-      required int portB,
-      required int routeToA,
-      required int routeToB,
+      required bool lanToA,
       required bool useIroh,
     }) async {
-      storeA = newStore(portA);
-      storeB = newStore(portB);
+      storeA = newStore(0);
       storeA.upsertPaired(<String, dynamic>{
         'id': 'device-b',
         'name': 'Phone',
         'platform': 'android',
         'address': '127.0.0.1',
         'addresses': <String>['127.0.0.1'],
-        'port': routeToB,
+        'port': 1,
         'pairingSecret': 'shared-secret',
         if (useIroh) 'irohTicket': linkB.ticket,
       });
+      storeA.grantPermission('device-b', NexusPermission.shareAiModel);
+      await storeA.save();
+
+      meshA = MeshService(
+        identity: DeviceInfo(id: 'device-a', name: 'PC', platform: 'linux'),
+        store: storeA,
+        connectTimeout: const Duration(milliseconds: 300),
+        heartbeatInterval: const Duration(seconds: 10),
+      );
+      meshA.brain = brain;
+      meshA.attachIroh(linkA);
+      await meshA.start();
+
+      final int listenerA = storeA.port;
+      final int routeToA = lanToA
+          ? listenerA
+          : await _deadPort(avoid: <int>{listenerA});
+      storeB = newStore(0);
       storeB.upsertPaired(<String, dynamic>{
         'id': 'device-a',
         'name': 'PC',
@@ -390,16 +411,8 @@ void main() {
         'pairingSecret': 'shared-secret',
         if (useIroh) 'irohTicket': linkA.ticket,
       });
-      storeA.grantPermission('device-b', NexusPermission.shareAiModel);
-      await storeA.save();
       await storeB.save();
 
-      meshA = MeshService(
-        identity: DeviceInfo(id: 'device-a', name: 'PC', platform: 'linux'),
-        store: storeA,
-        connectTimeout: const Duration(milliseconds: 300),
-        heartbeatInterval: const Duration(seconds: 10),
-      );
       meshB = MeshService(
         identity: DeviceInfo(
           id: 'device-b',
@@ -410,23 +423,12 @@ void main() {
         connectTimeout: const Duration(milliseconds: 300),
         heartbeatInterval: const Duration(seconds: 10),
       );
-      meshA.brain = brain;
-      meshA.attachIroh(linkA);
       meshB.attachIroh(linkB);
-      await meshA.start();
       await meshB.start();
     }
 
     test('the LAN path answers first, and iroh is never dialled', () async {
-      final int portA = await _deadPort();
-      await buildMeshes(
-        portA: portA,
-        portB: await _deadPort(),
-        // B's row for A points at A's real listener: the LAN route works.
-        routeToA: portA,
-        routeToB: await _deadPort(),
-        useIroh: true,
-      );
+      await buildMeshes(lanToA: true, useIroh: true);
 
       final BrainReply? reply = await meshB.requestBrainAnswer(
         'device-a',
@@ -444,14 +446,7 @@ void main() {
     });
 
     test('with no LAN route, the question and answer cross iroh', () async {
-      await buildMeshes(
-        portA: await _deadPort(),
-        portB: await _deadPort(),
-        // Neither row has a live LAN route: only the anywhere link is left.
-        routeToA: await _deadPort(),
-        routeToB: await _deadPort(),
-        useIroh: true,
-      );
+      await buildMeshes(lanToA: false, useIroh: true);
 
       final BrainReply? reply = await meshB.requestBrainAnswer(
         'device-a',
@@ -469,13 +464,7 @@ void main() {
     });
 
     test('with the switch off there is no anywhere path at all', () async {
-      await buildMeshes(
-        portA: await _deadPort(),
-        portB: await _deadPort(),
-        routeToA: await _deadPort(),
-        routeToB: await _deadPort(),
-        useIroh: true,
-      );
+      await buildMeshes(lanToA: false, useIroh: true);
       // The user turns it off: the endpoint closes, and the same question now
       // has no route anywhere.
       await linkB.setEnabled(false);
