@@ -37,7 +37,6 @@ dependencies:
   # talks to it directly.
   http: ^1.6.0
   device_info_plus: ^13.3.0
-  flutter_colorpicker: ^1.1.0
   image_picker: ^1.2.4
   file_picker: ^13.1.0
   # Vision (OCR and object labeling) is no longer a pub dependency. The Dart

@@ -58,12 +58,19 @@ const Key kNexusPermissionsRow = Key('nexus-permissions-row');
 class SettingsTab extends StatefulWidget {
   const SettingsTab({
     super.key,
-    required this.darkMode,
-    required this.onDarkModeChanged,
+    // Legacy appearance fields kept optional so direct callers keep building;
+    // the app root drives the five-colour theme through the fields below.
+    this.darkMode = false,
+    this.onDarkModeChanged,
     this.followSystem = true,
     this.onFollowSystemChanged,
     this.accent = NexusAccent.purple,
     this.onAccentChanged,
+    this.theme,
+    this.customThemes = const <NexusThemeSpec>[],
+    this.onThemeSelected,
+    this.onCustomThemeSaved,
+    this.onCustomThemeDeleted,
     this.scrollController,
     this.onDevice,
     this.vision,
@@ -92,17 +99,26 @@ class SettingsTab extends StatefulWidget {
   /// the phone's answer rather than the user's.
   final bool darkMode;
 
-  final ValueChanged<bool> onDarkModeChanged;
+  final ValueChanged<bool>? onDarkModeChanged;
 
   /// Whether the phone's own light/dark setting is the one in charge.
   final bool followSystem;
 
   final ValueChanged<bool>? onFollowSystemChanged;
 
-  /// The accent the app is painting with, and the one the swatches show as
-  /// selected.
+  /// Legacy single-colour accent, kept for direct callers.
   final NexusAccent accent;
   final ValueChanged<NexusAccent>? onAccentChanged;
+
+  /// The five-colour theme currently in force.
+  final NexusThemeSpec? theme;
+
+  /// The user's own saved themes.
+  final List<NexusThemeSpec> customThemes;
+
+  final ValueChanged<NexusThemeSpec>? onThemeSelected;
+  final ValueChanged<NexusThemeSpec>? onCustomThemeSaved;
+  final ValueChanged<String>? onCustomThemeDeleted;
 
   /// The list's scroll position, owned by the shell so that arriving on this
   /// screen always starts at the top. Null builds one of its own, which is what
@@ -153,15 +169,6 @@ class _SettingsTabState extends State<SettingsTab> {
   /// The selection itself, shared with the brain — not a copy of it. A switch
   /// made in the gallery is what the next question loads.
   late final ModelChoice _choice = ModelChoice.instance;
-
-  /// True from the tap on the appearance switch until the frame that paints the
-  /// new theme. The switch becomes a small spinner for that window.
-  ///
-  /// No artificial delay: on a phone the swap is usually inside one frame and
-  /// the spinner is gone before it can be seen, which is the correct cost — the
-  /// indicator earns its place on the slow case (a long thread being re-laid out
-  /// under a new theme) rather than by being a tax on the fast one.
-  bool _themeBusy = false;
 
   /// The scroll position, either the shell's or this screen's own.
   late final ScrollController _scroll =
@@ -238,21 +245,6 @@ class _SettingsTabState extends State<SettingsTab> {
       // The seed is only read on the way back on, and never leaves memory.
       await link.setEnabled(true, secret: await irohSecretForThisDevice());
     }
-  }
-
-  /// Flips dark mode, with the switch showing that the frame is changing.
-  Future<void> _toggleDark(bool value) async {
-    if (_themeBusy) return;
-    unawaited(HapticFeedback.lightImpact());
-    setState(() => _themeBusy = true);
-    widget.onDarkModeChanged(value);
-    // Two frames: the one that rebuilds the shell against the new theme, and
-    // the one that paints it. Waiting for the *paint* is the point — a control
-    // that comes back before the screen has changed is a control that reported
-    // success for something the user cannot see yet.
-    await WidgetsBinding.instance.endOfFrame;
-    await WidgetsBinding.instance.endOfFrame;
-    if (mounted) setState(() => _themeBusy = false);
   }
 
   @override
@@ -424,68 +416,12 @@ class _SettingsTabState extends State<SettingsTab> {
         ),
         children: <Widget>[
           const NexusSectionLabel('Theme', first: true),
-          NexusRow(
-            title: 'Use your device’s light or dark setting',
-            subtitle: 'On, Nexus matches your system. Off, you choose below.',
-            leading: const NexusIconTile(Icons.brightness_auto_outlined),
-            trailing: Switch(
-              value: widget.followSystem,
-              onChanged: (bool value) {
-                unawaited(HapticFeedback.lightImpact());
-                widget.onFollowSystemChanged?.call(value);
-              },
-            ),
-            // The whole row is the control, not just the switch: a thumb that
-            // lands on the label is asking for the same thing.
-            onTap: () =>
-                widget.onFollowSystemChanged?.call(!widget.followSystem),
-          ),
-          NexusRow(
-            title: 'Dark mode',
-            subtitle: widget.followSystem
-                // One line, in the imperative, under the switch it is about:
-                // the row is disabled while the system setting is in charge, so
-                // the sentence has to say what unlocks it. The old wording put
-                // the instruction third, after the explanation.
-                ? 'Turn off the row above to choose.'
-                : 'Dark pages and light text. Your accent stays for actions.',
-            leading: const NexusIconTile(Icons.dark_mode_outlined),
-            key: kNexusDarkModeRow,
-            // The switch becomes a spinner for the frame or two the new theme
-            // takes to land, so a tap is never a control that looks stuck.
-            trailing: _themeBusy
-                ? const SizedBox(
-                    key: kNexusThemeBusy,
-                    width: 26,
-                    height: 26,
-                    child: Padding(
-                      padding: EdgeInsets.all(3),
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                  )
-                // Greyed out as well as disabled: `onChanged: null` alone leaves
-                // a Material switch looking almost normal, and an enabled-looking
-                // control that ignores taps is the definition of "broken". The
-                // opacity is the visible statement that the row above owns this.
-                : Opacity(
-                    key: kNexusDarkModeLocked,
-                    opacity: widget.followSystem ? 0.38 : 1,
-                    child: Switch(
-                      value: widget.darkMode,
-                      // While the phone is in charge, the switch reports what the
-                      // phone decided and cannot be overridden from here: an
-                      // enabled switch that bounced straight back would look
-                      // broken, and the row above it is the one that has to move.
-                      onChanged: widget.followSystem ? null : _toggleDark,
-                    ),
-                  ),
-            onTap: widget.followSystem || _themeBusy
-                ? null
-                : () => unawaited(_toggleDark(!widget.darkMode)),
-          ),
-          _AccentRow(
-            selected: widget.accent,
-            onSelected: widget.onAccentChanged,
+          _ThemeRow(
+            selected: widget.theme ?? NexusThemes.defaultTheme,
+            customThemes: widget.customThemes,
+            onSelected: widget.onThemeSelected,
+            onCustomSaved: widget.onCustomThemeSaved,
+            onCustomDeleted: widget.onCustomThemeDeleted,
           ),
           NexusRow(
             title: 'Customization',
@@ -821,9 +757,14 @@ class _SettingsTabState extends State<SettingsTab> {
           // delete all live in the gallery, on each model's own row.
           const NexusSectionLabel('AI'),
           if (_gallery == null)
-            const Padding(
-              padding: EdgeInsets.all(16),
-              child: Center(child: CircularProgressIndicator()),
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Center(
+                child: Text(
+                  'Checking this device’s model…',
+                  style: NexusType.rowMeta(c),
+                ),
+              ),
             )
           else ...<Widget>[
             Padding(
