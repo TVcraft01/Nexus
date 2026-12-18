@@ -45,6 +45,22 @@ Future<int> _freeUdpPort() async {
   return port;
 }
 
+/// Starts a relay on a free port. Another test process can take the port
+/// between the probe closing and the relay binding, so retry a fresh port
+/// instead of failing on that race.
+Future<({IrohUdpRelay relay, int fixedPort})> _startRelay(int localPort) async {
+  for (int i = 0; i < 50; i++) {
+    final int fixedPort = await _freeUdpPort();
+    final IrohUdpRelay relay = IrohUdpRelay(
+      fixedPort: fixedPort,
+      localPort: localPort,
+    );
+    if (await relay.start()) return (relay: relay, fixedPort: fixedPort);
+    await relay.close();
+  }
+  throw StateError('could not bind a free UDP port for the relay');
+}
+
 void main() {
   test('the forwarder carries datagrams both ways on its fixed port', () async {
     final RawDatagramSocket endpoint = await RawDatagramSocket.bind(
@@ -59,12 +75,10 @@ void main() {
       }
     });
 
-    final int fixedPort = await _freeUdpPort();
-    final IrohUdpRelay relay = IrohUdpRelay(
-      fixedPort: fixedPort,
-      localPort: endpoint.port,
-    );
-    expect(await relay.start(), isTrue);
+    final ({IrohUdpRelay relay, int fixedPort}) started =
+        await _startRelay(endpoint.port);
+    final int fixedPort = started.fixedPort;
+    final IrohUdpRelay relay = started.relay;
     expect(relay.running, isTrue);
 
     final RawDatagramSocket second = await RawDatagramSocket.bind(
