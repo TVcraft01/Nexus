@@ -1,8 +1,14 @@
 # Nexus model split — phase B design
 
-Status: **opt-in lab built; real Llama 3.2 1B GGUF split measured on the phone
-and PC** (the "Model split lab" screen, default off). Phase A (task routing) is
-unchanged and is still the only chat path. The full design below is the phase B
+Status: **normal chat uses the split when the lab switch is on and the gates
+are met; real Llama 3.2 1B GGUF split measured on the phone and PC** (the
+"Model split lab" screen, default off). Normal chat uses the split only when the
+Model split lab switch is on, the phone model is ready, the PC is paired over
+direct iroh and the PC grants "Help run split AI models". Otherwise chat stays
+on Phase A or the phone's own model; when the PC is off, unreachable or
+refuses, one plain line says why and the phone model answers after the split
+layers are freed. Strict commands (flashlight, timers, music) stay on the fast
+path and never wait for the split. The full design below is the phase B
 target; the lab started with the small reference version described under
 "First version: Model split lab", and step 2 adds the real GGUF split described
 under "Step 2: real Llama 3.2 1B split (built and measured)".
@@ -552,6 +558,45 @@ where generation had already started. After the checks, `Help run split AI
 models` was restored on the PC, and the PC store kept the split lab on and
 fixed port 51823. Phone app data was kept.
 
+### Normal chat uses the split (1.2.0)
+
+- `SplitLabService.answerChat(prompt)` sends the current user message to the
+  split run (`layerCut=8`, phone layers 0–7, PC layers 8–15) and returns a
+  `SplitChatOutcome`: split text, or a plain fallback line with a code.
+- `HomeTab._answer` calls it only after the fast-path branches in `_send`; a
+  successful split answer lands in the thread with the label `Answered by Phone
+  + PC`. On fallback, one plain `NexusSystemBubble` line (no underline) says why,
+  the cached phone split layers are released so the local model has the memory,
+  and the phone's local model answers.
+- Fallback lines: `PC is off or not reachable. Answering on the phone.`,
+  `The PC did not allow split AI models. Answering on the phone.`,
+  `The PC stopped answering. Answering on the phone.`, and the busy/missing
+  variants. Real prompt cap is 64 tokens; longer prompts fail split and fall
+  back.
+- The split guard test allows `SplitLabService` only in `HomeTab._answer` (and
+  the lab page/service); other brains and fast-path files stay split-free.
+
+Real phone checks on 1.2.0 (release APK `adb install -r`, data kept;
+Samsung A25 + Linux PC, same model file, fixed UDP port 51823):
+
+- Split chat with PC running: asked "What is the capital of France" in normal
+  chat; reply `The capital of France is Paris.` with label
+  `Answered by Phone + PC`; PC process CPU time rose by about 2.05 s during the
+  run, so the PC stage did real work.
+- PC off: asked "Why is the sky blue"; one plain line `PC is off or not
+  reachable. Answering on the phone.` appeared, then the phone's local model
+  answered ("Rayleigh scattering…") with no error bubble.
+- Fast path: "turn on the flashlight" and "turn off the flashlight" replied
+  `Flashlight on.` / `Flashlight off.` within 2 s with no split wait and no
+  fallback line.
+- Existing chats and data stayed after the update (`firstInstallTime`
+  2026-12-12 unchanged; older messages still visible).
+- One earlier 1.1.0-stage build showed the plain fallback line but then "Not
+  enough memory to run this model" because the cached phone split layers were
+  still loaded; 1.2.0 releases them before the local model.
+
+Evidence: `docs/evidence/model_split_chat_20261218/` (README there).
+
 ### Tests
 
 Focused split matrix (run from `nexus-fix`):
@@ -574,14 +619,26 @@ test/iroh_real_link_test.dart`): 19 tests passed. `flutter analyze`: 203
 issues, 0 errors, 8 warnings, all pre-existing in `lib/main_ui.dart` and
 `lib/ui/settings_tab.dart`; no warnings in changed files.
 
-Evidence: `docs/evidence/model_split_llama1b_20261218/` — see its README.
+For 1.2.0: full `flutter test --concurrency=2` ran 2409 passed, 27 skipped,
+1 unrelated flake (`test/pairing_recovery_test.dart` "the sheet stops showing
+a QR once its code is spent": its tap landed outside the root under load);
+that file passes alone (3/3). `flutter analyze --no-fatal-infos
+--no-fatal-warnings`: 203 issues, 0 errors, 8 warnings (all pre-existing in
+`lib/main_ui.dart` and `lib/ui/settings_tab.dart`). Real GGUF worker test with
+`NEXUS_SPLIT_MODEL_PATH=…/llama-3.2-1b-instruct-q4_k_m.gguf`: passed.
+
+Evidence: `docs/evidence/model_split_llama1b_20261218/` — see its README;
+normal chat on the phone: `docs/evidence/model_split_chat_20261218/`.
 
 ## Honest status
 
 - Phase A is implemented and testable on the phone and PC, unchanged.
 - The phase B lab is built and default off. It has the tiny reference model
   (tests and the reference button) and the real Llama 3.2 1B GGUF split
-  (`layerCut=8`, `totalLayers=16`); normal chat still never routes through it.
+  (`layerCut=8`, `totalLayers=16`). Since 1.2.0 normal chat uses the split when
+  the switch is on and the gates are met; otherwise chat stays on Phase A or the
+  phone's own model. Real phone checks of split chat, PC-off fallback and
+  fast-path commands passed (see "Normal chat uses the split (1.2.0)").
 - Real phone + PC measurements: 3 split runs on the Samsung A25 + Linux PC ran
   the fixed prompt to 8 tokens and the same answer. Median first token
   4069 ms, decode 5.0 tokens/s, overall 1.5 tokens/s, per-token RTT mean
@@ -591,8 +648,8 @@ Evidence: `docs/evidence/model_split_llama1b_20261218/` — see its README.
   on this Wi-Fi and hardware, so the gate keeps Phase A.
 - iroh runs direct-local only on both mesh and split ALPNs: relays and hosted
   discovery are disabled, and the Settings status sentence says so. The PC
-  fixed UDP port is 51823; the `10.66.167.0/24` and `10.1.3.0/24` rules were
-  added for the two phone networks used during testing.
+  fixed UDP port is 51823; the `10.66.167.0/24`, `10.1.3.0/24` and
+  `192.168.1.0/24` rules were added for the phone networks used during testing.
 - Real failure checks passed: PC stage off before the run, PC stage killed
   after the first token, and permission revoked mid-run each showed a plain
   sentence and reset the buttons with no hang. Still not measured: phone lock

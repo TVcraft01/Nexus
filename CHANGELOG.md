@@ -5,6 +5,20 @@ it was added during the file-fetch sprint, so the oldest entry below is that
 sprint and earlier work is not listed. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.2.0] — 2026-12-18
+
+### Added
+
+- **Normal chat can use the split model.** With the Model split lab switch on,
+  Llama 3.2 1B ready on the phone, a paired PC over direct iroh and “Help run
+  split AI models” allowed on the PC, a normal chat message is answered by the
+  split run: the phone runs layers 0–7 and the PC runs layers 8–15, and the
+  reply lands in the thread with “Answered by Phone + PC”. If the PC is off,
+  unreachable or refuses, one plain short line says why and the phone's own
+  model answers instead; the split layers are freed first so the local model
+  has the memory. Strict commands (flashlight, timers, music) stay on the fast
+  path and never wait for the split.
+
 ## [Unreleased]
 
 ### Security

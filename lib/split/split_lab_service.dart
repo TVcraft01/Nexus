@@ -66,6 +66,88 @@ class RealRunReport {
         );
 }
 
+/// Max new tokens for a normal chat answer through the split. The lab keeps
+/// 32 for its fixed prompt; chat gets 48 so an answer can reach a short
+/// sentence while staying inside the protocol cap.
+const int kRealChatMaxTokens = 48;
+
+/// One plain short line for normal chat when the split cannot answer and the
+/// phone's own model answers instead. No codes, no jargon.
+const String kSplitChatFallbackPcUnreachable =
+    'PC is off or not reachable. Answering on the phone.';
+const String kSplitChatFallbackPermission =
+    'The PC has not allowed split answers. Answering on the phone.';
+const String kSplitChatFallbackPermissionLost =
+    'The PC stopped allowing split answers. Answering on the phone.';
+const String kSplitChatFallbackStopped =
+    'The PC stopped mid-answer. Answering on the phone.';
+const String kSplitChatFallbackModel =
+    'The PC does not have the same split model. Answering on the phone.';
+const String kSplitChatFallbackBusy =
+    'A split answer is already running. Answering on the phone.';
+const String kSplitChatFallbackGeneric =
+    'The split could not run. Answering on the phone.';
+
+/// Maps a split failure to the one short plain line normal chat shows before
+/// the phone's local model answers.
+String splitChatFallbackLine(String? code, {int tokensBeforeFailure = 0}) {
+  switch (code) {
+    case SplitErrorCode.noDirectRoute:
+    case SplitErrorCode.unpaired:
+    case SplitErrorCode.disconnected:
+    case SplitErrorCode.timeout:
+      return tokensBeforeFailure > 0
+          ? kSplitChatFallbackStopped
+          : kSplitChatFallbackPcUnreachable;
+    case SplitErrorCode.permissionRequired:
+      return kSplitChatFallbackPermission;
+    case SplitErrorCode.permissionRevoked:
+      return kSplitChatFallbackPermissionLost;
+    case SplitErrorCode.modelMismatch:
+    case SplitErrorCode.tokenizerMismatch:
+    case SplitErrorCode.layerCutMismatch:
+    case SplitErrorCode.tensorMismatch:
+    case SplitErrorCode.modelMissing:
+      return kSplitChatFallbackModel;
+    case SplitErrorCode.sessionBusy:
+      return kSplitChatFallbackBusy;
+    default:
+      return kSplitChatFallbackGeneric;
+  }
+}
+
+/// Outcome of one normal-chat attempt through the split pipeline.
+class SplitChatOutcome {
+  const SplitChatOutcome.notApplicable()
+    : usedSplit = false,
+      text = null,
+      fallbackLine = null,
+      code = null;
+
+  const SplitChatOutcome.split(String this.text)
+    : usedSplit = true,
+      fallbackLine = null,
+      code = null;
+
+  const SplitChatOutcome.fallback(String this.fallbackLine, {this.code})
+    : usedSplit = false,
+      text = null;
+
+  /// True when the split run produced the reply.
+  final bool usedSplit;
+
+  /// The split reply, when [usedSplit] is true.
+  final String? text;
+
+  /// The one plain line to show before the local model answers.
+  final String? fallbackLine;
+
+  /// The split failure code, or null on success/not applicable.
+  final String? code;
+
+  bool get applicable => usedSplit || fallbackLine != null;
+}
+
 /// Outcome of running the same Llama 3.2 1B model on the PC alone.
 class RealBaselineResult {
   const RealBaselineResult({
@@ -643,10 +725,106 @@ class SplitLabService extends ChangeNotifier {
     }
   }
 
+  /// Answers a normal chat message through the split pipeline when the lab is
+  /// on and this phone has the Llama 3.2 1B split model: the phone runs layers
+  /// 0-7 and the paired PC runs layers 8-15.
+  ///
+  /// Returns [SplitChatOutcome.notApplicable] when the lab is off or this phone
+  /// has no split model, so normal chat is unchanged. Otherwise returns the
+  /// split answer, or a short plain fallback line for the phone's local model
+  /// when the PC is off, unreachable or refuses.
+  Future<SplitChatOutcome> answerChat(String prompt) async {
+    if (!enabled) return const SplitChatOutcome.notApplicable();
+    if (await _realModelPath() == null) {
+      return const SplitChatOutcome.notApplicable();
+    }
+    if (busy || realBusy) {
+      return const SplitChatOutcome.fallback(
+        kSplitChatFallbackBusy,
+        code: SplitErrorCode.sessionBusy,
+      );
+    }
+    final PairedDevice? peer = _chatStagePeer();
+    if (peer == null) {
+      await _releasePhonePrefix();
+      return const SplitChatOutcome.fallback(
+        kSplitChatFallbackPcUnreachable,
+        code: SplitErrorCode.noDirectRoute,
+      );
+    }
+    final RealRunReport report = await runRealOnPeer(
+      peer.id,
+      prompt: prompt,
+      maxTokens: kRealChatMaxTokens,
+    );
+    if (report.ok) {
+      final String text = (report.answer ?? '').trim();
+      if (text.isNotEmpty) return SplitChatOutcome.split(text);
+    }
+    // The phone model answers next: free the split layers now so the local
+    // model has the memory it needs on the same phone.
+    await _releasePhonePrefix();
+    final String? code = report.ok ? null : report.result.errorCode;
+    return SplitChatOutcome.fallback(
+      splitChatFallbackLine(
+        code,
+        tokensBeforeFailure: report.result.tokensBeforeFailure,
+      ),
+      code: code,
+    );
+  }
+
+  /// Frees the cached phone layer range so the local model can load after a
+  /// split fallback. The next split chat loads it again.
+  Future<void> _releasePhonePrefix() async {
+    final SplitPrefixCompute? prefix = _realPrefix;
+    _realPrefix = null;
+    if (prefix == null) return;
+    try {
+      await prefix.dispose();
+    } catch (_) {}
+  }
+
+  /// The paired computer normal chat asks to run layers 8-15. Prefers a
+  /// desktop that already allows “Help run split AI models” and has a direct
+  /// iroh ticket; falls back to any paired desktop with a ticket.
+  PairedDevice? _chatStagePeer() {
+    PairedDevice? withTicket;
+    PairedDevice? anyDesktop;
+    for (final PairedDevice peer in mesh.pairedDevices) {
+      if (peer.id == mesh.identity.id) continue;
+      if (!_looksLikeChatComputer(peer)) continue;
+      anyDesktop ??= peer;
+      if (peer.irohTicket.isEmpty) continue;
+      if (mesh.peerGrants(peer.id).contains(NexusPermission.runSplitModels)) {
+        return peer;
+      }
+      withTicket ??= peer;
+    }
+    return withTicket ?? anyDesktop;
+  }
+
+  static bool _looksLikeChatComputer(PairedDevice peer) {
+    final String platform = peer.platform.toLowerCase();
+    if (platform == 'linux' ||
+        platform == 'macos' ||
+        platform == 'windows' ||
+        platform == 'desktop') {
+      return true;
+    }
+    final String where = peer.name.toLowerCase();
+    return where.contains('pc') ||
+        where.contains('desktop') ||
+        where.contains('mac') ||
+        where.contains('linux') ||
+        where.contains('windows');
+  }
+
   /// Runs the real Llama 3.2 1B split with [peerId] over the direct iroh link.
   Future<RealRunReport> runRealOnPeer(
     String peerId, {
     String prompt = kRealDefaultPrompt,
+    int maxTokens = kRealMaxTokens,
   }) async {
     if (realBusy) {
       return _realFailure(SplitErrorCode.sessionBusy);
@@ -718,7 +896,7 @@ class SplitLabService extends ChangeNotifier {
       final SplitCoordinator coordinator = SplitCoordinator.model(
         messenger: messenger,
         prefix: prefix,
-        maxTokens: kRealMaxTokens,
+        maxTokens: maxTokens,
         deadlines: const SplitDeadlines.real(),
         metrics: realMetrics,
         onProgress: (String phase, int tokens) {

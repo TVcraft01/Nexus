@@ -18,6 +18,7 @@ class HomeTab extends StatefulWidget {
     this.cramped = false,
     this.onOpenSettings,
     this.mesh,
+    this.splitLab,
   });
 
   /// True when the window has no room for chrome beside an open keyboard.
@@ -55,6 +56,11 @@ class HomeTab extends StatefulWidget {
   /// The mesh this app runs with, so reminders can be stored and shared. Null
   /// in a widget test that pumps this tab on its own.
   final MeshService? mesh;
+
+  /// The opt-in Model split lab, when the app has one. Normal chat asks it for
+  /// the split answer only from [_answer]; the fast path never reaches it.
+  /// Null in a widget test that pumps this tab on its own.
+  final SplitLabService? splitLab;
 
   /// Test seam for the silent launch check. The app never sets it; a widget
   /// test supplies a canned release instead of reaching GitHub.
@@ -2005,9 +2011,42 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // The paired device that answered, when the reply came over the mesh.
     // Null for a local answer; set by the router before it yields the text.
     String? sourceLabel;
+    // Normal chat through the split pipeline when the opt-in Model split lab is
+    // on. The fast path already returned above, so strict commands (flashlight,
+    // timers, music) never reach this point and never wait for the PC. When the
+    // PC is off, unreachable or refuses, one plain short line says why and the
+    // phone's own model answers below.
+    bool splitAnswered = false;
+    final SplitLabService? splitLab = widget.splitLab;
+    if (splitLab != null) {
+      final SplitChatOutcome split = await splitLab.answerChat(prompt);
+      if (!mounted || index >= _thread.length) return;
+      if (!shown && !_thread[index].thinking) return;
+      if (split.usedSplit) {
+        buffer.write(split.text ?? '');
+        shown = true;
+        sourceLabel = 'Phone + PC';
+        splitAnswered = true;
+      } else if (split.fallbackLine != null) {
+        final LocalAiService current = LocalAiService.current;
+        final bool localReady = current is LocalModelPresence
+            ? await (current as LocalModelPresence).isModelPresent()
+            : false;
+        if (localReady && mounted && index < _thread.length) {
+          setState(() {
+            _thread.insert(
+              index,
+              NexusMockMessage(split.fallbackLine!, system: true),
+            );
+          });
+          index++;
+          _persistThread();
+        }
+      }
+    }
     // Two attempts at most: a model that does not fit is retried once on the
     // smaller one the user has, and a guard that fires again is the answer.
-    for (int attempt = 0; ; attempt++) {
+    for (int attempt = 0; !splitAnswered; attempt++) {
       sourceLabel = null;
       try {
         final LocalAiService brain = LocalAiService.current;

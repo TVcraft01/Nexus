@@ -378,6 +378,7 @@ class _FakeRealPrefix implements SplitPrefixCompute {
   int tokenizeCalls = 0;
   int hiddenPromptCalls = 0;
   int hiddenTokenCalls = 0;
+  int disposeCalls = 0;
 
   @override
   String get modelHash => kRealModelHash;
@@ -432,7 +433,9 @@ class _FakeRealPrefix implements SplitPrefixCompute {
   Future<String> detokenize(List<int> tokens) async => 'The capital is Paris.';
 
   @override
-  Future<void> dispose() async {}
+  Future<void> dispose() async {
+    disposeCalls++;
+  }
 }
 
 class _FakeRealSuffix implements SplitSuffixCompute {
@@ -1028,5 +1031,209 @@ void main() {
     } finally {
       await labs.close();
     }
+  });
+
+  group('normal chat split', () {
+    test('lab off: chat is untouched (not applicable)', () async {
+      final _Labs labs = await _buildLabs(
+        enabled: false,
+        realModelPathPhone: () async => '/fake/model.gguf',
+        realModelPathPc: () async => '/fake/model.gguf',
+        freeMemory: () async => 8 * 1024 * 1024 * 1024,
+        realPrefixFactory: _FakeRealPrefix.new,
+        realSuffixFactory: _FakeRealSuffix.new,
+      );
+      try {
+        final SplitChatOutcome out = await labs.labPhone.answerChat('hello');
+        expect(out.applicable, isFalse);
+        expect(out.usedSplit, isFalse);
+        expect(labs.net.dials, 0);
+      } finally {
+        await labs.close();
+      }
+    });
+
+    test('phone has no split model: chat is untouched (not applicable)',
+        () async {
+      final _Labs labs = await _buildLabs(
+        realModelPathPhone: () async => null,
+        realModelPathPc: () async => '/fake/model.gguf',
+        freeMemory: () async => 8 * 1024 * 1024 * 1024,
+        realPrefixFactory: _FakeRealPrefix.new,
+        realSuffixFactory: _FakeRealSuffix.new,
+      );
+      try {
+        final SplitChatOutcome out = await labs.labPhone.answerChat('hello');
+        expect(out.applicable, isFalse);
+        expect(labs.net.dials, 0);
+      } finally {
+        await labs.close();
+      }
+    });
+
+    test('split answers a normal chat message with the PC stage', () async {
+      final _FakeRealPrefix prefix = _FakeRealPrefix();
+      final _FakeRealSuffix suffix = _FakeRealSuffix();
+      final _Labs labs = await _buildLabs(
+        realModelPathPhone: () async => '/fake/model.gguf',
+        realModelPathPc: () async => '/fake/model.gguf',
+        freeMemory: () async => 8 * 1024 * 1024 * 1024,
+        realPrefixFactory: () => prefix,
+        realSuffixFactory: () => suffix,
+      );
+      try {
+        final SplitChatOutcome out = await labs.labPhone.answerChat(
+          'What is the capital of France?',
+        );
+        expect(out.usedSplit, isTrue, reason: out.code);
+        expect(out.text, 'The capital is Paris.');
+        expect(out.fallbackLine, isNull);
+        expect(prefix.tokenizeCalls, 1);
+        expect(suffix.prefillCalls, 1);
+      } finally {
+        await labs.close();
+      }
+    });
+
+    test('PC off or no direct ticket: plain fallback line', () async {
+      final _Labs labs = await _buildLabs(
+        realModelPathPhone: () async => '/fake/model.gguf',
+        realModelPathPc: () async => '/fake/model.gguf',
+        freeMemory: () async => 8 * 1024 * 1024 * 1024,
+        realPrefixFactory: _FakeRealPrefix.new,
+        realSuffixFactory: _FakeRealSuffix.new,
+      );
+      try {
+        labs.storePhone.upsertPaired(<String, dynamic>{
+          'id': 'pc-1',
+          'name': 'PC',
+          'platform': 'linux',
+          'address': '127.0.0.1',
+          'addresses': <String>['127.0.0.1'],
+          'port': 0,
+          'pairingSecret': 'shared-secret',
+          'irohTicket': '',
+        });
+        labs.meshPhone.reloadPairedDevices();
+        final SplitChatOutcome out = await labs.labPhone.answerChat('hello');
+        expect(out.usedSplit, isFalse);
+        expect(out.code, SplitErrorCode.noDirectRoute);
+        expect(out.fallbackLine, kSplitChatFallbackPcUnreachable);
+      } finally {
+        await labs.close();
+      }
+    });
+
+    test('PC refuses the split permission: plain fallback line', () async {
+      final _Labs labs = await _buildLabs(
+        realModelPathPhone: () async => '/fake/model.gguf',
+        realModelPathPc: () async => '/fake/model.gguf',
+        freeMemory: () async => 8 * 1024 * 1024 * 1024,
+        realPrefixFactory: _FakeRealPrefix.new,
+        realSuffixFactory: _FakeRealSuffix.new,
+      );
+      try {
+        labs.storePc.revokePermission(
+          'phone-1',
+          NexusPermission.runSplitModels,
+        );
+        final SplitChatOutcome out = await labs.labPhone.answerChat('hello');
+        expect(out.usedSplit, isFalse);
+        expect(out.code, SplitErrorCode.permissionRequired);
+        expect(out.fallbackLine, kSplitChatFallbackPermission);
+      } finally {
+        await labs.close();
+      }
+    });
+
+    test('PC stops mid-answer: plain fallback line', () async {
+      final _Labs labs = await _buildLabs(
+        realModelPathPhone: () async => '/fake/model.gguf',
+        realModelPathPc: () async => '/fake/model.gguf',
+        freeMemory: () async => 8 * 1024 * 1024 * 1024,
+        realPrefixFactory: _FakeRealPrefix.new,
+        realSuffixFactory: () => _FakeRealSuffix(throwOnStep: true),
+      );
+      try {
+        final SplitChatOutcome out = await labs.labPhone.answerChat('hello');
+        expect(out.usedSplit, isFalse);
+        expect(out.code, SplitErrorCode.stageError);
+        expect(out.fallbackLine, kSplitChatFallbackGeneric);
+      } finally {
+        await labs.close();
+      }
+    });
+
+    test('fallback frees the phone split layers for the local model', () async {
+      final _FakeRealPrefix prefix = _FakeRealPrefix();
+      final _Labs labs = await _buildLabs(
+        realModelPathPhone: () async => '/fake/model.gguf',
+        realModelPathPc: () async => '/fake/model.gguf',
+        freeMemory: () async => 8 * 1024 * 1024 * 1024,
+        realPrefixFactory: () => prefix,
+        realSuffixFactory: _FakeRealSuffix.new,
+      );
+      try {
+        final SplitChatOutcome first = await labs.labPhone.answerChat('hi');
+        expect(first.usedSplit, isTrue);
+        expect(prefix.disposeCalls, 0);
+        labs.storePc.revokePermission(
+          'phone-1',
+          NexusPermission.runSplitModels,
+        );
+        final SplitChatOutcome second = await labs.labPhone.answerChat('hi');
+        expect(second.usedSplit, isFalse);
+        expect(second.fallbackLine, kSplitChatFallbackPermission);
+        expect(prefix.disposeCalls, 1);
+      } finally {
+        await labs.close();
+      }
+    });
+
+    test('every split failure has one short plain fallback line', () {
+      expect(
+        splitChatFallbackLine(SplitErrorCode.noDirectRoute),
+        kSplitChatFallbackPcUnreachable,
+      );
+      expect(
+        splitChatFallbackLine(
+          SplitErrorCode.timeout,
+          tokensBeforeFailure: 2,
+        ),
+        kSplitChatFallbackStopped,
+      );
+      expect(
+        splitChatFallbackLine(SplitErrorCode.permissionRequired),
+        kSplitChatFallbackPermission,
+      );
+      expect(
+        splitChatFallbackLine(SplitErrorCode.permissionRevoked),
+        kSplitChatFallbackPermissionLost,
+      );
+      expect(
+        splitChatFallbackLine(SplitErrorCode.modelMismatch),
+        kSplitChatFallbackModel,
+      );
+      expect(
+        splitChatFallbackLine(SplitErrorCode.sessionBusy),
+        kSplitChatFallbackBusy,
+      );
+      expect(
+        splitChatFallbackLine('anything else'),
+        kSplitChatFallbackGeneric,
+      );
+      for (final String line in <String>[
+        kSplitChatFallbackPcUnreachable,
+        kSplitChatFallbackPermission,
+        kSplitChatFallbackPermissionLost,
+        kSplitChatFallbackStopped,
+        kSplitChatFallbackModel,
+        kSplitChatFallbackBusy,
+        kSplitChatFallbackGeneric,
+      ]) {
+        expect(line.endsWith('Answering on the phone.'), isTrue, reason: line);
+        expect(line.contains('\n'), isFalse, reason: line);
+      }
+    });
   });
 }

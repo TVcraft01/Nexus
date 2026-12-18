@@ -2873,6 +2873,7 @@ class _NexusShellState extends State<NexusShell> {
           cramped: crampedByKeyboard,
           onOpenSettings: () => _select(_settingsIndex),
           mesh: widget.mesh,
+          splitLab: widget.services?.splitLab,
         ),
         // The index in this stack is the design: 0 is Home, 1 is Files, and
         // only the page whose index matches the selected tab does work on
