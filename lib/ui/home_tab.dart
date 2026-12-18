@@ -4500,11 +4500,17 @@ class _HomeHeader extends StatelessWidget {
           // The chip sits against the wordmark because it is what Nexus *is*
           // right now, not a control on the other side of the header. It keeps
           // its own intrinsic width and the speaker stays pinned right.
-          // Flexible, not fixed: at 360 px and 200 % text the chip's own
-          // label is wider than the header has left, and a Spacer after a
-          // fixed child is what overflowed by 158 px.
-          Flexible(child: _HiveChip(brain: brain)),
-          const Spacer(),
+          // Expanded, not Flexible beside a Spacer: the two shared the free
+          // width half and half, so "No model installed" cut to "No model
+          // inst…" on a 411 dp phone. Expanded with a left Align gives the chip
+          // the whole free width; at 360 px and 200 % text it still shrinks
+          // inside that width and ellipsizes instead of overflowing.
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: _HiveChip(brain: brain),
+            ),
+          ),
           const _SpeakRepliesButton(),
         ],
       ),
