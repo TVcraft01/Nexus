@@ -1,5 +1,6 @@
 import java.io.FileInputStream
 import java.util.Properties
+import org.gradle.api.tasks.Exec
 
 plugins {
     id("com.android.application")
@@ -40,7 +41,8 @@ val noReleaseKey =
 android {
     namespace = "dev.nexus.nexus"
     compileSdk = flutter.compileSdkVersion
-    ndkVersion = flutter.ndkVersion
+    // iroh_flutter builds its Rust crate with NDK 29 for 16 KB page alignment.
+    ndkVersion = "29.0.14206865"
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -96,6 +98,22 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+// Real Llama split helper: build it for Android when the jniLibs are missing.
+// The build script fetches the pinned llama.cpp commit and needs NDK 29.
+val nexusRepoRoot = rootProject.projectDir.parentFile
+val splitEngineJni = file("src/main/jniLibs")
+val buildSplitEngine = tasks.register<Exec>("buildSplitEngine") {
+    workingDir = nexusRepoRoot
+    commandLine("bash", "tool/build_split_engine.sh", "android")
+    onlyIf {
+        !File(splitEngineJni, "arm64-v8a/libnexus_split.so").exists() ||
+            !File(splitEngineJni, "x86_64/libnexus_split.so").exists()
+    }
+}
+tasks.named("preBuild") {
+    dependsOn(buildSplitEngine)
 }
 
 // The failure itself: raised at execution time, only when a release build is

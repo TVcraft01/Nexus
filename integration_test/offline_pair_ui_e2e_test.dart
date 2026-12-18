@@ -17,6 +17,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show Clipboard;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
+import 'package:nexus/core/device_permissions.dart';
 import 'package:nexus/core/identity.dart';
 import 'package:nexus/core/identity_seed_store.dart';
 import 'package:nexus/core/store.dart';
@@ -240,12 +241,26 @@ void main() {
         reason: 'the paired devices never proved each other on the network',
       );
 
-      // A real file, over the real socket, with the key the screens just made.
+      // Pairing is not consent: the phone starts with no permissions granted
+      // to the laptop. The file must be refused until its owner allows the
+      // laptop to read files on this device.
       final source = File('${tmp.path}/holiday.jpg');
       await source.writeAsBytes(
         List<int>.generate(64 * 1024 + 3, (i) => (i * 17) % 251),
       );
       final want = await _sha256Of(source);
+      final refused = await laptop.pushLocalFile(
+        laptop.pairedDevices.single,
+        source.path,
+        destinationPath: 'from-laptop/holiday.jpg',
+      );
+      expect(refused, isNull, reason: 'pairing alone must not allow files');
+      expect(laptop.lastFileError, contains('Not allowed yet'));
+
+      await phone.grantPermission('ui-laptop', NexusPermission.readFiles);
+
+      // Now the same file crosses the real socket, with the key the screens
+      // just made and the permission the phone owner just granted.
       final saved = await laptop.pushLocalFile(
         laptop.pairedDevices.single,
         source.path,

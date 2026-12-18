@@ -32,6 +32,13 @@ migrate_working_dir/
 .pub/
 /build/
 /coverage/
+# The iroh native build. `cargo build` in the plugin's crate writes here on
+# purpose: `iroh_quic`'s loader looks in `rust/target/debug/` first, so a local
+# build is found without a toolchain install. 1.5 GB of output, never source.
+/rust/target/
+# The pictures the phone tests take (`tool/iphone_ui_tests.sh`). Output, not
+# source: they are the proof of one run on one phone, not something to commit.
+/screenshots/
 
 # Symbolication related
 app.*.symbols
@@ -45,8 +52,14 @@ app.*.map.json
 /android/app/release
 
 # Widget Preview related
-.widget_preview/
-.freebuff/
+.widget_preview/.freebuff/
+
+# Real split helper build inputs and outputs: source is fetched at the pinned
+# commit by tool/fetch_split_engine.sh, and the Android libraries are built by
+# tool/build_split_engine.sh (hooked into Gradle).
+/native/split_engine/third_party/
+/android/app/src/main/jniLibs/
+
 
 # Signing key and secrets — never in the repo. The Android signing key is the
 # one file that decides whether Android installs an APK as Nexus; with it and

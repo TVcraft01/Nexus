@@ -746,15 +746,13 @@ void main() {
         );
 
         expect(status.source, AiSource.onDevice);
-        // The label names the engine *and* the model: "(Loaded)" on its own
-        // told the user nothing about which weights were answering.
-        expect(status.label, startsWith('On-Device AI: '));
-        expect(status.label, endsWith(' (Loaded)'));
+        // The label names the model and says it is ready.
+        expect(status.label, endsWith(' — ready'));
         expect(status.model, isNotEmpty);
       },
     );
 
-    test('no model and no PC is No AI available', () async {
+    test('no model and no PC is No model installed', () async {
       final device = _device();
 
       final status = await AiStatus.detect(
@@ -768,10 +766,10 @@ void main() {
 
       expect(status.source, AiSource.none);
       // One sentence, and it ends with the thing the user can do about it.
-      expect(status.label, 'No AI: Download a model in Settings.');
+      expect(status.label, 'No model installed');
     });
 
-    test('no model, but the PC answers: PC (Ollama)', () async {
+    test('no model, but the PC answers: PC (Ollama) — ready', () async {
       final device = _device();
 
       final status = await AiStatus.detect(
@@ -786,7 +784,7 @@ void main() {
       );
 
       expect(status.source, AiSource.pc);
-      expect(status.label, 'PC (Ollama)');
+      expect(status.label, 'PC (Ollama) — ready');
     });
   });
 }

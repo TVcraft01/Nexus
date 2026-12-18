@@ -58,12 +58,18 @@ NexusThoughtSplit splitNexusThought(String text, {bool finished = true}) {
   if (start < 0) {
     final RegExpMatch? label = _reasoningLabel.firstMatch(text);
     if (label != null) {
-      return _splitLabelledReasoning(text, label, finished: finished);
+      return _sanitizeThoughtSplit(
+        _splitLabelledReasoning(text, label, finished: finished),
+        finished: finished,
+      );
     }
-    return NexusThoughtSplit(
-      answer: _withoutPartialTag(text, open),
-      reasoning: '',
-      thinking: false,
+    return _sanitizeThoughtSplit(
+      NexusThoughtSplit(
+        answer: _withoutPartialTag(text, open),
+        reasoning: '',
+        thinking: false,
+      ),
+      finished: finished,
     );
   }
   final int end = text.indexOf(close, start + open.length);
@@ -73,11 +79,122 @@ NexusThoughtSplit splitNexusThought(String text, {bool finished = true}) {
   final String answer = end < 0
       ? text.substring(0, start)
       : '${text.substring(0, start)}${text.substring(end + close.length)}';
-  return NexusThoughtSplit(
-    answer: answer.trim(),
-    reasoning: reasoning.trim(),
-    thinking: end < 0,
+  return _sanitizeThoughtSplit(
+    NexusThoughtSplit(
+      answer: answer.trim(),
+      reasoning: reasoning.trim(),
+      thinking: end < 0,
+    ),
+    finished: finished,
   );
+}
+
+/// Removes control tags from both halves of a split and drops a reasoning
+/// block that held nothing but tags.
+NexusThoughtSplit _sanitizeThoughtSplit(
+  NexusThoughtSplit split, {
+  required bool finished,
+}) {
+  final String answer = stripControlTags(
+    split.answer,
+    streaming: !finished,
+  );
+  final String reasoning = stripControlTags(
+    split.reasoning,
+    streaming: !finished,
+  ).trim();
+  return NexusThoughtSplit(
+    answer: finished ? answer.trim() : answer,
+    reasoning: reasoning,
+    thinking: split.thinking,
+  );
+}
+
+/// The control tags a model may emit around its working-out, its files or its
+/// whole answer. They are instructions to the app, never words for the user.
+const List<String> _controlTagNames = <String>[
+  'thought',
+  'thinking',
+  'reasoning',
+  'response',
+  'artifact',
+  'answer',
+  'final',
+  'analysis',
+  'tool',
+  'tool_call',
+  'function_call',
+];
+
+/// A tag on a line of its own, with the line ending it leaves behind.
+final RegExp _controlTagLine = RegExp(
+  r'^[ \t]*<\s*/?\s*(?:thought|thinking|reasoning|response|artifact|answer|'
+  r'final|analysis|tool_call|tool|function_call)\b[^<>]*>[ \t]*'
+  r'(?:\r?\n|$)',
+  caseSensitive: false,
+  multiLine: true,
+);
+
+/// A control tag anywhere in a sentence.
+final RegExp _controlTag = RegExp(
+  r'<\s*/?\s*(?:thought|thinking|reasoning|response|artifact|answer|final|'
+  r'analysis|tool_call|tool|function_call)\b[^<>]*>',
+  caseSensitive: false,
+);
+
+final RegExp _completeArtifactBlock = RegExp(
+  r'<artifact\b[^>]*>[\s\S]*?</artifact>',
+  caseSensitive: false,
+);
+
+/// [text] with every control tag removed and blank lines tidied.
+///
+/// A complete `<artifact …>…</artifact>` block is kept whole: it is a real
+/// file the artifact splitter turns into a card. Stray closing tags, empty
+/// thought tags and <response>-style wrappers are removed everywhere — in a
+/// local answer and in a remote one, because both pass through here.
+///
+/// [streaming] also hides a trailing fragment of a control tag (`<thou`, for
+/// example) that the model has not finished writing yet.
+String stripControlTags(String text, {bool streaming = false}) {
+  if (text.isEmpty || !text.contains('<')) return text;
+  final StringBuffer out = StringBuffer();
+  int cursor = 0;
+  for (final RegExpMatch match in _completeArtifactBlock.allMatches(text)) {
+    out.write(_stripTagsOnly(text.substring(cursor, match.start), streaming));
+    out.write(match.group(0));
+    cursor = match.end;
+  }
+  out.write(_stripTagsOnly(text.substring(cursor), streaming));
+  return out.toString();
+}
+
+String _stripTagsOnly(String text, bool streaming) {
+  if (text.isEmpty) return text;
+  var out = text.replaceAll(_controlTagLine, '');
+  out = out.replaceAll(_controlTag, '');
+  if (streaming) out = _withoutPartialControlTag(out);
+  return out
+      .replaceAll(RegExp(r'[ \t]+\n'), '\n')
+      .replaceAll(RegExp(r'\n{3,}'), '\n\n');
+}
+
+/// Drops a trailing fragment of a control tag while the stream is arriving.
+String _withoutPartialControlTag(String text) {
+  final int lt = text.lastIndexOf('<');
+  if (lt < 0) return text;
+  final String tail = text.substring(lt);
+  if (tail.contains('>')) return text;
+  final String name = tail
+      .replaceFirst(RegExp(r'^</?\s*'), '')
+      .toLowerCase();
+  if (name.isEmpty) return text.substring(0, lt).trimRight();
+  for (final String tag in _controlTagNames) {
+    if (tag.startsWith(name) || name.startsWith(tag)) {
+      return text.substring(0, lt).trimRight();
+    }
+  }
+  return text;
 }
 
 /// The labels a small model writes when it forgets the tags. Anchored to a line

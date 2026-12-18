@@ -110,6 +110,21 @@ foreach(bundled_library ${PLUGIN_BUNDLED_LIBRARIES})
     COMPONENT Runtime)
 endforeach(bundled_library)
 
+# Real Llama split helper: build it if missing, then bundle it in lib/.
+set(NEXUS_SPLIT_LIB "${CMAKE_CURRENT_SOURCE_DIR}/../build/split_engine_linux/libnexus_split.so")
+if(NOT EXISTS "${NEXUS_SPLIT_LIB}")
+  execute_process(
+    COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/../tool/build_split_engine.sh" linux
+    RESULT_VARIABLE NEXUS_SPLIT_BUILD_RESULT
+  )
+  if(NOT NEXUS_SPLIT_BUILD_RESULT EQUAL 0)
+    message(FATAL_ERROR "Could not build native/split_engine; run tool/build_split_engine.sh linux")
+  endif()
+endif()
+install(FILES "${NEXUS_SPLIT_LIB}"
+  DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+  COMPONENT Runtime)
+
 # Copy the native assets provided by the build.dart from all packages.
 set(NATIVE_ASSETS_DIR "${PROJECT_BUILD_DIR}native_assets/linux/")
 install(DIRECTORY "${NATIVE_ASSETS_DIR}"

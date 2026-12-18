@@ -116,6 +116,16 @@ class NexusStore {
 
   set clipboardSync(bool value) => _settings()['clipboardSync'] = value;
 
+  /// Whether normal chats are shared with paired devices. On by default, but
+  /// each device must also grant the "Sync chats" permission; local-only and
+  /// incognito chats are never shared whichever way this is set.
+  bool get chatSyncEnabled =>
+      ((_data['settings'] as Map<String, dynamic>?)?['chatSyncEnabled']
+          as bool?) ??
+      true;
+
+  set chatSyncEnabled(bool value) => _settings()['chatSyncEnabled'] = value;
+
   bool get broadcastDiscovery =>
       ((_data['settings'] as Map<String, dynamic>?)?['broadcastDiscovery']
           as bool?) ??
@@ -123,6 +133,46 @@ class NexusStore {
 
   set broadcastDiscovery(bool value) =>
       _settings()['broadcastDiscovery'] = value;
+
+  /// Whether paired devices may reach this one from another network over the
+  /// peer-to-peer link (see lib/mesh/iroh_link.dart). ON on a fresh install:
+  /// the switch exists for the person who does not want it, and the link still
+  /// tries a direct connection before any relay. Off means the endpoint is not
+  /// even bound, so no iroh code path runs. A stored value always wins.
+  bool get irohReach =>
+      ((_data['settings'] as Map<String, dynamic>?)?['irohReach'] as bool?) ??
+      true;
+
+  set irohReach(bool value) => _settings()['irohReach'] = value;
+
+  /// The fixed local UDP port this PC's iroh endpoint publishes and forwards
+  /// on, chosen once on first start and kept so a firewall rule stays valid
+  /// and the ticket is stable across restarts. 0 means not chosen.
+  int get irohFixedPort =>
+      ((_data['settings'] as Map<String, dynamic>?)?['irohFixedPort'] as num?)
+          ?.toInt() ??
+      0;
+
+  set irohFixedPort(int value) => _settings()['irohFixedPort'] = value;
+
+  /// Whether the Model split lab is on. OFF on a fresh install: the lab is an
+  /// opt-in experiment and normal chat never routes through it.
+  bool get splitLabEnabled =>
+      ((_data['settings'] as Map<String, dynamic>?)?['splitLabEnabled']
+          as bool?) ??
+      false;
+
+  set splitLabEnabled(bool value) => _settings()['splitLabEnabled'] = value;
+
+  /// The last local gate verdict from the split lab, as JSON. Empty until a
+  /// lab run has recorded one. Nothing in normal chat reads it.
+  String get splitLabLastGate =>
+      ((_data['settings'] as Map<String, dynamic>?)?['splitLabLastGate']
+          as String?) ??
+      '';
+
+  set splitLabLastGate(String value) =>
+      _settings()['splitLabLastGate'] = value;
 
   /// Whether this device may pair with new devices. OFF on a fresh install:
   /// pairing is explicit and user-controlled — showing a QR / typing a code

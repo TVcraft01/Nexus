@@ -37,6 +37,7 @@ import '../core/watchdog_latch.dart';
 import 'connection_supervisor.dart';
 import 'connectivity_monitor.dart';
 import 'discovery.dart';
+import 'iroh_link.dart';
 import 'mesh_transport.dart';
 import 'serial_bridge.dart';
 import 'tcp_discovery.dart';
@@ -51,6 +52,7 @@ part 'mesh_relay.dart';
 part 'mesh_sync.dart';
 part 'mesh_files.dart';
 part 'mesh_permissions.dart';
+part 'mesh_chat_sync.dart';
 
 /// A device that has been paired with us. "Paired" means we share a secret
 /// (the pairing code) and can talk to each other encrypted.
@@ -88,6 +90,11 @@ class PairedDevice {
   bool capabilitiesAnnounced;
   bool announcedCapsVerified;
 
+  /// The peer's anywhere ticket (see `iroh_link.dart`), learned when the two
+  /// devices paired. Empty for a peer paired by a build without the link; the
+  /// LAN path is then the only one, which is exactly what that row knows.
+  String irohTicket;
+
   PairedDevice({
     required this.id,
     required this.name,
@@ -102,6 +109,7 @@ class PairedDevice {
     Set<String>? announcedCaps,
     this.capabilitiesAnnounced = false,
     this.announcedCapsVerified = false,
+    this.irohTicket = '',
   }) : addresses = addresses ?? [address],
        announcedCaps = announcedCaps ?? <String>{};
 
@@ -119,6 +127,7 @@ class PairedDevice {
     'announcedCaps': announcedCaps.toList()..sort(),
     'capabilitiesAnnounced': capabilitiesAnnounced,
     'announcedCapsVerified': announcedCapsVerified,
+    if (irohTicket.isNotEmpty) 'irohTicket': irohTicket,
   };
 
   factory PairedDevice.fromJson(Map<String, dynamic> json) => PairedDevice(
@@ -145,6 +154,9 @@ class PairedDevice {
         <String>{},
     capabilitiesAnnounced: json['capabilitiesAnnounced'] == true,
     announcedCapsVerified: json['announcedCapsVerified'] == true,
+    irohTicket: json['irohTicket'] is String
+        ? json['irohTicket'] as String
+        : '',
   );
 }
 
@@ -424,6 +436,13 @@ abstract class _MeshBase extends ChangeNotifier
   final Duration nearbyWindow;
 
   final Map<String, PairedDevice> _paired = {};
+
+  /// Chat sync hooks, installed by the app's [ChatSyncBridge]. Null on a mesh
+  /// with no chat log attached (tests and background-only starts); the mesh
+  /// still answers presence, it just has nothing to share.
+  Map<String, dynamic> Function()? chatSyncSnapshot;
+  FutureOr<void> Function(String from, Map<String, dynamic> state)?
+  onChatSyncReceived;
   final Map<String, DiscoveredDevice> _nearby = {};
   final Map<String, DateTime> _verified = {}; // TCP-verified, by device id
   final Map<String, DateTime> _lastSeen = {}; // any hello/ping, by device id
@@ -630,6 +649,14 @@ abstract class _MeshBase extends ChangeNotifier
   /// Also advertised in ping/pong, so peers can find who to escalate to.
   LocalBrain? brain;
 
+  /// The anywhere link (iroh), when this build has one. Null on a build with
+  /// no peer-to-peer transport, which is the same as the user's switch being
+  /// off: every path in [_outboundSocket] below stays exactly as it was.
+  ///
+  /// It is the last route tried, never the first — the LAN path above it is
+  /// the fast one at home, and only a failed LAN dial makes iroh dial at all.
+  IrohLink? irohLink;
+
   /// deviceId → whether it advertises a local brain of its own.
   final Map<String, bool> _peerHasBrain = {};
 
@@ -794,6 +821,11 @@ abstract class _MeshBase extends ChangeNotifier
   }
 
   List<PairedDevice> get pairedDevices => _paired.values.toList();
+
+  /// Re-reads the paired rows from the store. Used after a caller writes a
+  /// pairing record directly (the headless Model split lab does this between
+  /// its two processes).
+  void reloadPairedDevices() => _loadPaired();
 
   /// Probed local and static platform capabilities for a device snapshot.
   @visibleForTesting
@@ -1093,6 +1125,32 @@ abstract class _MeshBase extends ChangeNotifier
     return _reachability[id] ?? PeerReach.unreachable;
   }
 
+  /// The one sentence a screen shows when [id] cannot be reached by any path
+  /// this build has: no LAN route and no working anywhere link.
+  ///
+  /// Null while a route exists or is still being tried — a row that said "no
+  /// route" during a reconnect would be a spinner with words. Two different
+  /// truths are said here, because the fix differs: the link is off or broken,
+  /// or the link is fine but this peer has no ticket to dial.
+  String? noRouteSentenceFor(String id) {
+    if (isOnline(id) || isVisible(id)) return null;
+    final PairedDevice? peer = _paired[id];
+    final IrohLink? link = irohLink;
+    if (peer == null) return null;
+    if (link != null &&
+        link.enabled &&
+        (link.status == IrohStatus.starting || link.status == IrohStatus.ready)) {
+      if (link.status == IrohStatus.starting) return null;
+      if (peer.irohTicket.isNotEmpty) return null;
+      return '${peer.name} is not on this network. This device can reach it '
+          'from anywhere once it has the other device’s ticket — pair it again '
+          'on the same Wi-Fi, or paste its ticket in Add device.';
+    }
+    return '${peer.name} is not on this network, and the anywhere link is off '
+        'on this device. Turn on “Reach this device from anywhere (iroh)” on '
+        'both devices to reach it on mobile data or from another Wi-Fi.';
+  }
+
   /// Plain text for Settings: the UDP flag, then one line per paired device.
   /// Nothing here is a guess — each word comes from the pass that proved it.
   String get discoveryStatusLine {
@@ -1225,6 +1283,8 @@ abstract class _MeshBase extends ChangeNotifier
                 'appVersion': appVersion,
                 'port': store.port,
                 'ips': own,
+                'iroh': irohLink?.ticket ?? '',
+                'chatSync': store.chatSyncEnabled,
               },
               id: _newId(),
               ts: DateTime.now().millisecondsSinceEpoch,
@@ -1535,6 +1595,23 @@ abstract class _MeshBase extends ChangeNotifier
         }
       }
     }
+    // No LAN address answered. This is the case the anywhere link exists for:
+    // two home routers, mobile data, a PC behind CGNAT. A probe (cache false)
+    // never takes this road — it is a sweep of local hosts, and a dial over
+    // the internet is not a fact about the local network.
+    if (cache) {
+      final IrohLink? link = irohLink;
+      if (link != null) {
+        final Socket? socket = await link.linkTo(peer.id, peer.irohTicket);
+        if (socket != null) {
+          _outbound[peer.id] = socket;
+          _inboundPeer[socket] =
+              peer.id; // so replies on this socket are attributed
+          _onClientSocket(socket);
+          return socket;
+        }
+      }
+    }
     return null;
   }
 
@@ -1654,6 +1731,21 @@ abstract class _MeshBase extends ChangeNotifier
     final now = DateTime.now();
     _lastSeen[id] = now;
     if (verified) _verified[id] = now;
+  }
+
+  /// Keeps a paired peer's direct ticket current. Only a proven presence
+  /// frame may change it, because the ticket says where to dial; a stranger
+  /// must not be able to point it at another host. The ticket is public.
+  Future<void> _notePeerIrohTicket(String id, Object? raw) async {
+    if (raw is! String) return;
+    final String value = raw.trim();
+    if (value.isEmpty || !value.startsWith('${IrohTicket.scheme}?t=')) return;
+    final PairedDevice? peer = _paired[id];
+    if (peer == null || peer.irohTicket == value) return;
+    peer.irohTicket = value;
+    store.upsertPaired(peer.toJson());
+    await store.save();
+    notifyListeners();
   }
 
   Future<void> _learnAddress(
@@ -1841,9 +1933,11 @@ abstract class _MeshBase extends ChangeNotifier
             'appVersion': appVersion,
             'port': store.port,
             'ips': await _myIps(),
+            'iroh': irohLink?.ticket ?? '',
             'serial': _serialAnnouncement(),
             NexusMessage.caps: await _capabilityAnnouncement(),
             'brain': brain != null,
+            'chatSync': store.chatSyncEnabled,
             if (_tailscale != null)
               'tailscale': {
                 'online': _tailscale!.online,
@@ -2102,6 +2196,7 @@ abstract class _MeshBase extends ChangeNotifier
 
   Future<void> stop() async {
     _started = false;
+    _resetChatSyncState();
     // The listener goes first: on engine detach the isolate may not live
     // long enough to finish the whole teardown below, and the socket is the
     // one resource a recreated engine in this process cannot reclaim. (Close
@@ -2180,6 +2275,15 @@ abstract class _MeshBase extends ChangeNotifier
   void _clearPermissionState(String peerId);
   String _notAllowedYet(NexusPermission permission);
 
+  /// Chat sync. Implemented by [_MeshChatSync]; the relay hands it an
+  /// encrypted frame and presence tells it whether the peer allows sync.
+  Future<void> _handleChatSync(NexusMessage msg);
+  void _notePeerChatSync(String peerId, bool enabled);
+  void _maybeSyncChats(String peerId);
+  void _clearChatSyncState(String peerId);
+  void _forgetChatSyncPeer(String peerId);
+  void _resetChatSyncState();
+
   /// Adopts knowledge a paired device shared (taught phrase, fact, reminder,
   /// default answer, profile rename). Implemented by [_MeshSync]; the relay
   /// only decides that the frame was authenticated and addressed here.
@@ -2223,9 +2327,21 @@ class MeshService extends _MeshBase
         _MeshSync,
         _MeshFiles,
         _MeshPermissions,
+        _MeshChatSync,
         _MeshOffline {
   /// The canonical mesh port.
   static const int defaultPort = 51820;
+
+  /// Attaches the anywhere link (see lib/mesh/iroh_link.dart).
+  ///
+  /// Inbound connections it accepts are handed to the same frame path as a LAN
+  /// socket, and a dial that found no LAN route falls through to
+  /// [IrohLink.linkTo] — so pairing, presence, the brain handoff and the file
+  /// fetch all cross it without knowing it exists.
+  void attachIroh(IrohLink link) {
+    irohLink = link;
+    link.onInbound = _onClientSocket;
+  }
 
   /// The ports to try, in order, when dialling one address of a peer: the
   /// canonical mesh port first, then the peer's announced (stored) port.

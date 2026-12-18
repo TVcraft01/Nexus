@@ -9,6 +9,7 @@
 // that order, so this is the same decision reported rather than made.
 library;
 
+import 'model_gallery_state.dart' show kNoModelInstalledLabel;
 import 'on_device_model.dart';
 import 'ollama_service.dart';
 
@@ -43,10 +44,9 @@ class AiStatus {
   /// would let them judge an answer (a 0.5B model, not a frontier one) was the
   /// one fact the row withheld.
   String get label => switch (source) {
-    AiSource.onDevice =>
-      'On-Device AI: ${model ?? 'this device'} (Loaded)',
-    AiSource.pc => 'PC (Ollama)',
-    AiSource.none => 'No AI: Download a model in Settings.',
+    AiSource.onDevice => '${model ?? 'This phone'} — ready',
+    AiSource.pc => 'PC (Ollama) — ready',
+    AiSource.none => kNoModelInstalledLabel,
   };
 
   /// One line under the row saying what that means for the user, in the order
@@ -58,7 +58,7 @@ class AiStatus {
       'Answers come from your PC over the local network. Works while you are '
           'on the same Wi-Fi.',
     AiSource.none =>
-      'Download a model in Settings, or start Ollama on your PC.',
+      'Open Model gallery to download one, or start Ollama on your PC.',
   };
 
   /// A test seam: a widget test states which brain it is looking at instead of
@@ -78,8 +78,20 @@ class AiStatus {
   }) async {
     final override = debugProbeOverride;
     if (override != null) return override();
-    if (await model.isPresent()) {
-      return AiStatus(AiSource.onDevice, model: modelName());
+    // The real file wins over the stored preference: check the selected model
+    // first, then the other model, so a leftover selection can never say "no
+    // model" while a downloaded model is sitting on the disk.
+    await ModelChoice.instance.ensureLoaded();
+    final OnDeviceModelChoice selected = ModelChoice.instance.choice;
+    final List<OnDeviceModelChoice> order = <OnDeviceModelChoice>[
+      selected,
+      for (final OnDeviceModelChoice choice in OnDeviceModelChoice.values)
+        if (choice != selected) choice,
+    ];
+    for (final OnDeviceModelChoice choice in order) {
+      if (await model.withChoice(choice).isPresent()) {
+        return AiStatus(AiSource.onDevice, model: choice.label);
+      }
     }
     if (await pc.isReachable()) return const AiStatus(AiSource.pc);
     return const AiStatus(AiSource.none);
@@ -92,14 +104,5 @@ class AiStatus {
   /// The size suffix is dropped ("Qwen 2.5 0.5B" reads as "Qwen 2.5") because
   /// the row is a status, not a manifest; the picker below still spells out
   /// which weights are on the disk.
-  static String modelName() {
-    final String label = ModelChoice.instance.choice.label;
-    final List<String> parts = label.trim().split(RegExp(r'\s+'));
-    final List<String> family = <String>[];
-    for (final String part in parts) {
-      if (RegExp(r'^\d+(\.\d+)?[BbMm]$').hasMatch(part)) break;
-      family.add(part);
-    }
-    return family.isEmpty ? label : family.join(' ');
-  }
+  static String modelName() => ModelChoice.instance.choice.label;
 }

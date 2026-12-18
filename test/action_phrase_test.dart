@@ -43,17 +43,18 @@ void main() {
       expect(read('enable bluetooth'), 'set_bluetooth state=on');
     });
 
-    test('the torch, which is the one that already worked', () {
+    test('the torch, both ways, and a bare word is a real toggle', () {
       expect(read('turn on the flashlight'), 'set_flashlight state=on');
+      expect(read('turn off the flashlight'), 'set_flashlight state=off');
       expect(read('turn the torch off'), 'set_flashlight state=off');
+      expect(read('flashlight'), 'set_flashlight state=toggle');
     });
   });
 
   group('what is deliberately left to the model', () {
-    test('a toggle has no state to send', () {
-      // Guessing `on` would turn a request to turn the light off into one to
-      // turn it on. The model decides, or nothing happens.
-      expect(read('flashlight'), 'prose');
+    test('a toggle with no readable state stays with the model', () {
+      // The torch has a real state on the phone, so it toggles there. Bluetooth
+      // and Wi-Fi have no such read here, so guessing `on` is refused.
       expect(read('toggle bluetooth'), 'prose');
       expect(read('wifi'), 'prose');
     });

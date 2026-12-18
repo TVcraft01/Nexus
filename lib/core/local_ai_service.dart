@@ -29,8 +29,10 @@ import 'dart:async';
 import 'package:flutter/foundation.dart'
     show ValueNotifier, debugPrint, immutable, visibleForTesting;
 
+import '../mesh/mesh_service.dart' as mesh_service;
 import 'ai_status.dart' show AiSource, AiStatus;
-import 'brain.dart' show ChatTurn;
+import 'brain.dart' show BrainReply, ChatTurn;
+import 'device_permissions.dart' show kNexusNotAllowedYet;
 import 'model_capabilities.dart';
 import 'ollama_service.dart';
 import 'on_device_ai_service.dart';
@@ -140,6 +142,17 @@ abstract class LocalAiService {
         pc: const OllamaService(),
       ));
 
+  /// Rebuilds the default router with the running mesh. Called once at launch
+  /// on a phone so chat can ask a paired device's brain over the existing
+  /// permission RPC. Tests call [resetDefault] instead.
+  static void configure({mesh_service.MeshService? mesh}) {
+    _default = HiveRouter(
+      onDevice: OnDeviceAiService(),
+      pc: const OllamaService(),
+      mesh: mesh,
+    );
+  }
+
   /// Forgets the memoised chain. Tests use this after pointing the on-device
   /// model at a temp directory; the app never calls it.
   static void resetDefault() => _default = null;
@@ -214,6 +227,32 @@ abstract class LocalAiService {
   });
 }
 
+/// A brain that knows whether a model file is ready on this device. The
+/// on-device brain implements it; the router asks before it considers any
+/// paired device, so a phone with its own model answers locally.
+abstract class LocalModelPresence {
+  Future<bool> isModelPresent();
+}
+
+/// True when [device] can answer from a model file on this phone.
+Future<bool> _hasLocalModel(LocalAiService device) async {
+  if (device is LocalModelPresence) {
+    return (device as LocalModelPresence).isModelPresent();
+  }
+  return false;
+}
+
+/// A brain that can name the device that answered. [HiveRouter] implements
+/// this when it delegates to a paired device; every other brain keeps the
+/// plain [LocalAiService.generateResponseStream] contract.
+abstract class SourceAwareAiService {
+  Stream<String> generateResponseStreamWithSource(
+    String prompt, {
+    List<AiTurn> history = const <AiTurn>[],
+    void Function(String? source)? onSource,
+  });
+}
+
 /// The two brains, in the order the app trusts them.
 ///
 /// The first answer wins: an on-device model that speaks is never second-guessed
@@ -227,7 +266,8 @@ abstract class LocalAiService {
 /// When both fail, the error is [OllamaException] carrying
 /// [kNexusOllamaUnreachableText] — the one sentence the shell already knows how
 /// to show as a red notice.
-class FallbackAiService implements LocalAiService, TextGenerationBackend {
+class FallbackAiService
+    implements LocalAiService, TextGenerationBackend, LocalModelPresence {
   const FallbackAiService({required this.onDevice, required this.pc});
 
   @override
@@ -239,6 +279,9 @@ class FallbackAiService implements LocalAiService, TextGenerationBackend {
 
   /// The PC's Ollama. Asked only when [onDevice] could not answer.
   final LocalAiService pc;
+
+  @override
+  Future<bool> isModelPresent() => _hasLocalModel(onDevice);
 
   @override
   Future<String> generateResponse(String prompt) async {
@@ -359,6 +402,17 @@ enum HiveNotice {
 const String kNexusPcDisconnectedPill =
     '🔌 PC disconnected. Switched to on-device AI.';
 
+/// What the chat shows when no paired device is online to answer and this
+/// phone has no model of its own. The wording is also a gallery link: the
+/// error bubble opens Model gallery when [isNoModelMessage] sees it.
+const String kNexusNoPairedDeviceText =
+    'No model on this phone, and no paired device is reachable.';
+
+/// What the chat shows when a paired device is online but its brain could not
+/// answer (no model, Ollama stopped, or an empty reply).
+const String kNexusPairedDeviceNoAnswerText =
+    'The paired device could not answer, and no model is on this phone.';
+
 /// The one-time banner for a PC that just made the small model unnecessary.
 const String kNexusPcConnectedBanner =
     'Your PC is connected! Nexus is now using your PC\'s power for smarter '
@@ -380,12 +434,22 @@ const String kNexusPcConnectedBanner =
 /// route change, and the device's model picks the question up where the PC left
 /// it. The screen is told through [notices] so it can say which machine answered
 /// — a pill for the switch, a banner for the upgrade.
-class HiveRouter implements LocalAiService, TextGenerationBackend {
+class HiveRouter
+    implements
+        LocalAiService,
+        TextGenerationBackend,
+        SourceAwareAiService,
+        LocalModelPresence {
   HiveRouter({
     required this.onDevice,
     required this.pc,
     List<PairedDevice> Function()? paired,
     this.pcProbe,
+    this.mesh,
+    // Must stay longer than LocalBrain.chatTimeout (150 s): the phone must
+    // not give up before the PC can answer, or before the PC reports that its
+    // model timed out. Qwen3 thinking regularly takes 60-110 s on a CPU.
+    this.meshTimeout = const Duration(seconds: 180),
     this.cacheFor = const Duration(seconds: 10),
   }) : _paired = paired ?? (() => PairedDevices.instance.devices);
 
@@ -393,12 +457,24 @@ class HiveRouter implements LocalAiService, TextGenerationBackend {
   Stream<String> generateStream(String prompt, {List<AiTurn>? history}) =>
       generateResponseStream(prompt, history: history ?? const <AiTurn>[]);
 
-  /// The device's own model. The route when no PC answers, and the route back
-  /// when one stops.
+  /// The device's own model. The route whenever it has a model ready; the
+  /// paired PC is only asked when this phone has no model to answer with.
   final LocalAiService onDevice;
 
-  /// The PC's Ollama. Asked first whenever [refresh] says it is reachable.
+  /// The PC's Ollama. Asked only when the phone has no local model and
+  /// [refresh] says it is reachable.
   final LocalAiService pc;
+
+  @override
+  Future<bool> isModelPresent() => _hasLocalModel(onDevice);
+
+  /// The running mesh on a phone. When set, the paired PC is asked through
+  /// the existing encrypted brain RPC (and its permission guard) instead of
+  /// dialling Ollama directly over the LAN.
+  final mesh_service.MeshService? mesh;
+
+  /// How long one delegated question may wait for the paired device's brain.
+  final Duration meshTimeout;
 
   /// Where the paired list comes from. A function so the router reads the list
   /// as it is now, not as it was when the chain was built.
@@ -475,6 +551,19 @@ class HiveRouter implements LocalAiService, TextGenerationBackend {
 
   Future<bool> _check() async {
     _checkedAt = DateTime.now();
+    // A model on this phone answers first. The paired PC is a fallback only
+    // for a phone that has no model at all.
+    if (await _hasLocalModel(onDevice)) {
+      _target = null;
+      _setOnline(false);
+      return false;
+    }
+    if (mesh != null) {
+      final bool online = _meshBrainPeers().isNotEmpty;
+      _target = null;
+      _setOnline(online);
+      return online;
+    }
     final PairedDevice? device = _pairedDesktop();
     if (device == null) {
       _target = null;
@@ -490,6 +579,59 @@ class HiveRouter implements LocalAiService, TextGenerationBackend {
     _setOnline(online);
     return online;
   }
+
+  /// Paired peers that can answer a brain question right now, in pairing
+  /// order. A peer that advertised a brain is preferred; an online paired
+  /// desktop is still tried while its first heartbeat is on the way.
+  List<String> _meshBrainPeers() {
+    final mesh_service.MeshService? m = mesh;
+    if (m == null) return const <String>[];
+    final List<String> ids = <String>[];
+    for (final String id in m.brainPeerIds) {
+      if (m.isOnline(id) && !ids.contains(id)) ids.add(id);
+    }
+    if (ids.isEmpty) {
+      for (final mesh_service.PairedDevice device in m.pairedDevices) {
+        if (device.id == m.identity.id) continue;
+        if (!m.isOnline(device.id)) continue;
+        if (_looksLikeComputerMesh(device) && !ids.contains(device.id)) {
+          ids.add(device.id);
+        }
+      }
+    }
+    return ids;
+  }
+
+  static bool _looksLikeComputerMesh(mesh_service.PairedDevice device) {
+    final String platform = device.platform.toLowerCase();
+    if (platform == 'linux' ||
+        platform == 'macos' ||
+        platform == 'windows' ||
+        platform == 'desktop') {
+      return true;
+    }
+    final String where = device.name.toLowerCase();
+    return where.contains('pc') ||
+        where.contains('desktop') ||
+        where.contains('mac') ||
+        where.contains('linux') ||
+        where.contains('windows');
+  }
+
+  String _meshPeerName(String id) {
+    for (final mesh_service.PairedDevice device
+        in mesh?.pairedDevices ?? const <mesh_service.PairedDevice>[]) {
+      if (device.id == id) return device.name;
+    }
+    return 'Paired device';
+  }
+
+  // A short system turn on purpose. The full desktop prompt carries JSON
+  // action rules and long reasoning rules; Qwen3 can spend the whole answer
+  // budget thinking about those instead of replying to the phone.
+  String _meshSystem() =>
+      'You are Nexus, a private assistant. Answer the user in one or two short '
+      'sentences of plain text. Do not use tools, JSON, or markdown.';
 
   void _setOnline(bool online) {
     _online = online;
@@ -612,6 +754,19 @@ class HiveRouter implements LocalAiService, TextGenerationBackend {
 
   @override
   Future<String> generateResponse(String prompt) async {
+    if (mesh != null) {
+      final StringBuffer buffer = StringBuffer();
+      await for (final String piece in generateResponseStreamWithSource(
+        prompt,
+      )) {
+        buffer.write(piece);
+      }
+      final String answer = buffer.toString();
+      if (answer.trim().isEmpty) {
+        throw const OllamaException(kNexusOllamaUnreachableText);
+      }
+      return answer;
+    }
     final LocalAiService? target = await _pcForThisAnswer();
     if (target != null) {
       try {
@@ -637,7 +792,79 @@ class HiveRouter implements LocalAiService, TextGenerationBackend {
   Stream<String> generateResponseStream(
     String prompt, {
     List<AiTurn> history = const <AiTurn>[],
+  }) => generateResponseStreamWithSource(prompt, history: history);
+
+  @override
+  Stream<String> generateResponseStreamWithSource(
+    String prompt, {
+    List<AiTurn> history = const <AiTurn>[],
+    void Function(String? source)? onSource,
   }) async* {
+    final mesh_service.MeshService? m = mesh;
+    if (m != null) {
+      // A model on this phone answers first. Another device is asked only
+      // when this phone has no model at all: the paired PC is not allowed to
+      // delay or replace an answer the phone can already give locally.
+      _setOnline(false);
+      try {
+        await for (final String piece in onDevice.generateResponseStream(
+          prompt,
+          history: history,
+        )) {
+          yield piece;
+        }
+        return;
+      } on ModelNotFoundException {
+        // No model file on this phone: a paired device may answer instead.
+      } on InsufficientMemoryException {
+        // Too big for this phone is the user's decision to make; the shell
+        // switches to a smaller model or says why.
+        rethrow;
+      }
+      final List<String> peers = _meshBrainPeers();
+      _setOnline(peers.isNotEmpty);
+      bool sawPeer = false;
+      for (final String peerId in peers) {
+        sawPeer = true;
+        final String name = _meshPeerName(peerId);
+        final Stopwatch askClock = Stopwatch()..start();
+        debugPrint('AI: mesh ask -> $peerId (${prompt.length} chars)');
+        final BrainReply? reply = await m.requestBrainAnswer(
+          peerId,
+          system: _meshSystem(),
+          // One question per ask. The phone's thread is not forwarded: it can
+          // include shell error bubbles, and the paired device only needs the
+          // sentence the user just typed. Qwen3 gets `/no_think` in the user
+          // turn, its own soft switch to skip hidden reasoning; other models
+          // simply ignore the suffix.
+          history: <ChatTurn>[
+            (role: 'user', content: '$prompt\n\n/no_think'),
+          ],
+          timeout: meshTimeout,
+        );
+        debugPrint(
+          'AI: mesh reply <- $peerId in ${askClock.elapsedMilliseconds}ms '
+          '(${reply == null ? 'none' : '${reply.text?.length ?? 0} chars'})',
+        );
+        if (reply == null) continue;
+        final String text = reply.text?.trim() ?? '';
+        if (text.isNotEmpty) {
+          if (text.startsWith(kNexusNotAllowedYet)) {
+            throw OllamaException(text);
+          }
+          onSource?.call(name);
+          yield text;
+          return;
+        }
+      }
+      // No paired brain answered and this phone has no model: one plain line.
+      _setOnline(false);
+      throw OllamaException(
+        sawPeer
+            ? kNexusPairedDeviceNoAnswerText
+            : kNexusNoPairedDeviceText,
+      );
+    }
     final LocalAiService? target = await _pcForThisAnswer();
     if (target != null) {
       try {

@@ -22,16 +22,18 @@
 // it was the shell admitting it could not answer.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Directory, File, Platform;
 
 import 'package:flutter/foundation.dart'
-    show ChangeNotifier, debugPrint, immutable, visibleForTesting;
+    show ChangeNotifier, VoidCallback, debugPrint, immutable, listEquals, visibleForTesting;
 import 'package:path_provider/path_provider.dart'
     show getApplicationDocumentsDirectory;
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'thought.dart' show NexusThoughtSplit, splitNexusThought;
+import 'thought.dart'
+    show NexusThoughtSplit, splitNexusThought, stripControlTags;
 
 /// What a stored answer is replaced with when it is one of the old
 /// key-value hallucinations.
@@ -107,6 +109,9 @@ class ChatEntry {
     this.visionText,
     this.visionLabels = const <String>[],
     this.reasoning,
+    this.sourceLabel,
+    this.id,
+    this.at,
   });
 
   /// What was said, exactly as it was said. Never empty on the way in: an empty
@@ -169,6 +174,37 @@ class ChatEntry {
   /// as conversation history — see `_historyBefore` in `main_ui.dart`.
   final String? reasoning;
 
+  /// The paired device that answered, when the reply came over the mesh.
+  /// Null for a local answer and for every line written before phase A.
+  final String? sourceLabel;
+
+  /// Stable identity across devices for chat sync. Older files have none;
+  /// [ChatLog.attach] stamps them once so two devices agree on the same line.
+  final String? id;
+
+  /// When this line was added, in microseconds since the epoch. Gives every
+  /// device the same order even when two devices wrote while offline.
+  final int? at;
+
+  /// A copy with sync identity attached; every spoken word and flag is kept.
+  ChatEntry withSyncMeta({required String id, required int at}) => ChatEntry(
+    text,
+    mine: mine,
+    failed: failed,
+    system: system,
+    ok: ok,
+    imagePath: imagePath,
+    imagePaths: imagePaths,
+    filePath: filePath,
+    attachmentName: attachmentName,
+    visionText: visionText,
+    visionLabels: visionLabels,
+    reasoning: reasoning,
+    sourceLabel: sourceLabel,
+    id: id,
+    at: at,
+  );
+
   Map<String, Object?> toJson() => <String, Object?>{
     'text': text,
     'mine': mine,
@@ -187,6 +223,32 @@ class ChatEntry {
     if (visionLabels.isNotEmpty) 'visionLabels': visionLabels,
     if (reasoning != null && reasoning!.trim().isNotEmpty)
       'reasoning': reasoning,
+    if (sourceLabel != null && sourceLabel!.trim().isNotEmpty)
+      'sourceLabel': sourceLabel,
+    if (id != null && id!.isNotEmpty) 'id': id,
+    if (at != null) 'at': at,
+  };
+
+  /// The copy that travels to paired devices: words, side, flags, answer
+  /// source and reasoning. Local file paths never leave the device that has
+  /// the picture or document.
+  Map<String, Object?> toSyncJson() => <String, Object?>{
+    'text': text,
+    'mine': mine,
+    if (failed) 'failed': true,
+    if (system) 'system': true,
+    if (!ok) 'ok': false,
+    if (attachmentName != null && attachmentName!.trim().isNotEmpty)
+      'attachmentName': attachmentName,
+    if (visionText != null && visionText!.trim().isNotEmpty)
+      'visionText': visionText,
+    if (visionLabels.isNotEmpty) 'visionLabels': visionLabels,
+    if (reasoning != null && reasoning!.trim().isNotEmpty)
+      'reasoning': reasoning,
+    if (sourceLabel != null && sourceLabel!.trim().isNotEmpty)
+      'sourceLabel': sourceLabel,
+    if (id != null && id!.isNotEmpty) 'id': id,
+    if (at != null) 'at': at,
   };
 
   /// Every image path, with the legacy single [imagePath] folded in.
@@ -228,13 +290,23 @@ class ChatEntry {
     // live screen uses, so a reopened conversation has a collapsed grey bubble
     // instead of the assistant narrating its thoughts. Only the assistant's
     // own lines: the user's words and the shell's notices are never parsed.
-    if (!mine && !system && reasoning == null) {
+    if (!mine && !system) {
       final NexusThoughtSplit split = splitNexusThought(loadedText);
       final String thought = split.reasoning.trim();
-      if (thought.isNotEmpty) {
+      if (reasoning == null && thought.isNotEmpty) {
         reasoning = thought;
-        final String answer = split.answer.trim();
-        if (answer.isNotEmpty) loadedText = answer;
+      }
+      final String answer = split.answer.trim();
+      if (answer.isNotEmpty) {
+        loadedText = answer;
+      } else {
+        // A reply that was only control tags has no words left; keep the
+        // cleaned (empty) text so no raw tag can survive in the log.
+        loadedText = stripControlTags(loadedText).trim();
+      }
+      if (reasoning != null) {
+        final String cleanedReasoning = stripControlTags(reasoning).trim();
+        reasoning = cleanedReasoning.isEmpty ? null : cleanedReasoning;
       }
     }
     final Object? vision = raw['visionText'];
@@ -247,6 +319,8 @@ class ChatEntry {
         }
       }
     }
+    final Object? rawId = raw['id'];
+    final Object? rawAt = raw['at'];
     return ChatEntry(
       loadedText,
       mine: mine,
@@ -263,7 +337,32 @@ class ChatEntry {
       visionText: vision is String && vision.trim().isNotEmpty ? vision : null,
       visionLabels: visionLabels,
       reasoning: reasoning,
+      sourceLabel: raw['sourceLabel'] is String &&
+              (raw['sourceLabel'] as String).trim().isNotEmpty
+          ? (raw['sourceLabel'] as String).trim()
+          : null,
+      id: rawId is String && rawId.trim().isNotEmpty ? rawId.trim() : null,
+      at: rawAt is num && rawAt.toInt() > 0 ? rawAt.toInt() : null,
     );
+  }
+
+  /// Reads one line that arrived over chat sync. Local paths are stripped so a
+  /// peer can never point this device at a file it does not own.
+  static ChatEntry? fromSyncJson(Object? raw) {
+    if (raw is! Map) return null;
+    final Map<String, Object?> clean = <String, Object?>{};
+    raw.forEach((Object? key, Object? value) {
+      if (key is String &&
+          key != 'image' &&
+          key != 'images' &&
+          key != 'file' &&
+          key != 'imagePath' &&
+          key != 'imagePaths' &&
+          key != 'filePath') {
+        clean[key] = value;
+      }
+    });
+    return ChatEntry.fromJson(clean);
   }
 
   @override
@@ -285,6 +384,8 @@ class ChatSession {
     this.entries = const <ChatEntry>[],
     this.customTitle,
     this.pinned = false,
+    this.localOnly = false,
+    this.incognito = false,
   });
 
   /// Stable across restarts, and never shown. The drawer uses it to say which
@@ -305,6 +406,13 @@ class ChatSession {
 
   /// True when the user pinned this conversation to the top of the drawer.
   final bool pinned;
+
+  /// When true this chat never leaves this device: it is not sent to paired
+  /// devices, and turning it on removes the copy other devices already have.
+  final bool localOnly;
+
+  /// Private chat: never syncs, whichever way [localOnly] is set.
+  final bool incognito;
 
   /// The sentence a drawer row shows.
   String get title {
@@ -330,6 +438,8 @@ class ChatSession {
     List<ChatEntry>? entries,
     String? customTitle,
     bool? pinned,
+    bool? localOnly,
+    bool? incognito,
   }) => ChatSession(
     id: id,
     createdAt: createdAt,
@@ -337,7 +447,12 @@ class ChatSession {
     entries: entries ?? this.entries,
     customTitle: customTitle ?? this.customTitle,
     pinned: pinned ?? this.pinned,
+    localOnly: localOnly ?? this.localOnly,
+    incognito: incognito ?? this.incognito,
   );
+
+  /// True when this chat may be sent to paired devices at all.
+  bool get syncable => !localOnly && !incognito;
 
   Map<String, Object?> toJson() => <String, Object?>{
     'id': id,
@@ -345,10 +460,31 @@ class ChatSession {
     'updatedAt': updatedAt.toIso8601String(),
     if (customTitle != null) 'title': customTitle,
     if (pinned) 'pinned': true,
+    if (localOnly) 'localOnly': true,
+    if (incognito) 'incognito': true,
     'entries': <Map<String, Object?>>[
       for (final ChatEntry entry in entries) entry.toJson(),
     ],
   };
+
+  /// The copy that travels to paired devices. Filters are local choices: a
+  /// syncable session never carries them, and only the newest lines are sent
+  /// so one huge conversation cannot exceed the mesh frame.
+  Map<String, Object?> toSyncJson({int maxEntries = 200}) {
+    final List<ChatEntry> rows = entries.length > maxEntries
+        ? entries.sublist(entries.length - maxEntries)
+        : entries;
+    return <String, Object?>{
+      'id': id,
+      'createdAt': createdAt.toIso8601String(),
+      'updatedAt': updatedAt.toIso8601String(),
+      if (customTitle != null) 'title': customTitle,
+      if (pinned) 'pinned': true,
+      'entries': <Map<String, Object?>>[
+        for (final ChatEntry entry in rows) entry.toSyncJson(),
+      ],
+    };
+  }
 
   /// Reads one stored session. Null when there is no usable id or date — a
   /// session with no id cannot be selected, and one with no date cannot be
@@ -370,6 +506,53 @@ class ChatSession {
       for (final Object? row in rows) {
         final ChatEntry? entry = ChatEntry.fromJson(row);
         if (entry != null) entries.add(entry);
+      }
+    }
+    final String? title = (raw['title'] as String?)?.trim();
+    return ChatSession(
+      id: id,
+      createdAt: created,
+      updatedAt: updated,
+      entries: entries,
+      customTitle: title == null || title.isEmpty ? null : title,
+      pinned: raw['pinned'] == true,
+      localOnly: raw['localOnly'] == true,
+      incognito: raw['incognito'] == true,
+    );
+  }
+
+  /// Reads one session that arrived over chat sync. Remote sessions are always
+  /// syncable; any entry without identity gets a deterministic fallback so two
+  /// devices still merge without duplicating it.
+  static ChatSession? fromSyncJson(Object? raw) {
+    if (raw is! Map) return null;
+    final String id = (raw['id'] as String?)?.trim() ?? '';
+    if (id.isEmpty) return null;
+    final DateTime? created = DateTime.tryParse(
+      (raw['createdAt'] as String?) ?? '',
+    );
+    final DateTime? updated = DateTime.tryParse(
+      (raw['updatedAt'] as String?) ?? '',
+    );
+    if (created == null || updated == null) return null;
+    final List<ChatEntry> entries = <ChatEntry>[];
+    final Object? rows = raw['entries'];
+    if (rows is List) {
+      int index = 0;
+      for (final Object? row in rows) {
+        final ChatEntry? entry = ChatEntry.fromSyncJson(row);
+        if (entry == null) continue;
+        final String? entryId = entry.id;
+        final int? entryAt = entry.at;
+        entries.add(
+          (entryId == null || entryAt == null)
+              ? entry.withSyncMeta(
+                  id: '$id-e${entryId ?? index}',
+                  at: updated.microsecondsSinceEpoch + index,
+                )
+              : entry,
+        );
+        index++;
       }
     }
     final String? title = (raw['title'] as String?)?.trim();
@@ -436,22 +619,34 @@ class MemoryChatLogStore implements ChatLogStore {
 /// id cannot point at a session a half-finished write forgot.
 @immutable
 class ChatSessionData {
-  const ChatSessionData({required this.sessions, this.activeId});
+  const ChatSessionData({
+    required this.sessions,
+    this.activeId,
+    this.deletedAt = const <String, int>{},
+  });
 
   final List<ChatSession> sessions;
   final String? activeId;
+
+  /// Session ids deleted here, and when. Kept so a device that was offline
+  /// still deletes the conversation when it comes back.
+  final Map<String, int> deletedAt;
 }
 
 /// The envelope both stores write. One function so the file in documents and
 /// the legacy preference cannot disagree about the format.
-String encodeStoredSessions(List<ChatSession> sessions, String? activeId) =>
-    jsonEncode(<String, Object?>{
-      'version': 2,
-      'active': activeId,
-      'sessions': <Map<String, Object?>>[
-        for (final ChatSession session in sessions) session.toJson(),
-      ],
-    });
+String encodeStoredSessions(
+  List<ChatSession> sessions,
+  String? activeId, {
+  Map<String, int> deleted = const <String, int>{},
+}) => jsonEncode(<String, Object?>{
+  'version': 2,
+  'active': activeId,
+  if (deleted.isNotEmpty) 'deleted': deleted,
+  'sessions': <Map<String, Object?>>[
+    for (final ChatSession session in sessions) session.toJson(),
+  ],
+});
 
 /// Reads [encodeStoredSessions]'s output, or null when it is missing or not
 /// the shape this build writes.
@@ -472,8 +667,21 @@ ChatSessionData? decodeStoredSessions(String? raw) {
     final ChatSession? session = ChatSession.fromJson(row);
     if (session != null) sessions.add(session);
   }
+  final Map<String, int> deleted = <String, int>{};
+  final Object? rawDeleted = decoded['deleted'];
+  if (rawDeleted is Map) {
+    rawDeleted.forEach((Object? key, Object? value) {
+      if (key is String && key.isNotEmpty && value is num && value > 0) {
+        deleted[key] = value.toInt();
+      }
+    });
+  }
   final String? active = decoded['active'] as String?;
-  return ChatSessionData(sessions: sessions, activeId: active);
+  return ChatSessionData(
+    sessions: sessions,
+    activeId: active,
+    deletedAt: deleted,
+  );
 }
 
 /// The old single-thread format: a bare JSON list of lines.
@@ -507,7 +715,11 @@ abstract class ChatSessionStore {
   /// Null means nothing has ever been written — not an empty list.
   Future<ChatSessionData?> readSessions();
 
-  Future<void> writeSessions(List<ChatSession> sessions, String? activeId);
+  Future<void> writeSessions(
+    List<ChatSession> sessions,
+    String? activeId, {
+    Map<String, int> deleted,
+  });
 
   /// Removes both the session list and the old single-thread key.
   Future<void> wipeSessions();
@@ -570,7 +782,10 @@ class SharedPrefsChatLogStore implements ChatLogStore, ChatSessionStore {
           else
             session,
       ];
-      await prefs.setString(sessionsKey, encodeStoredSessions(updated, active));
+      await prefs.setString(
+        sessionsKey,
+        encodeStoredSessions(updated, active, deleted: sessions.deletedAt),
+      );
       return;
     }
     await prefs.setString(key, encodeStoredEntries(entries));
@@ -586,13 +801,14 @@ class SharedPrefsChatLogStore implements ChatLogStore, ChatSessionStore {
   @override
   Future<void> writeSessions(
     List<ChatSession> sessions,
-    String? activeId,
-  ) async {
+    String? activeId, {
+    Map<String, int> deleted = const <String, int>{},
+  }) async {
     final SharedPreferences? prefs = await _instance();
     if (prefs == null) return;
     await prefs.setString(
       sessionsKey,
-      encodeStoredSessions(sessions, activeId),
+      encodeStoredSessions(sessions, activeId, deleted: deleted),
     );
   }
 
@@ -702,14 +918,27 @@ class DocumentsChatLogStore implements ChatLogStore, ChatSessionStore {
     // conversation in preferences rather than nowhere.
     final ChatSessionData? legacy = await _legacy.readSessions();
     if (legacy == null) return null;
-    await writeSessions(legacy.sessions, legacy.activeId);
+    await writeSessions(
+      legacy.sessions,
+      legacy.activeId,
+      deleted: legacy.deletedAt,
+    );
     return legacy;
   }
 
+  /// Waits for every queued save to finish. The app never needs this before
+  /// closing; tests use it before removing their temporary folder so a late
+  /// write cannot collide with cleanup.
+  Future<void> flush() => _writeQueue;
+
   @override
-  Future<void> writeSessions(List<ChatSession> sessions, String? activeId) {
+  Future<void> writeSessions(
+    List<ChatSession> sessions,
+    String? activeId, {
+    Map<String, int> deleted = const <String, int>{},
+  }) {
     final Future<void> next = _writeQueue.then(
-      (_) => _writeSessions(sessions, activeId),
+      (_) => _writeSessions(sessions, activeId, deleted),
     );
     // The queue must keep draining after a failure, or one bad write would
     // freeze every save that follows it.
@@ -720,17 +949,18 @@ class DocumentsChatLogStore implements ChatLogStore, ChatSessionStore {
   Future<void> _writeSessions(
     List<ChatSession> sessions,
     String? activeId,
+    Map<String, int> deleted,
   ) async {
     final File? file = await _file(kChatSessionsFileName);
     if (file == null) {
-      await _legacy.writeSessions(sessions, activeId);
+      await _legacy.writeSessions(sessions, activeId, deleted: deleted);
       return;
     }
     try {
       await file.parent.create(recursive: true);
       final File tmp = File('${file.path}.tmp');
       await tmp.writeAsString(
-        encodeStoredSessions(sessions, activeId),
+        encodeStoredSessions(sessions, activeId, deleted: deleted),
         flush: true,
       );
       await tmp.rename(file.path);
@@ -760,6 +990,42 @@ class DocumentsChatLogStore implements ChatLogStore, ChatSessionStore {
   }
 }
 
+/// Whether two entries say the same thing, ignoring their sync identity.
+bool _sameEntryContent(ChatEntry a, ChatEntry b) =>
+    a.text == b.text &&
+    a.mine == b.mine &&
+    a.failed == b.failed &&
+    a.system == b.system &&
+    a.ok == b.ok &&
+    a.imagePath == b.imagePath &&
+    listEquals(a.imagePaths, b.imagePaths) &&
+    a.filePath == b.filePath &&
+    a.attachmentName == b.attachmentName &&
+    a.visionText == b.visionText &&
+    listEquals(a.visionLabels, b.visionLabels) &&
+    a.reasoning == b.reasoning &&
+    a.sourceLabel == b.sourceLabel;
+
+bool _sameEntry(ChatEntry a, ChatEntry b) =>
+    _sameEntryContent(a, b) && a.id == b.id && a.at == b.at;
+
+bool _sameSession(ChatSession a, ChatSession b) {
+  if (a.id != b.id ||
+      a.createdAt != b.createdAt ||
+      a.updatedAt != b.updatedAt ||
+      a.customTitle != b.customTitle ||
+      a.pinned != b.pinned ||
+      a.localOnly != b.localOnly ||
+      a.incognito != b.incognito ||
+      a.entries.length != b.entries.length) {
+    return false;
+  }
+  for (int i = 0; i < a.entries.length; i++) {
+    if (!_sameEntry(a.entries[i], b.entries[i])) return false;
+  }
+  return true;
+}
+
 /// A copy of [entry] with [text] in place of its words and every other field —
 /// side, flags, picture, and the vision evidence — carried over unchanged.
 ChatEntry _rewritten(ChatEntry entry, String text) => ChatEntry(
@@ -774,6 +1040,8 @@ ChatEntry _rewritten(ChatEntry entry, String text) => ChatEntry(
   attachmentName: entry.attachmentName,
   visionText: entry.visionText,
   visionLabels: entry.visionLabels,
+  reasoning: entry.reasoning,
+  sourceLabel: entry.sourceLabel,
 );
 
 /// Applies the one-time history cleanups to [entries], returning the cleaned
@@ -836,6 +1104,108 @@ class ChatLog extends ChangeNotifier {
   String? _activeId;
   bool _attached = false;
   int _sessionSequence = 0;
+  int _entrySequence = 0;
+
+  /// Session ids deleted here, and when, so a deletion reaches devices that
+  /// were offline and is not undone by a copy they still hold.
+  final Map<String, int> _deleted = <String, int>{};
+
+  /// Bumped on every local change that should travel to paired devices.
+  int _syncRevision = 0;
+
+  final StreamController<void> _localChanges =
+      StreamController<void>.broadcast();
+
+  /// Fires after a local edit, delete or filter change. The mesh bridge listens
+  /// and pushes a snapshot; remote merges do not fire it, so two devices cannot
+  /// bounce the same conversation back and forth.
+  Stream<void> get localChanges => _localChanges.stream;
+
+  /// A copy of the deletion tombstones, for tests and diagnostics.
+  Map<String, int> get deletedSessions => Map<String, int>.unmodifiable(_deleted);
+
+  /// Increments whenever this device changes something syncable.
+  int get syncRevision => _syncRevision;
+
+  void _noteLocalChange() {
+    _syncRevision++;
+    if (!_localChanges.isClosed) _localChanges.add(null);
+  }
+
+  String _newEntryId() =>
+      'e-${DateTime.now().microsecondsSinceEpoch}-${_entrySequence++}';
+
+  /// Gives every entry a stable id and timestamp. Entries that already have
+  /// both are kept exactly, so a save from the thread does not change identity
+  /// or order; legacy entries are matched by content to the stored line they
+  /// came from and stamped once.
+  List<ChatEntry> _stampEntries(
+    List<ChatEntry> oldEntries,
+    List<ChatEntry> incoming, {
+    VoidCallback? onStamped,
+  }) {
+    final Set<int> used = <int>{};
+    final List<ChatEntry> out = <ChatEntry>[];
+    int lastAt = 0;
+    for (final ChatEntry entry in oldEntries) {
+      final int? at = entry.at;
+      if (entry.id != null && entry.id!.isNotEmpty && at != null && at > lastAt) {
+        lastAt = at;
+      }
+    }
+    final int nowMicros = DateTime.now().microsecondsSinceEpoch;
+    for (int i = 0; i < incoming.length; i++) {
+      final ChatEntry entry = incoming[i];
+      if (entry.id != null &&
+          entry.id!.isNotEmpty &&
+          entry.at != null &&
+          entry.at! > 0) {
+        out.add(entry);
+        if (entry.at! > lastAt) lastAt = entry.at!;
+        continue;
+      }
+      int match = -1;
+      if (i < oldEntries.length &&
+          !used.contains(i) &&
+          _sameEntryContent(oldEntries[i], entry)) {
+        match = i;
+      }
+      if (match < 0) {
+        for (int j = 0; j < oldEntries.length; j++) {
+          if (!used.contains(j) && _sameEntryContent(oldEntries[j], entry)) {
+            match = j;
+            break;
+          }
+        }
+      }
+      if (match >= 0) {
+        used.add(match);
+        out.add(oldEntries[match]);
+        continue;
+      }
+      final int at = nowMicros > lastAt ? nowMicros : lastAt + 1;
+      lastAt = at;
+      out.add(entry.withSyncMeta(id: _newEntryId(), at: at));
+      onStamped?.call();
+    }
+    return out;
+  }
+
+  void _addTombstone(String id, {int? at}) {
+    if (id.isEmpty) return;
+    final int stamp = at ?? DateTime.now().microsecondsSinceEpoch;
+    final int old = _deleted[id] ?? 0;
+    _deleted[id] = stamp > old ? stamp : old;
+    if (_deleted.length > 400) {
+      final List<MapEntry<String, int>> entries = _deleted.entries.toList()
+        ..sort((MapEntry<String, int> a, MapEntry<String, int> b) =>
+            a.value.compareTo(b.value));
+      for (final MapEntry<String, int> entry
+          in entries.take(_deleted.length - 350)) {
+        _deleted.remove(entry.key);
+      }
+    }
+  }
 
   /// Every conversation, newest first by the time it was last used. This is
   /// what the drawer groups by date.
@@ -908,12 +1278,20 @@ class ChatLog extends ChangeNotifier {
       migrated = true;
     }
     var scrubbed = false;
+    var stamped = false;
+    _deleted
+      ..clear()
+      ..addAll(data.deletedAt);
     final List<ChatSession> cleaned = <ChatSession>[
       for (final ChatSession session in data.sessions)
         session.copyWith(
-          entries: _scrubEntries(session.entries, (bool changed) {
-            if (changed) scrubbed = true;
-          }),
+          entries: _stampEntries(
+            const <ChatEntry>[],
+            _scrubEntries(session.entries, (bool changed) {
+              if (changed) scrubbed = true;
+            }),
+            onStamped: () => stamped = true,
+          ),
         ),
     ];
     _sessions = cleaned;
@@ -921,7 +1299,9 @@ class ChatLog extends ChangeNotifier {
     _activeId = cleaned.any((ChatSession session) => session.id == active)
         ? active
         : (cleaned.isEmpty ? null : cleaned.first.id);
-    if (migrated || scrubbed || _activeId != active) _persistSessions();
+    if (migrated || scrubbed || stamped || _activeId != active) {
+      _persistSessions();
+    }
     notifyListeners();
   }
 
@@ -942,24 +1322,51 @@ class ChatLog extends ChangeNotifier {
     if (index < 0) return;
     _sessions = List<ChatSession>.of(_sessions)
       ..[index] = session.copyWith(
-        entries: List<ChatEntry>.of(entries),
+        entries: _stampEntries(session.entries, entries),
         updatedAt: now,
       );
     notifyListeners();
     _persist();
+    _noteLocalChange();
   }
 
-  /// Starts a fresh conversation. An already-empty draft is reused rather than
-  /// adding a second empty row to the drawer.
-  void newChat() {
+  /// Starts a fresh conversation. An already-empty draft of the same kind is
+  /// reused rather than adding a second empty row to the drawer. Passing
+  /// [incognito] true makes a private chat that never syncs.
+  void newChat({bool incognito = false}) {
     final ChatSession? current = activeSession;
     if (current != null && current.entries.isEmpty) {
-      _activeId = current.id;
-      notifyListeners();
-      _persistSessions();
-      return;
+      if (current.incognito == incognito) {
+        _activeId = current.id;
+        notifyListeners();
+        _persistSessions();
+        return;
+      }
+      if (incognito && !current.incognito) {
+        final int index = _sessions.indexWhere(
+          (ChatSession item) => item.id == current.id,
+        );
+        if (index >= 0) {
+          _sessions = List<ChatSession>.of(_sessions)
+            ..[index] = current.copyWith(
+              incognito: true,
+              updatedAt: DateTime.now(),
+            );
+          _activeId = current.id;
+          notifyListeners();
+          _persistSessions();
+          return;
+        }
+      }
     }
-    final ChatSession session = _newSession();
+    final ChatSession session = incognito
+        ? ChatSession(
+            id: _newSession().id,
+            createdAt: DateTime.now(),
+            updatedAt: DateTime.now(),
+            incognito: true,
+          )
+        : _newSession();
     _sessions = <ChatSession>[..._sessions, session];
     _activeId = session.id;
     notifyListeners();
@@ -975,9 +1382,13 @@ class ChatLog extends ChangeNotifier {
     final int index = _sessions.indexWhere((ChatSession item) => item.id == id);
     if (index < 0) return;
     _sessions = List<ChatSession>.of(_sessions)
-      ..[index] = _sessions[index].copyWith(customTitle: cleaned);
+      ..[index] = _sessions[index].copyWith(
+        customTitle: cleaned,
+        updatedAt: DateTime.now(),
+      );
     notifyListeners();
     _persistSessions();
+    _noteLocalChange();
   }
 
   /// Pins [id] to the top of the drawer, or unpins it if it is already there.
@@ -985,9 +1396,13 @@ class ChatLog extends ChangeNotifier {
     final int index = _sessions.indexWhere((ChatSession item) => item.id == id);
     if (index < 0) return;
     _sessions = List<ChatSession>.of(_sessions)
-      ..[index] = _sessions[index].copyWith(pinned: !_sessions[index].pinned);
+      ..[index] = _sessions[index].copyWith(
+        pinned: !_sessions[index].pinned,
+        updatedAt: DateTime.now(),
+      );
     notifyListeners();
     _persistSessions();
+    _noteLocalChange();
   }
 
   /// Makes [id] the conversation on screen. Unknown ids are ignored: a drawer
@@ -1018,6 +1433,7 @@ class ChatLog extends ChangeNotifier {
       );
     notifyListeners();
     _persist();
+    _noteLocalChange();
   }
 
   /// Forgets the conversations in [ids] — the drawer's multi-select delete.
@@ -1035,6 +1451,18 @@ class ChatLog extends ChangeNotifier {
         if (!doomed.contains(session.id)) session,
     ];
     if (kept.length == _sessions.length) return;
+    final int nowMicros = DateTime.now().microsecondsSinceEpoch;
+    for (final ChatSession session in _sessions) {
+      if (doomed.contains(session.id)) {
+        // A delete wins over the last edit even if this device's clock is
+        // behind the clock that wrote it.
+        final int sessionAt = session.updatedAt.microsecondsSinceEpoch;
+        _addTombstone(
+          session.id,
+          at: sessionAt >= nowMicros ? sessionAt + 1 : nowMicros,
+        );
+      }
+    }
     if (kept.isEmpty) {
       final ChatSession fresh = _newSession();
       _sessions = <ChatSession>[fresh];
@@ -1052,11 +1480,13 @@ class ChatLog extends ChangeNotifier {
     }
     notifyListeners();
     _persistSessions();
+    _noteLocalChange();
   }
 
   /// Forgets every conversation. Used by Settings → Privacy's one destructive
   /// button; the caller also clears the remembered facts and attachments.
   Future<void> clearAll() async {
+    _deleted.clear();
     _sessions = const <ChatSession>[];
     _activeId = null;
     _sessions = <ChatSession>[_newSession()];
@@ -1077,6 +1507,246 @@ class ChatLog extends ChangeNotifier {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Chat sync
+  // ---------------------------------------------------------------------------
+
+  /// Keeps [id] on this device only, or lets it sync again. Turning it on
+  /// leaves a tombstone so copies already on other devices are removed;
+  /// turning it off clears that tombstone only when the chat is not private.
+  void setLocalOnly(String id, bool value) {
+    final int index = _sessions.indexWhere((ChatSession item) => item.id == id);
+    if (index < 0) return;
+    final ChatSession session = _sessions[index];
+    if (session.localOnly == value) return;
+    final DateTime now = DateTime.now();
+    if (value) {
+      _addTombstone(
+        id,
+        at: session.updatedAt.microsecondsSinceEpoch >=
+                now.microsecondsSinceEpoch
+            ? session.updatedAt.microsecondsSinceEpoch + 1
+            : now.microsecondsSinceEpoch,
+      );
+    } else if (!session.incognito) {
+      _deleted.remove(id);
+    }
+    _sessions = List<ChatSession>.of(_sessions)
+      ..[index] = session.copyWith(localOnly: value, updatedAt: now);
+    notifyListeners();
+    _persistSessions();
+    _noteLocalChange();
+  }
+
+  /// Turns the private flag on or off. An incognito chat never syncs and never
+  /// leaves this device, regardless of [localOnly].
+  void setIncognito(String id, bool value) {
+    final int index = _sessions.indexWhere((ChatSession item) => item.id == id);
+    if (index < 0) return;
+    final ChatSession session = _sessions[index];
+    if (session.incognito == value) return;
+    final DateTime now = DateTime.now();
+    if (value) {
+      _addTombstone(
+        id,
+        at: session.updatedAt.microsecondsSinceEpoch >=
+                now.microsecondsSinceEpoch
+            ? session.updatedAt.microsecondsSinceEpoch + 1
+            : now.microsecondsSinceEpoch,
+      );
+    } else if (!session.localOnly) {
+      _deleted.remove(id);
+    }
+    _sessions = List<ChatSession>.of(_sessions)
+      ..[index] = session.copyWith(incognito: value, updatedAt: now);
+    notifyListeners();
+    _persistSessions();
+    _noteLocalChange();
+  }
+
+  /// The snapshot sent to paired devices: syncable chats only, newest entries
+  /// per chat, and deletion tombstones. Capped under the mesh frame limit so a
+  /// long history trims its oldest lines instead of failing to send at all.
+  Map<String, dynamic> exportSyncState({int maxBytes = 460 * 1024}) {
+    final List<ChatSession> synced = <ChatSession>[
+      for (final ChatSession session in _sessions)
+        if (session.syncable && session.entries.isNotEmpty) session,
+    ]..sort((ChatSession a, ChatSession b) =>
+        b.updatedAt.compareTo(a.updatedAt));
+    final List<MapEntry<String, int>> tombstones =
+        _deleted.entries.toList()
+          ..sort((MapEntry<String, int> a, MapEntry<String, int> b) =>
+              b.value.compareTo(a.value));
+    Map<String, int> deleted = <String, int>{
+      for (final MapEntry<String, int> entry in tombstones.take(300))
+        entry.key: entry.value,
+    };
+    int maxSessions = 40;
+    int maxEntries = 200;
+    while (true) {
+      final Map<String, dynamic> payload = <String, dynamic>{
+        'v': 1,
+        'rev': _syncRevision,
+        'sessions': <Map<String, Object?>>[
+          for (final ChatSession session in synced.take(maxSessions))
+            session.toSyncJson(maxEntries: maxEntries),
+        ],
+        'deleted': deleted,
+      };
+      if (jsonEncode(payload).length <= maxBytes) return payload;
+      if (maxEntries > 10) {
+        maxEntries = maxEntries ~/ 2;
+        continue;
+      }
+      if (synced.length > maxSessions && maxSessions > 1) {
+        maxSessions = maxSessions ~/ 2;
+        continue;
+      }
+      if (maxSessions > 1) {
+        maxSessions--;
+        continue;
+      }
+      if (maxEntries > 1) {
+        maxEntries--;
+        continue;
+      }
+      if (deleted.isNotEmpty) {
+        deleted = <String, int>{};
+        continue;
+      }
+      return <String, dynamic>{
+        'v': 1,
+        'rev': _syncRevision,
+        'sessions': <Map<String, Object?>>[],
+        'deleted': <String, int>{},
+      };
+    }
+  }
+
+  /// Merges a peer's snapshot into this device. Returns true when something
+  /// changed. Local-only and incognito sessions are never touched by remote
+  /// data, and every tombstone removes a synced copy.
+  bool applySyncState(Map<String, dynamic> payload) {
+    final Map<String, int> incomingDeleted = <String, int>{};
+    final Object? rawDeleted = payload['deleted'];
+    if (rawDeleted is Map) {
+      rawDeleted.forEach((Object? key, Object? value) {
+        if (key is String && key.isNotEmpty && value is num && value > 0) {
+          incomingDeleted[key] = value.toInt();
+        }
+      });
+    }
+    final List<ChatSession> incomingSessions = <ChatSession>[];
+    final Object? rawSessions = payload['sessions'];
+    if (rawSessions is List) {
+      for (final Object? raw in rawSessions) {
+        final ChatSession? session = ChatSession.fromSyncJson(raw);
+        if (session != null && session.entries.isNotEmpty) {
+          incomingSessions.add(session);
+        }
+      }
+    }
+    bool changed = false;
+    final List<ChatSession> next = List<ChatSession>.of(_sessions);
+
+    // Deletions first: a session deleted on a peer is gone here too, and a
+    // stale copy arriving in the same snapshot cannot bring it back.
+    for (final MapEntry<String, int> entry in incomingDeleted.entries) {
+      final String id = entry.key;
+      final int at = entry.value;
+      if ((_deleted[id] ?? 0) < at) {
+        _deleted[id] = at;
+        changed = true;
+      }
+      final int index = next.indexWhere((ChatSession item) => item.id == id);
+      if (index >= 0) {
+        final ChatSession local = next[index];
+        if (local.syncable) {
+          next.removeAt(index);
+          changed = true;
+        }
+      }
+    }
+
+    for (final ChatSession incoming in incomingSessions) {
+      if (_deleted.containsKey(incoming.id)) continue;
+      final int index = next.indexWhere(
+        (ChatSession item) => item.id == incoming.id,
+      );
+      if (index < 0) {
+        next.add(incoming);
+        changed = true;
+        continue;
+      }
+      final ChatSession local = next[index];
+      // A chat this device chose to keep local stays exactly as it is.
+      if (!local.syncable) continue;
+      final ChatSession merged = _mergeSession(local, incoming);
+      if (!_sameSession(local, merged)) {
+        next[index] = merged;
+        changed = true;
+      }
+    }
+    if (!changed) return false;
+    if (next.isEmpty) {
+      final ChatSession fresh = _newSession();
+      _sessions = <ChatSession>[fresh];
+      _activeId = fresh.id;
+    } else {
+      _sessions = next;
+      if (_activeId == null ||
+          !_sessions.any((ChatSession item) => item.id == _activeId)) {
+        final List<ChatSession> sorted = List<ChatSession>.of(_sessions)
+          ..sort((ChatSession a, ChatSession b) =>
+              b.updatedAt.compareTo(a.updatedAt));
+        _activeId = sorted.first.id;
+      }
+    }
+    notifyListeners();
+    _persistSessions();
+    return true;
+  }
+
+  ChatSession _mergeSession(ChatSession local, ChatSession incoming) {
+    final Map<String, ChatEntry> byId = <String, ChatEntry>{};
+    for (final ChatEntry entry in local.entries) {
+      final String? id = entry.id;
+      if (id != null && id.isNotEmpty) byId[id] = entry;
+    }
+    for (final ChatEntry entry in incoming.entries) {
+      final String? id = entry.id;
+      if (id == null || id.isEmpty) continue;
+      byId.putIfAbsent(id, () => entry);
+    }
+    final List<ChatEntry> mergedEntries = byId.values.toList()
+      ..sort((ChatEntry a, ChatEntry b) {
+        final int byTime = (a.at ?? 0).compareTo(b.at ?? 0);
+        if (byTime != 0) return byTime;
+        return (a.id ?? '').compareTo(b.id ?? '');
+      });
+    final bool incomingNewer = incoming.updatedAt.isAfter(local.updatedAt);
+    final ChatSession meta = incomingNewer ? incoming : local;
+    final DateTime created = local.createdAt.isBefore(incoming.createdAt)
+        ? local.createdAt
+        : incoming.createdAt;
+    int latest = local.updatedAt.microsecondsSinceEpoch;
+    if (incoming.updatedAt.microsecondsSinceEpoch > latest) {
+      latest = incoming.updatedAt.microsecondsSinceEpoch;
+    }
+    for (final ChatEntry entry in mergedEntries) {
+      final int? at = entry.at;
+      if (at != null && at > latest) latest = at;
+    }
+    return ChatSession(
+      id: local.id,
+      createdAt: created,
+      updatedAt: DateTime.fromMicrosecondsSinceEpoch(latest),
+      entries: mergedEntries,
+      customTitle: meta.customTitle ?? local.customTitle ?? incoming.customTitle,
+      pinned: meta.pinned,
+    );
+  }
+
   /// Writes the whole session list, including the active id.
   void _persistSessions() {
     final ChatSessionStore? store = _sessionsStore;
@@ -1086,7 +1756,10 @@ class ChatLog extends ChangeNotifier {
     }
     final List<ChatSession> snapshot = List<ChatSession>.of(_sessions);
     final String? active = _activeId;
-    store.writeSessions(snapshot, active).catchError((Object error) {
+    final Map<String, int> deleted = Map<String, int>.of(_deleted);
+    store.writeSessions(snapshot, active, deleted: deleted).catchError((
+      Object error,
+    ) {
       debugPrint('CHAT: could not store sessions ($error)');
     });
   }
