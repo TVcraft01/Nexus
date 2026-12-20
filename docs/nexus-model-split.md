@@ -630,6 +630,113 @@ that file passes alone (3/3). `flutter analyze --no-fatal-infos
 Evidence: `docs/evidence/model_split_llama1b_20261218/` — see its README;
 normal chat on the phone: `docs/evidence/model_split_chat_20261218/`.
 
+## Step 3: Rust core for the PC split stage (1.3.0)
+
+Status: **Rust core built and tested on Linux; PC default with Dart fallback
+wired. Real phone + PC run, release build and device install are still
+pending** (see "Not yet checked on TV's devices" below). Flutter still owns
+every screen, pairing, permissions and the shared iroh endpoint (UDP 51823).
+
+### What the Rust core owns
+
+- `nexus_core/` is a small crate with binary `nexus-core`. It owns the split
+  protocol and wire framing, HKDF (`nexus/split/v1`) and AES-GCM sealing, the
+  stage state machine, layer-range plans, the deterministic reference suffix,
+  and the real Llama 3.2 1B suffix and full-model baseline through the existing
+  `libnexus_split.so` C ABI. Flutter never duplicates that protocol logic.
+- The phone sees no new format or port. On the PC, Flutter keeps the iroh
+  endpoint and UDP 51823, accepts the split ALPN stream, and proxies raw pipe
+  bytes to one long-lived `nexus-core bridge` process over stdin/stdout records
+  (`u32 BE length | u8 type | body`). The Rust core authenticates the peer,
+  checks the `Help run split AI models` permission before prepare and each
+  step (the service pushes permission changes before the next chunk), and runs
+  layers 8–15 while Dart/phone keeps layers 0–7.
+- `nexus-core baseline` runs the full model on the PC and prints numeric
+  baseline JSON (tokens, answer, load/prefill/decode timings, bytes). The PC
+  baseline method tries this first and falls back to the Dart worker, so the two
+  engines are never mixed in one run.
+
+### Engine selection and fallback
+
+- On Linux, Windows and macOS the PC stage uses `auto` by default: Rust core
+  when a binary is found and no fake test seam is set, otherwise the original
+  Dart `SplitStage` fallback. If the Rust process is missing, fails to start
+  or exits, `auto` logs the reason and uses Dart for new connections.
+- Binary lookup order: `NEXUS_CORE_BIN`, the app folder or bundle `lib/`, then
+  `build/nexus_core/nexus-core`, then `nexus_core/target/release|debug/nexus-core`
+  relative to the app/current folder.
+- `NEXUS_SPLIT_ENGINE=dart` forces the old Dart stage even when the binary is
+  present (for comparison and rollback). `NEXUS_SPLIT_ENGINE=rust` forces Rust;
+  if the binary is missing the PC closes the split pipe instead of falling back.
+- `tool/build_nexus_core.sh` runs `cargo build --release --locked` and copies
+  the binary to `build/nexus_core/nexus-core`. Linux CMake calls it when cargo is
+  found and installs the binary beside the app; the two Linux e2e scripts copy
+  it into the bundle when present. Without cargo the build still works and the
+  PC falls back to Dart.
+
+### Tests and measured evidence (Linux)
+
+- `cargo test --manifest-path nexus_core/Cargo.toml`: **37 passed, 0 failed**
+  (crypto/HKDF vector, protocol round-trips, caps, plaintext/auth refusals, a
+  Dart-sealed frame opens in Rust, reference hashes match Dart, layer plans
+  8/16, stage full flow/permission/mismatch/ordering/timeout/abort, bridge
+  reference flow/wrong key/revocation/codec).
+- Focused Dart split matrix (`split_protocol`, `split_reference_model`,
+  `split_state_machine`, `split_metrics`, `split_lab_service`, `split_lab_page`,
+  `split_guard`, `split_real_model`, `split_llama_worker`, `split_rust_core`,
+  `version`): **90 passed, 3 skipped** without the model env (the two opt-in
+  real-model tests and the existing GGUF worker smoke). New tests cover engine
+  preference parsing, binary lookup, record framing/caps, a real `nexus-core
+  bridge` sealed reference flow with permission revocation, PC default Rust
+  flow, missing-binary fallback to Dart, and forced Dart with a binary present.
+- Real Llama 3.2 1B Q4_K_M on the Linux test host (SHA-256 matches the pinned
+  `3f5a2242…dcc1`, 807,694,368 bytes), run with
+  `NEXUS_SPLIT_MODEL_PATH=… flutter test test/split_lab_service_test.dart`:
+  - `real Llama split: Dart phone prefix and Rust PC suffix match baseline`:
+    **passed** — 8 tokens, split token ids equal the Rust full-model baseline
+    tokens, answers equal. The test uses the Flutter test process as the phone
+    role (Dart `LlamaSplitWorker`, layers 0–7), the real Rust `nexus-core
+    bridge` process as the PC role (layers 8–15), and the in-memory test link
+    rather than UDP/iroh or a phone.
+  - `real Llama split: Rust PC stage vs Dart PC stage timings`: **passed** —
+    Rust and Dart token ids were identical. On this 2-vCPU cloud Linux host
+    (in-memory link, 2 threads, same phone prefix; not TV's phone/PC):
+
+    | PC stage | Total ms | First token ms | Prepare ms | Prefill ms | Decode tok/s |
+    | --- | ---: | ---: | ---: | ---: | ---: |
+    | Dart (old path) | 1015 | 654 | 6 | 318 | 19.3 |
+    | Rust core | 866 | 582 | 4 | 261 | 24.5 |
+
+    That is 149 ms less total time (about 15% faster) and 5.2 more decode
+    tokens/s (about 27% higher) on this host. These are harness numbers only;
+    the real phone + PC comparison must be re-measured on TV's hardware.
+  - `nexus-core baseline` on the same host and model: answer "Paris is the
+    capital of France.", 8 tokens, load 610 ms, first token 427 ms, total
+    672 ms, decode 28.6 tok/s, 2 threads (one run).
+  - `test/split_rust_core_test.dart` also passed against the compiled binary:
+    37 Rust unit tests plus the Dart/Rust cross-language sealed reference flow
+    and revocation path.
+- `flutter analyze --no-fatal-infos --no-fatal-warnings`: 205 issues, 0 errors;
+  the warnings are pre-existing in `lib/main_ui.dart` and
+  `lib/ui/settings_tab.dart`; no errors or warnings in the new Rust/Dart files.
+
+### Not yet checked on TV's devices
+
+- The real phone + PC Llama split (phone layers 0–7, PC 8–15 through the Rust
+  binary over UDP 51823), the release APK/Linux bundle build, install on
+  `dev.nexus.nexus`, and the before/after speed on TV's actual hardware were
+  **not run** in this session. The cloud workspace has no Android SDK, `adb`,
+  GTK development files or phone link, and the PC desktop control could not
+  capture the screen or open a terminal (screen locked / desktop not
+  unlockable from here). No install or device result is claimed.
+- To finish: unlock TV's PC and keep the phone unlocked/connected (and Nexus
+  foreground on the charger for the phone run), make this branch available to
+  the PC checkout, then run `tool/build_nexus_core.sh`, `flutter build linux
+  --release`, `flutter build apk --release` and install with `adb install -r`.
+  Then run `tool/split_lab_real_e2e.sh` for the Linux baseline and the phone
+  lab run with `NEXUS_SPLIT_ENGINE=rust` versus `NEXUS_SPLIT_ENGINE=dart`; the
+  UDP 51823 firewall rule must exist on the PC.
+
 ## Honest status
 
 - Phase A is implemented and testable on the phone and PC, unchanged.
@@ -650,6 +757,10 @@ normal chat on the phone: `docs/evidence/model_split_chat_20261218/`.
   discovery are disabled, and the Settings status sentence says so. The PC
   fixed UDP port is 51823; the `10.66.167.0/24`, `10.1.3.0/24` and
   `192.168.1.0/24` rules were added for the phone networks used during testing.
+- Since 1.3.0 the PC split stage uses the Rust core by default with the Dart
+  stage as fallback when the binary is missing; the Rust crate, protocol and
+  real-model Linux harness tests pass. The real phone + PC run, device builds
+  and installs for 1.3.0 are still pending (see "Step 3").
 - Real failure checks passed: PC stage off before the run, PC stage killed
   after the first token, and permission revoked mid-run each showed a plain
   sentence and reset the buttons with no hang. Still not measured: phone lock

@@ -15,6 +15,9 @@ fi
 if [ ! -f "$(dirname "$APP")/libirohdart_ffi.so" ] && [ -n "${NEXUS_IROH_LIB:-}" ]; then
   cp "$NEXUS_IROH_LIB" "$(dirname "$APP")/libirohdart_ffi.so"
 fi
+if [ ! -x "$(dirname "$APP")/nexus-core" ] && [ -x "$ROOT/build/nexus_core/nexus-core" ]; then
+  cp "$ROOT/build/nexus_core/nexus-core" "$(dirname "$APP")/nexus-core"
+fi
 
 DIR="$(mktemp -d /tmp/nexus_split_e2e.XXXXXX)"
 STAGE_PID=""

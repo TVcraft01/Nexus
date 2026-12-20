@@ -125,6 +125,25 @@ install(FILES "${NEXUS_SPLIT_LIB}"
   DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
+# Rust PC split engine: build it when cargo is present, then bundle it beside
+# the app. Without the binary the PC stage falls back to the Dart path.
+set(NEXUS_CORE_BIN "${CMAKE_CURRENT_SOURCE_DIR}/../build/nexus_core/nexus-core")
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin")
+if(CARGO_EXECUTABLE)
+  execute_process(
+    COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/../tool/build_nexus_core.sh"
+    RESULT_VARIABLE NEXUS_CORE_BUILD_RESULT
+  )
+  if(NOT NEXUS_CORE_BUILD_RESULT EQUAL 0)
+    message(FATAL_ERROR "Could not build nexus_core; run tool/build_nexus_core.sh")
+  endif()
+endif()
+if(EXISTS "${NEXUS_CORE_BIN}")
+  install(PROGRAMS "${NEXUS_CORE_BIN}"
+    DESTINATION "${CMAKE_INSTALL_PREFIX}"
+    COMPONENT Runtime)
+endif()
+
 # Copy the native assets provided by the build.dart from all packages.
 set(NATIVE_ASSETS_DIR "${PROJECT_BUILD_DIR}native_assets/linux/")
 install(DIRECTORY "${NATIVE_ASSETS_DIR}"
