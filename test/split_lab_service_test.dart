@@ -13,7 +13,9 @@ import 'package:nexus/core/identity.dart';
 import 'package:nexus/core/store.dart';
 import 'package:nexus/mesh/iroh_link.dart';
 import 'package:nexus/mesh/mesh_service.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:nexus/split/reference_model.dart';
+import 'package:nexus/split/rust_core_bridge.dart';
 import 'package:nexus/split/llama_split_engine.dart';
 import 'package:nexus/split/split_models.dart';
 import 'package:nexus/split/split_lab_service.dart';
@@ -267,6 +269,8 @@ Future<_Labs> _buildLabs({
   Future<int?> Function()? freeMemory,
   SplitPrefixCompute Function()? realPrefixFactory,
   SplitSuffixCompute Function()? realSuffixFactory,
+  SplitEnginePreference enginePreference = SplitEnginePreference.dart,
+  String? rustCoreBinaryOverride,
 }) async {
   final Directory tmp = await Directory.systemTemp.createTemp('nexus_split_lab');
   final _FakeNetwork net = _FakeNetwork();
@@ -329,6 +333,8 @@ Future<_Labs> _buildLabs({
     realModelPathOverride: realModelPathPc,
     freeMemoryOverride: freeMemory,
     realSuffixFactory: realSuffixFactory,
+    enginePreference: enginePreference,
+    rustCoreBinaryOverride: rustCoreBinaryOverride,
   );
   final SplitLabService labPhone = SplitLabService(
     mesh: meshPhone,
@@ -533,6 +539,148 @@ void main() {
       await labs.close();
     }
   });
+
+  test('PC uses the Rust core by default when the binary exists', () async {
+    final String? binary = resolveRustCoreBinary();
+    if (binary == null) {
+      markTestSkipped('nexus-core binary not built; run cargo build');
+      return;
+    }
+    final _Labs labs = await _buildLabs(
+      enginePreference: SplitEnginePreference.auto,
+      rustCoreBinaryOverride: binary,
+    );
+    try {
+      final SplitRunResult result = await labs.labPhone.runOnPeer('pc-1');
+      expect(result.ok, isTrue, reason: result.errorCode);
+      expect(result.tokens, isNotEmpty);
+      expect(result.tokens, result.oneDeviceTokens);
+      expect(result.matchedOneDevice, isTrue);
+      expect(result.metrics.failures, 0);
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('missing Rust binary falls back to the Dart stage', () async {
+    final _Labs labs = await _buildLabs(
+      enginePreference: SplitEnginePreference.auto,
+      rustCoreBinaryOverride: '/definitely/not/here/nexus-core',
+    );
+    try {
+      final SplitRunResult result = await labs.labPhone.runOnPeer('pc-1');
+      expect(result.ok, isTrue, reason: result.errorCode);
+      expect(result.tokens, result.oneDeviceTokens);
+      expect(result.matchedOneDevice, isTrue);
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('NEXUS_SPLIT_ENGINE=dart keeps the old Dart stage even with a binary',
+      () async {
+    final String? binary = resolveRustCoreBinary();
+    final _Labs labs = await _buildLabs(
+      rustCoreBinaryOverride: binary,
+    );
+    try {
+      final SplitRunResult result = await labs.labPhone.runOnPeer('pc-1');
+      expect(result.ok, isTrue, reason: result.errorCode);
+      expect(result.matchedOneDevice, isTrue);
+    } finally {
+      await labs.close();
+    }
+  });
+
+  test('real Llama split: Dart phone prefix and Rust PC suffix match baseline',
+      () async {
+    final String model =
+        (Platform.environment['NEXUS_SPLIT_MODEL_PATH'] ?? '').trim();
+    final String? binary = resolveRustCoreBinary();
+    if (model.isEmpty || !File(model).existsSync() || binary == null) {
+      markTestSkipped(
+        'set NEXUS_SPLIT_MODEL_PATH and build nexus-core and libnexus_split.so',
+      );
+      return;
+    }
+    final _Labs labs = await _buildLabs(
+      realModelPathPhone: () async => model,
+      realModelPathPc: () async => model,
+      enginePreference: SplitEnginePreference.auto,
+      rustCoreBinaryOverride: binary,
+    );
+    try {
+      final RealBaselineResult? baseline =
+          await labs.labPc.runRealOnOneDevice();
+      expect(baseline, isNotNull);
+      final RealRunReport split = await labs.labPhone.runRealOnPeer('pc-1');
+      expect(split.result.ok, isTrue, reason: split.result.errorCode);
+      expect(split.result.tokens, isNotEmpty);
+      expect(split.result.tokens, baseline!.tokens);
+      expect(split.answer, baseline.answer);
+      debugPrint(
+        'NEXUS real Rust split: tokens=${split.result.tokens.length} '
+        'splitTotalMs=${split.result.metrics.totalMs} '
+        'baselineTotalMs=${baseline.totalMs} match=true',
+      );
+    } finally {
+      await labs.close();
+    }
+  }, timeout: const Timeout(Duration(minutes: 3)));
+
+  test('real Llama split: Rust PC stage vs Dart PC stage timings', () async {
+    final String model =
+        (Platform.environment['NEXUS_SPLIT_MODEL_PATH'] ?? '').trim();
+    final String? binary = resolveRustCoreBinary();
+    if (model.isEmpty || !File(model).existsSync() || binary == null) {
+      markTestSkipped(
+        'set NEXUS_SPLIT_MODEL_PATH and build nexus-core and libnexus_split.so',
+      );
+      return;
+    }
+    Future<List<RealRunReport>> runEngine(SplitEnginePreference engine) async {
+      final _Labs labs = await _buildLabs(
+        realModelPathPhone: () async => model,
+        realModelPathPc: () async => model,
+        enginePreference: engine,
+        rustCoreBinaryOverride: binary,
+      );
+      try {
+        final List<RealRunReport> out = <RealRunReport>[];
+        for (int i = 0; i < 2; i++) {
+          final RealRunReport report =
+              await labs.labPhone.runRealOnPeer('pc-1');
+          expect(report.result.ok, isTrue, reason: report.result.errorCode);
+          out.add(report);
+        }
+        return out;
+      } finally {
+        await labs.close();
+      }
+    }
+
+    final List<RealRunReport> dartRuns =
+        await runEngine(SplitEnginePreference.dart);
+    final List<RealRunReport> rustRuns =
+        await runEngine(SplitEnginePreference.rust);
+    expect(rustRuns.first.result.tokens, dartRuns.first.result.tokens);
+    for (int i = 0; i < 2; i++) {
+      for (final (String name, RealRunReport r) in <(String, RealRunReport)>[
+        ('dart', dartRuns[i]),
+        ('rust', rustRuns[i]),
+      ]) {
+        debugPrint(
+          'NEXUS real PC stage $name run=${i + 1}: '
+          'totalMs=${r.result.metrics.totalMs} '
+          'firstTokenMs=${r.result.metrics.firstTokenMs} '
+          'prepareMs=${r.result.metrics.prepareMs} '
+          'prefillMs=${r.result.metrics.prefillMs} '
+          'decodeTokPerSec=${r.result.metrics.decodeTokensPerSecond.toStringAsFixed(1)} '
+          'tokens=${r.result.tokens.length}',
+        );
+      }
+    }
+  }, timeout: const Timeout(Duration(minutes: 3)));
 
   test('default off: no handler, no dial, disabled result', () async {
     final _Labs labs = await _buildLabs(enabled: false);

@@ -36,6 +36,8 @@ migrate_working_dir/
 # purpose: `iroh_quic`'s loader looks in `rust/target/debug/` first, so a local
 # build is found without a toolchain install. 1.5 GB of output, never source.
 /rust/target/
+# Rust core build output (nexus_core/); the binary is bundled on the PC side.
+/nexus_core/target/
 # The pictures the phone tests take (`tool/iphone_ui_tests.sh`). Output, not
 # source: they are the proof of one run on one phone, not something to commit.
 /screenshots/
