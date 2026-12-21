@@ -472,11 +472,11 @@ fn prefs_path() -> PathBuf {
     app_support_dir().join("shared_preferences.json")
 }
 
-fn state_path() -> PathBuf {
+pub(crate) fn state_path() -> PathBuf {
     app_support_dir().join("nexus").join("state.json")
 }
 
-fn read_json_object(path: &Path) -> serde_json::Map<String, serde_json::Value> {
+pub(crate) fn read_json_object(path: &Path) -> serde_json::Map<String, serde_json::Value> {
     fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
@@ -484,7 +484,7 @@ fn read_json_object(path: &Path) -> serde_json::Map<String, serde_json::Value> {
         .unwrap_or_default()
 }
 
-fn write_json_atomic(path: &Path, value: &serde_json::Value) -> Result<(), String> {
+pub(crate) fn write_json_atomic(path: &Path, value: &serde_json::Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -531,6 +531,71 @@ pub fn write_pref_bool(key: &str, value: bool) -> Result<(), String> {
     write_json_atomic(&path, &serde_json::Value::Object(map))
 }
 
+/// The whole state map (read-only snapshot for the mesh service).
+pub(crate) fn read_state() -> serde_json::Map<String, serde_json::Value> {
+    read_json_object(&state_path())
+}
+
+/// The mesh TCP port from `state.json` → `settings.port` (default 51820).
+pub fn mesh_port() -> u16 {
+    read_state()
+        .get("settings")
+        .and_then(|s| s.get("port"))
+        .and_then(|v| v.as_u64())
+        .filter(|p| *p > 0 && *p <= 65535)
+        .map(|p| p as u16)
+        .unwrap_or(51820)
+}
+
+/// Adds or replaces one mesh pairing row in `state.json`, keeping every other
+/// key intact. The pairing secret is written to state only; callers never log
+/// or display it.
+pub fn upsert_paired_row(
+    id: &str,
+    name: &str,
+    platform: &str,
+    address: &str,
+    port: u16,
+    secret: &str,
+) -> Result<(), String> {
+    let path = state_path();
+    let mut root = read_json_object(&path);
+    let list = root
+        .entry("paired".to_string())
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    if !list.is_array() {
+        *list = serde_json::Value::Array(Vec::new());
+    }
+    let now = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f").to_string();
+    let row = serde_json::json!({
+        "id": id,
+        "name": name,
+        "platform": platform,
+        "localName": false,
+        "address": address,
+        "addresses": [address],
+        "port": port,
+        "pairingSecret": secret,
+        "pairingProtocol": 0,
+        "lastVerified": now,
+        "announcedCaps": [],
+        "capabilitiesAnnounced": false,
+        "announcedCapsVerified": false,
+        "irohTicket": "",
+    });
+    if let Some(items) = list.as_array_mut() {
+        if let Some(existing) = items
+            .iter_mut()
+            .find(|item| item.get("id").and_then(|v| v.as_str()) == Some(id))
+        {
+            *existing = row;
+        } else {
+            items.push(row);
+        }
+    }
+    write_json_atomic(&path, &serde_json::Value::Object(root))
+}
+
 /// Local settings read from `state.json` → `settings`.
 #[derive(Clone, Debug)]
 pub struct AppSettings {
@@ -540,6 +605,7 @@ pub struct AppSettings {
     pub pairing_enabled: bool,
     pub file_share: bool,
     pub split_lab_enabled: bool,
+    pub broadcast_discovery: bool,
 }
 
 impl Default for AppSettings {
@@ -551,6 +617,7 @@ impl Default for AppSettings {
             pairing_enabled: false,
             file_share: false,
             split_lab_enabled: false,
+            broadcast_discovery: true,
         }
     }
 }
@@ -572,6 +639,7 @@ pub fn load_settings() -> AppSettings {
         pairing_enabled: get("pairingEnabled", false),
         file_share: get("fileShare", false),
         split_lab_enabled: get("splitLabEnabled", false),
+        broadcast_discovery: get("broadcastDiscovery", true),
     }
 }
 
