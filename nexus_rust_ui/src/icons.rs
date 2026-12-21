@@ -43,6 +43,7 @@ pub enum Icon {
     File,
     Check,
     Play,
+    TouchApp,
 }
 
 pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -252,6 +253,24 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
             round_rect(7.0, 3.5, 17.0, 20.5, 4.5);
             line((12.0, 3.5), (12.0, 10.0));
             line((7.0, 10.0), (17.0, 10.0));
+        }
+        Icon::TouchApp => {
+            poly(&[(10.5, 12.5), (10.5, 5.5)]);
+            arc(12.0, 5.5, 1.5, 180.0, 360.0);
+            line((13.5, 5.5), (13.5, 12.5));
+            poly(&[
+                (13.5, 12.5),
+                (13.5, 11.0),
+                (16.5, 11.0),
+                (18.5, 14.0),
+                (18.5, 18.0),
+                (16.5, 20.5),
+                (10.5, 20.5),
+                (8.0, 17.0),
+                (9.5, 15.5),
+                (10.5, 16.5),
+                (10.5, 12.5),
+            ]);
         }
         Icon::LinkOff => {
             poly(&[(9.0, 8.0), (7.0, 10.0), (7.0, 13.0), (9.5, 15.5)]);

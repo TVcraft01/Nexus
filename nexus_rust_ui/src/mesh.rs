@@ -814,6 +814,32 @@ impl MeshService {
     // Permissions over the mesh channel
     // ------------------------------------------------------------------
 
+    /// Adds a permission request raised outside the mesh TCP handler (for
+    /// example the file-link control channel) to the same Devices card queue.
+    pub fn queue_external_permission_request(
+        &self,
+        from_id: &str,
+        from_name: &str,
+        permission: &str,
+        reason: &str,
+    ) {
+        let id = format!(
+            "perm-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_micros())
+                .unwrap_or(0)
+        );
+        queue_permission_request(
+            &self.shared,
+            id,
+            from_id,
+            from_name,
+            vec![permission.to_string()],
+            reason,
+        );
+    }
+
     pub fn pending_permission_request(&self) -> Option<PendingPermissionRequest> {
         self.shared
             .lock()
@@ -1639,7 +1665,7 @@ fn not_allowed_yet(shared: &Arc<Mutex<Inner>>, permission: &str) -> String {
         }
     };
     format!(
-        "Not allowed yet — {name} has not allowed Nexus to {phrase}. Ask {name} in Settings → Permissions, then try again."
+        "Not allowed yet — {name} has not allowed Nexus to {phrase}. Ask {name} in Settings > Permissions, then try again."
     )
 }
 
