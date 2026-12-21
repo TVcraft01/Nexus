@@ -10,6 +10,7 @@
 
 mod app;
 mod icons;
+mod mesh;
 mod nexus;
 mod screens;
 mod theme;

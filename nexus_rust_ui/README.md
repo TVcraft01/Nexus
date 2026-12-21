@@ -34,7 +34,14 @@ Local wiring, same sources as the Flutter PC app:
   `nexus/state.json` (`paired`), merged like the Flutter `meshOnlyRows`;
 - reads and writes shared settings in `nexus/state.json` (`settings.*`),
   `shared_preferences.json` (`flutter.nexus.advancedMode`,
-  `flutter.nexus.system.prompt`), and reads RAM from `/proc/meminfo`.
+  `flutter.nexus.system.prompt`, `flutter.ollama_model_name`,
+  `flutter.nexus.splitPeer`), and reads RAM from `/proc/meminfo`;
+- runs the same native mesh protocol as the Flutter app on this PC: TCP mesh
+  port (default 51820) presence with signed heartbeat and AES-256-GCM,
+  UDP 51822 discovery (multicast, broadcast and loopback), the `nexus_pair`
+  QR payload and 5-minute pairing code, inbound `pair-request` acceptance and
+  outbound pair-by-code. Pairing secrets stay in `state.json` and memory and
+  are never logged.
 
 ## Build and run
 
@@ -102,11 +109,20 @@ of 6.61 ms per frame.
 
 - PC only: the phone app (Android/iOS touch UI, startup, battery, thermal
   limits, platform channels) is not covered here.
-- The Rust app does not start the mesh service. Presence, pairing, discovery,
-  Send file, Check connection, Remote control, Send clipboard, Peer requests,
-  Permissions, Pair Phone, server control, automations, updates and split lab
-  runs show an honest notice and are not wired. Devices in `state.json` are
-  drawn offline; this PC's own row is online.
+- Devices shows real mesh state: paired peers are Online only after a verified
+  presence frame or a fresh discovery announce, otherwise Offline. Pair a
+  device (and Settings → Pair Phone) opens the real Pair dialog: Show my code
+  draws the QR and code with its reachable address/port, and Enter a code pairs
+  with another Nexus device. Discover nearby runs for 7 seconds and lists
+  unpaired devices heard on UDP 51822; clicking one opens Enter a code with its
+  address and port filled in. This needs another Nexus device on the network
+  to see a successful online peer or pair; a phone or real LAN peer was not
+  available here.
+- Send file, Check connection, Remote control (file transfer on 51821 and the
+  control channel), Send clipboard, Connections, Peer requests, Permissions,
+  Automations, Server Agent, Check for Updates and split lab runs show an
+  honest notice; iroh and the file-transfer service are not in this build.
+  The split lab states that the direct iroh link is unavailable.
 - Unpair edits the local pairing records (`shared_preferences.json` and
   `state.json`); deleting and opening a local file use the filesystem and
   `xdg-open`. Sort with AI groups by file type (no model call).

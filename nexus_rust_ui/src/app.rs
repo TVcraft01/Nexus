@@ -154,7 +154,9 @@ impl NexusApp {
                     self.models_loaded = true;
                     match result {
                         Ok(models) => {
-                            self.selected_model = nexus::pick_model(&models);
+                            let saved = nexus::read_pref_string("ollama_model_name")
+                                .filter(|name| models.iter().any(|m| m == name));
+                            self.selected_model = saved.or_else(|| nexus::pick_model(&models));
                             self.models = models;
                         }
                         Err(error) => {
@@ -640,6 +642,7 @@ impl NexusApp {
                                                 self.selected_model.as_deref() == Some(model.as_str());
                                             if ui.selectable_label(selected, model).clicked() {
                                                 self.selected_model = Some(model.clone());
+                                                let _ = nexus::write_pref_string("ollama_model_name", model);
                                             }
                                         }
                                     });
@@ -827,6 +830,7 @@ impl eframe::App for NexusApp {
         let now = Instant::now();
         self.poll_backend(&ctx);
         self.bench_frame(&ctx, now);
+        self.screens.poll_mesh(&ctx);
 
         self.sidebar(ui);
         if self.screens.tab == Tab::Home {

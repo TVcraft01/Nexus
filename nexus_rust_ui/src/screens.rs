@@ -6,6 +6,7 @@
 //! Documents and Downloads, /proc/meminfo, and the Ollama model list owned by
 //! the app's backend thread.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -14,14 +15,16 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align2, Color32, CornerRadius, Layout, Margin, Pos2, Rect, Sense, Stroke};
 
 use crate::icons::{draw_icon, Icon};
+use crate::mesh::{self, MeshService, NearbyDevice};
 use crate::nexus::{self, Device, LocalFileEntry, LocalFolder, MeshPeer};
 use crate::theme::*;
 
 const NEXUS_VERSION: &str = "1.3.0";
-const MESH_NOTE: &str = "Needs the mesh service — not in this Rust build yet.";
 const GALLERY_NOTE: &str = "The model list comes from Ollama on this PC (127.0.0.1:11434).";
 const SPLIT_NOTE: &str =
-    "Split runs need the mesh service, iroh and a paired phone. Not in this Rust build yet.";
+    "Split runs need the iroh link and a paired phone. Not in this Rust build yet.";
+const FILE_NOTE: &str =
+    "This action needs the file-transfer link (port 51821), which is not in this Rust build yet.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -51,6 +54,20 @@ enum Modal {
     },
     Theme,
     Gallery,
+    Pair,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairView {
+    Show,
+    Enter,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModalChoice {
+    None,
+    Confirm,
+    Cancel,
 }
 
 enum Trailing<'a> {
@@ -107,10 +124,21 @@ pub struct Screens {
     ai_groups: Option<Vec<(String, Vec<LocalFileEntry>)>>,
     modal: Option<Modal>,
     split_peer: Option<String>,
-    discovery_status: String,
     prompt: String,
     toast: Option<(String, Instant)>,
     total_ram: Option<u64>,
+    mesh: MeshService,
+    device_bases: HashMap<String, String>,
+    pair_view: PairView,
+    pair_waiting: bool,
+    pair_error: Option<String>,
+    pair_code: String,
+    pair_input: String,
+    pair_addr: String,
+    pair_port: String,
+    pair_qr: Option<(String, Vec<Vec<bool>>)>,
+    discover_until: Option<Instant>,
+    discover_started: bool,
 }
 
 impl Screens {
@@ -118,7 +146,16 @@ impl Screens {
         let snapshot = nexus::load_devices();
         let advanced = nexus::read_pref_bool("nexus.advancedMode").unwrap_or(true);
         let prompt = nexus::read_pref_string("nexus.system.prompt").unwrap_or_default();
-        let split_peer = snapshot.mesh_peers.first().map(|p| p.id.clone());
+        let saved_peer = nexus::read_pref_string("nexus.splitPeer");
+        let split_peer = saved_peer
+            .filter(|id| snapshot.mesh_peers.iter().any(|p| &p.id == id))
+            .or_else(|| snapshot.mesh_peers.first().map(|p| p.id.clone()));
+        let mesh = MeshService::start();
+        let device_bases = snapshot
+            .rows
+            .iter()
+            .map(|d| (d.id.clone(), d.detail.clone()))
+            .collect();
         Self {
             tab: Tab::Home,
             advanced,
@@ -129,10 +166,21 @@ impl Screens {
             ai_groups: None,
             modal: None,
             split_peer,
-            discovery_status: "Not looking for devices.".to_string(),
             prompt,
             toast: None,
             total_ram: nexus::total_ram_bytes(),
+            mesh,
+            device_bases,
+            pair_view: PairView::Show,
+            pair_waiting: false,
+            pair_error: None,
+            pair_code: String::new(),
+            pair_input: String::new(),
+            pair_addr: String::new(),
+            pair_port: String::new(),
+            pair_qr: None,
+            discover_until: None,
+            discover_started: false,
         }
     }
 
@@ -148,6 +196,11 @@ impl Screens {
 
     fn reload_devices(&mut self) {
         let snapshot = nexus::load_devices();
+        self.device_bases = snapshot
+            .rows
+            .iter()
+            .map(|d| (d.id.clone(), d.detail.clone()))
+            .collect();
         self.devices = snapshot.rows;
         self.mesh_peers = snapshot.mesh_peers;
         if let Some(peer) = &self.split_peer {
@@ -160,6 +213,106 @@ impl Screens {
     fn reload_files(&mut self) {
         self.folders = Some(nexus::read_local_folders());
         self.ai_groups = None;
+    }
+    pub fn poll_mesh(&mut self, ctx: &egui::Context) {
+        if self.pair_waiting && !self.mesh.pairing_in_flight() {
+            if let Some(result) = self.mesh.take_pair_result() {
+                self.pair_waiting = false;
+                match result {
+                    Ok(name) => {
+                        self.reload_devices();
+                        self.close_pair_state();
+                        self.modal = None;
+                        self.toast(format!("Paired with {name}."));
+                    }
+                    Err(error) => {
+                        self.pair_error = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(name) = self.mesh.take_paired_event() {
+            self.reload_devices();
+            if matches!(self.modal, Some(Modal::Pair)) {
+                self.close_pair_state();
+                self.modal = None;
+                self.toast(format!("Paired with {name}."));
+            }
+        }
+        // Presence is live: overlay verified online state and fresh discovery
+        // addresses on the rows loaded from state.json.
+        let bases = &self.device_bases;
+        for device in &mut self.devices {
+            if device.is_this_device {
+                device.online = true;
+                continue;
+            }
+            let base = bases
+                .get(&device.id)
+                .cloned()
+                .unwrap_or_else(|| device.detail.clone());
+            if let Some((address, _port)) = self.mesh.heard_nearby(&device.id) {
+                device.online = true;
+                device.detail = format!("Seen just now at {address}");
+            } else {
+                device.online = self.mesh.is_online(&device.id);
+                device.detail = base;
+            }
+        }
+        let discovering = self
+            .discover_until
+            .map(|until| until > Instant::now())
+            .unwrap_or(false);
+        if self.pair_waiting || discovering {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    fn close_pair_state(&mut self) {
+        self.mesh.cancel_pairing();
+        self.pair_view = PairView::Show;
+        self.pair_error = None;
+        self.pair_waiting = false;
+        self.pair_code.clear();
+        self.pair_input.clear();
+        self.pair_addr.clear();
+        self.pair_port.clear();
+        self.pair_qr = None;
+    }
+
+    fn open_pair(&mut self, enter_code: bool, prefill: Option<(String, u64)>) {
+        self.close_pair_state();
+        if enter_code {
+            self.pair_view = PairView::Enter;
+            if let Some((address, port)) = prefill {
+                self.pair_addr = address;
+                if port > 0 {
+                    self.pair_port = port.to_string();
+                }
+            }
+            if self.pair_port.is_empty() {
+                self.pair_port = nexus::mesh_port().to_string();
+            }
+        } else {
+            self.pair_view = PairView::Show;
+            self.refresh_pair_session();
+        }
+        self.modal = Some(Modal::Pair);
+    }
+
+    fn refresh_pair_session(&mut self) {
+        if let Some((code, _)) = self.mesh.pending_code() {
+            if self.pair_qr.as_ref().map(|(c, _)| c == &code).unwrap_or(false) {
+                self.pair_code = code;
+                return;
+            }
+        }
+        let session = self.mesh.begin_pairing();
+        let qr = mesh::qr_matrix(&session.payload);
+        self.pair_code = session.code;
+        self.pair_qr = qr.map(|m| (self.pair_code.clone(), m));
     }
 
     fn toast(&mut self, text: impl Into<String>) {
@@ -193,6 +346,8 @@ impl Screens {
         models_loaded: bool,
         list_error: Option<&str>,
     ) {
+        let ctx = ui.ctx().clone();
+        self.poll_mesh(&ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG))
             .show(ui, |ui| match self.tab {
@@ -202,7 +357,6 @@ impl Screens {
                 Tab::SplitLab => self.split_lab_ui(ui, fonts),
                 Tab::Home => {}
             });
-        let ctx = ui.ctx().clone();
         self.show_toast(&ctx, fonts);
         self.show_modal(&ctx, fonts, models, selected_model, models_loaded, list_error);
     }
@@ -254,7 +408,7 @@ impl Screens {
             if browse_notice {
                 self.notice(
                     "Paired device",
-                    format!("Browsing another device's folders needs the mesh service. {MESH_NOTE}"),
+                    "Browsing another device's folders needs the file-transfer service, which is not in this Rust build yet.".to_string(),
                 );
             }
 
@@ -361,22 +515,33 @@ impl Screens {
             Some(Icon::Plus),
             "devices-add",
         );
-        if add {
-            self.notice(
-                "Pair a device",
-                format!("Pairing shows a code on this device or scans one from another device. {MESH_NOTE}"),
-            );
-        }
+        let mut open_pair_show = add;
+        let open_pair_enter: Option<(String, u64)> = None;
         let mut forget: Option<(String, String)> = None;
-        let mut pair_again = false;
+        let mut pair_again_for: Option<(String, u64)> = None;
         let mut action_clicked: Option<usize> = None;
         let mut toggle_pairing: Option<bool> = None;
         let mut toggle_share: Option<bool> = None;
+        let mut discover_clicked = false;
+        let mut nearby_clicked: Option<(String, u64)> = None;
         let devices = self.devices.clone();
         let total_ram = self.total_ram;
         let pairing = self.settings.pairing_enabled;
         let file_share = self.settings.file_share;
-        let discovery_status = self.discovery_status.clone();
+        let discovering = self
+            .discover_until
+            .map(|until| until > Instant::now())
+            .unwrap_or(false);
+        let discovery_status = if discovering {
+            "Listening on this network for other Nexus devices…".to_string()
+        } else {
+            self.mesh.nearby_status()
+        };
+        let nearby: Vec<NearbyDevice> = if self.discover_started {
+            self.mesh.nearby_unpaired()
+        } else {
+            Vec::new()
+        };
 
         tab_body(ui, "nexus-devices-scroll", |ui| {
             section_label(ui, fonts, "Paired devices", true);
@@ -385,7 +550,10 @@ impl Screens {
                 match device_card(ui, fonts, device, online, total_ram) {
                     CardEvent::None => {}
                     CardEvent::Unpair => forget = Some((device.id.clone(), device.name.clone())),
-                    CardEvent::PairAgain => pair_again = true,
+                    CardEvent::PairAgain => {
+                        let address = device.addresses.first().cloned().unwrap_or_default();
+                        pair_again_for = Some((address, device.port));
+                    }
                     CardEvent::Action(index) => action_clicked = Some(index),
                 }
                 ui.add_space(10.0);
@@ -460,19 +628,52 @@ impl Screens {
             )
             .clicked
             {
-                pair_again = true;
+                open_pair_show = true;
             }
-            padded_paragraph(ui, fonts, MESH_NOTE, TEXT_MUTED, 4.0);
 
             ui.add_space(10.0);
-            if outlined_button(ui, fonts, "Discover nearby devices", Some(Icon::Radar), false) {
-                self.notice(
-                    "Discover nearby devices",
-                    format!("Nearby discovery listens on this network for other Nexus devices. {MESH_NOTE}"),
-                );
+            if outlined_button(
+                ui,
+                fonts,
+                if discovering {
+                    "Looking for devices…"
+                } else {
+                    "Discover nearby devices"
+                },
+                Some(Icon::Radar),
+                !discovering,
+            ) {
+                discover_clicked = true;
             }
             ui.add_space(8.0);
             padded_paragraph(ui, fonts, &discovery_status, TEXT_MUTED, 4.0);
+            if !nearby.is_empty() {
+                section_label(ui, fonts, "Nearby", false);
+                for device in &nearby {
+                    let subtitle = format!(
+                        "{} · {}:{}",
+                        platform_word(&device.platform),
+                        device.address,
+                        device.port
+                    );
+                    if row_ui(
+                        ui,
+                        fonts,
+                        &device.name,
+                        Some(&subtitle),
+                        Some(Icon::Radar),
+                        Trailing::Chevron,
+                        true,
+                        false,
+                        true,
+                    )
+                    .clicked
+                    {
+                        nearby_clicked = Some((device.address.clone(), device.port as u64));
+                    }
+                    ui.add_space(4.0);
+                }
+            }
             ui.add_space(20.0);
             padded_paragraph(
                 ui,
@@ -484,6 +685,10 @@ impl Screens {
             ui.add_space(12.0);
         });
 
+        if discover_clicked {
+            self.discover_started = true;
+            self.discover_until = Some(Instant::now() + Duration::from_secs(7));
+        }
         if let Some(value) = toggle_pairing {
             self.settings.pairing_enabled = value;
             self.save_state_toggle("pairingEnabled", value);
@@ -495,21 +700,22 @@ impl Screens {
         if let Some((id, name)) = forget {
             self.modal = Some(Modal::ConfirmUnpair { id, name });
         }
-        if pair_again {
-            self.notice(
-                "Pair a device",
-                format!("Pairing shows a code on this device or scans one from another device. {MESH_NOTE}"),
-            );
+        if open_pair_show {
+            self.open_pair(false, None);
+        }
+        if let Some(prefill) = open_pair_enter.or(pair_again_for).or(nearby_clicked) {
+            self.open_pair(true, Some(prefill));
         }
         if let Some(index) = action_clicked {
-            let label = ["Send file", "Check connection", "Remote control"]
-                .get(index)
-                .copied()
-                .unwrap_or("This action");
-            self.notice(
-                label,
-                format!("{label} talks to the paired device over the mesh. {MESH_NOTE}"),
-            );
+            let (label, body) = match index {
+                0 => ("Send file", FILE_NOTE),
+                1 => ("Check connection", FILE_NOTE),
+                _ => (
+                    "Remote control",
+                    "Remote control needs the mesh control channel, which is not in this Rust build yet.",
+                ),
+            };
+            self.notice(label, body);
         }
     }
 
@@ -539,7 +745,7 @@ impl Screens {
         let advanced = self.advanced;
         let chat_sync = self.settings.chat_sync_enabled;
         let split_on = self.settings.split_lab_enabled;
-        let discovery_status = self.discovery_status.clone();
+        let discovery_status = self.mesh.discovery_status_line();
 
         tab_body(ui, "nexus-settings-scroll", |ui| {
             section_label(ui, fonts, "Theme", true);
@@ -912,16 +1118,13 @@ impl Screens {
                 "Model split lab" => self.tab = Tab::SplitLab,
                 "Send this clipboard" => self.notice(
                     "Send this clipboard",
-                    format!("Clipboard sending goes to paired devices over the mesh. {MESH_NOTE}"),
+                    "Sending the clipboard to paired devices is not in this Rust build yet.",
                 ),
                 "Check for Updates" => self.notice(
                     "Check for Updates",
                     format!("This Rust build does not download updates. The Flutter app checks GitHub for the newest release.\n\nInstalled version: Nexus {NEXUS_VERSION}"),
                 ),
-                "Pair Phone" => self.notice(
-                    "Pair Phone",
-                    format!("Pairing a phone shows a code on this PC for the phone to scan. {MESH_NOTE}"),
-                ),
+                "Pair Phone" => self.open_pair(false, None),
                 other => self.notice(other, format!("The {other} page is not in this Rust build yet.")),
             }
         }
@@ -1051,6 +1254,7 @@ impl Screens {
             self.save_state_toggle("splitLabEnabled", value);
         }
         if let Some(peer) = select_peer {
+            let _ = nexus::write_pref_string("nexus.splitPeer", &peer);
             self.split_peer = Some(peer);
         }
         if run_clicked {
@@ -1087,6 +1291,11 @@ impl Screens {
             .show(ctx, |ui| {
                 ui.set_width(400.0);
                 match &modal {
+                    Modal::Pair => {
+                        if self.pair_modal_ui(ui, fonts) {
+                            closed = true;
+                        }
+                    }
                     Modal::Notice { title, body } => {
                         ui.label(
                             egui::RichText::new(title)
@@ -1106,7 +1315,7 @@ impl Screens {
                             ui.add_space(8.0);
                         }
                         ui.add_space(8.0);
-                        if modal_buttons(ui, fonts, "OK", false, None) {
+                        if modal_buttons(ui, fonts, "OK", false, None) == ModalChoice::Confirm {
                             closed = true;
                         }
                     }
@@ -1128,22 +1337,28 @@ impl Screens {
                             .wrap(),
                         );
                         ui.add_space(16.0);
-                        if modal_buttons(ui, fonts, "Unpair", true, Some("Cancel")) {
-                            match nexus::unpair_device(id) {
-                                Ok(()) => {
-                                    self.reload_devices();
-                                    self.toast(format!("Forgot {name}."));
+                        match modal_buttons(ui, fonts, "Unpair", true, Some("Cancel")) {
+                            ModalChoice::Confirm => {
+                                match nexus::unpair_device(id) {
+                                    Ok(()) => {
+                                        self.mesh.forget(id);
+                                        self.reload_devices();
+                                        self.toast(format!("Forgot {name}."));
+                                    }
+                                    Err(error) => {
+                                        self.modal = Some(Modal::Notice {
+                                            title: "Could not unpair".to_string(),
+                                            body: format!("Nexus could not update its pairing records ({error})."),
+                                        });
+                                        replaced = true;
+                                    }
                                 }
-                                Err(error) => {
-                                    self.modal = Some(Modal::Notice {
-                                        title: "Could not unpair".to_string(),
-                                        body: format!("Nexus could not update its pairing records ({error})."),
-                                    });
-                                    replaced = true;
-                                    closed = true;
-                                }
+                                closed = true;
                             }
-                            closed = true;
+                            ModalChoice::Cancel => {
+                                closed = true;
+                            }
+                            ModalChoice::None => {}
                         }
                     }
                     Modal::FileActions { path, name } => {
@@ -1172,7 +1387,7 @@ impl Screens {
                             closed = true;
                         }
                         ui.add_space(8.0);
-                        if modal_buttons(ui, fonts, "Close", false, None) {
+                        if modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm {
                             closed = true;
                         }
                     }
@@ -1194,21 +1409,27 @@ impl Screens {
                             .wrap(),
                         );
                         ui.add_space(16.0);
-                        if modal_buttons(ui, fonts, "Delete", true, Some("Cancel")) {
-                            match fs::remove_file(path) {
-                                Ok(()) => {
-                                    self.reload_files();
-                                    self.toast(format!("Deleted {name}."));
+                        match modal_buttons(ui, fonts, "Delete", true, Some("Cancel")) {
+                            ModalChoice::Confirm => {
+                                match fs::remove_file(path) {
+                                    Ok(()) => {
+                                        self.reload_files();
+                                        self.toast(format!("Deleted {name}."));
+                                    }
+                                    Err(error) => {
+                                        self.modal = Some(Modal::Notice {
+                                            title: "Could not delete".to_string(),
+                                            body: format!("Nexus could not delete this file ({error})."),
+                                        });
+                                        replaced = true;
+                                    }
                                 }
-                                Err(error) => {
-                                    self.modal = Some(Modal::Notice {
-                                        title: "Could not delete".to_string(),
-                                        body: format!("Nexus could not delete this file ({error})."),
-                                    });
-                                    replaced = true;
-                                }
+                                closed = true;
                             }
-                            closed = true;
+                            ModalChoice::Cancel => {
+                                closed = true;
+                            }
+                            ModalChoice::None => {}
                         }
                     }
                     Modal::Theme => {
@@ -1239,7 +1460,7 @@ impl Screens {
                             }
                         }
                         ui.add_space(8.0);
-                        if modal_buttons(ui, fonts, "Close", false, None) {
+                        if modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm {
                             closed = true;
                         }
                     }
@@ -1280,26 +1501,247 @@ impl Screens {
                                 let is_current = selected_model.as_deref() == Some(model.as_str());
                                 if gallery_model_row(ui, fonts, model, is_current) {
                                     *selected_model = Some(model.clone());
+                                    let _ = nexus::write_pref_string("ollama_model_name", model);
                                     closed = true;
                                 }
                             }
                         }
                         ui.add_space(8.0);
-                        if modal_buttons(ui, fonts, "Close", false, None) {
+                        if modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm {
                             closed = true;
                         }
                     }
                 }
             });
+        let is_pair = matches!(modal, Modal::Pair);
         if modal_response.should_close() {
+            if is_pair {
+                self.close_pair_state();
+            }
             self.modal = None;
         } else if replaced {
             // A new modal was set inside the closure; keep it.
         } else if closed {
+            if is_pair {
+                self.close_pair_state();
+            }
             self.modal = None;
         } else {
             self.modal = Some(modal);
         }
+    }
+
+    /// Draws the Pair a device modal. Returns true when its Close button was
+    /// clicked.
+    fn pair_modal_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) -> bool {
+        let mut closed = false;
+        ui.label(
+            egui::RichText::new("Pair a device")
+                .font(font(fonts, true, 18.0))
+                .color(TEXT_STRONG),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new("Two devices, one code. Nothing leaves the room.")
+                .font(font(fonts, false, 12.5))
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(10.0);
+        let show_selected = self.pair_view == PairView::Show;
+        let enter_selected = self.pair_view == PairView::Enter;
+        let mut switch_to_show = false;
+        let mut switch_to_enter = false;
+        ui.horizontal(|ui| {
+            if pair_tab(ui, fonts, "Show my code", show_selected) && !show_selected {
+                switch_to_show = true;
+            }
+            if pair_tab(ui, fonts, "Enter a code", enter_selected) && !enter_selected {
+                switch_to_enter = true;
+            }
+        });
+        if switch_to_show {
+            self.pair_view = PairView::Show;
+            self.pair_error = None;
+            self.refresh_pair_session();
+        }
+        if switch_to_enter {
+            self.pair_view = PairView::Enter;
+            self.pair_error = None;
+            self.pair_waiting = false;
+            if self.pair_port.is_empty() {
+                self.pair_port = nexus::mesh_port().to_string();
+            }
+        }
+        ui.add_space(12.0);
+
+        if self.pair_view == PairView::Show {
+            let pairing_on = self.mesh.pairing_enabled_live();
+            if !pairing_on {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "Mesh pairing is off. No device can pair with this one until you turn it on.",
+                        )
+                        .font(font(fonts, false, 13.0))
+                        .color(TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+                if filled_button(ui, fonts, "Turn on Mesh pairing", None, 44.0, true) {
+                    self.settings.pairing_enabled = true;
+                    self.save_state_toggle("pairingEnabled", true);
+                    self.refresh_pair_session();
+                }
+            } else {
+                if let Some((code, expires)) = self.mesh.pending_code() {
+                    if self.pair_code != code || Instant::now() >= expires {
+                        self.refresh_pair_session();
+                    }
+                } else {
+                    self.refresh_pair_session();
+                }
+                let qr = self.pair_qr.clone();
+                if let Some((_, matrix)) = qr {
+                    if let Some(first) = matrix.first() {
+                        let cols = first.len().max(1);
+                        let rows = matrix.len();
+                        let target = 206.0_f32.min(ui.available_width());
+                        let cell = ((target - 16.0) / cols as f32).max(1.0);
+                        let size = cell * cols as f32 + 16.0 + ((rows as f32 - cols as f32) * cell).max(0.0);
+                        let box_size = size.max(cell * rows as f32 + 16.0);
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), box_size + 4.0),
+                            Sense::hover(),
+                        );
+                        let card = Rect::from_center_size(rect.center(), egui::vec2(box_size, box_size));
+                        let painter = ui.painter();
+                        painter.rect_filled(card, CornerRadius::same(14), Color32::WHITE);
+                        let origin = card.min + egui::vec2(8.0, 8.0);
+                        for (r, row) in matrix.iter().enumerate() {
+                            for (c, dark) in row.iter().enumerate() {
+                                if !*dark {
+                                    continue;
+                                }
+                                let cell_rect = Rect::from_min_size(
+                                    Pos2::new(
+                                        origin.x + c as f32 * cell,
+                                        origin.y + r as f32 * cell,
+                                    ),
+                                    egui::vec2(cell.ceil(), cell.ceil()),
+                                );
+                                painter.rect_filled(cell_rect, 0.0, Color32::from_rgb(12, 12, 18));
+                            }
+                        }
+                    }
+                } else {
+                    padded_paragraph(
+                        ui,
+                        fonts,
+                        "QR code is not available here (qrencode is missing). Use the code below.",
+                        TEXT_MUTED,
+                        0.0,
+                    );
+                }
+                ui.add_space(8.0);
+                let width = ui.available_width().max(40.0);
+                let (code_rect, _) = ui.allocate_exact_size(egui::vec2(width, 42.0), Sense::hover());
+                ui.painter().text(
+                    code_rect.center(),
+                    Align2::CENTER_CENTER,
+                    self.pair_code.clone(),
+                    font(fonts, true, 28.0),
+                    TEXT_STRONG,
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new("This code pairs this device for five minutes.")
+                        .font(font(fonts, false, 12.0))
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+                let ips = self.mesh.local_addresses();
+                let reachable = if let Some(ip) = ips.first() {
+                    format!("Reachable at {ip}:{}", nexus::mesh_port())
+                } else {
+                    let id = self.mesh_identity_short();
+                    format!("This device · {id}…")
+                };
+                ui.label(
+                    egui::RichText::new(reachable)
+                        .font(font(fonts, false, 12.0))
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(8.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "On the other device, open Nexus → Devices → Pair a device and scan this code. Without a camera, choose Enter a code there and type this code.",
+                        )
+                        .font(font(fonts, false, 12.0))
+                        .color(TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+            }
+        } else {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "Type the code shown on the other device, with its address and port.",
+                    )
+                    .font(font(fonts, false, 12.5))
+                    .color(TEXT_MUTED),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            pair_field(ui, fonts, "Code", "ABCD-2345", &mut self.pair_input);
+            pair_field(ui, fonts, "Address", "127.0.0.1", &mut self.pair_addr);
+            pair_field(ui, fonts, "Port", "51820", &mut self.pair_port);
+            if let Some(error) = &self.pair_error {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(error.as_str())
+                            .font(font(fonts, false, 12.5))
+                            .color(DANGER),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(2.0);
+            }
+            ui.add_space(6.0);
+            let label = if self.pair_waiting { "Pairing…" } else { "Pair" };
+            if filled_button(ui, fonts, label, None, 44.0, !self.pair_waiting) {
+                let port: u16 = self.pair_port.trim().parse().unwrap_or(0);
+                self.pair_error = None;
+                match self.mesh.pair_with_async(&self.pair_input, &self.pair_addr, port) {
+                    Ok(()) => {
+                        self.pair_waiting = true;
+                    }
+                    Err(error) => {
+                        self.pair_error = Some(error);
+                    }
+                }
+            }
+        }
+        ui.add_space(10.0);
+        if modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm {
+            closed = true;
+        }
+        closed
+    }
+
+    fn mesh_identity_short(&self) -> String {
+        let state = nexus::read_state();
+        state
+            .get("identity")
+            .and_then(|i| i.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .chars()
+            .take(6)
+            .collect()
     }
 
     fn show_toast(&mut self, ctx: &egui::Context, fonts: &Fonts) {
@@ -1906,9 +2348,17 @@ fn file_row_with(ui: &mut egui::Ui, fonts: &Fonts, entry: &LocalFileEntry) -> Op
     let meta_galley = painter.layout(meta.join(" · "), font(fonts, false, 12.5), TEXT_MUTED, text_w);
     let total_h = name_galley.size().y + 3.0 + meta_galley.size().y;
     let height = (total_h + 18.0).max(58.0);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
     let painter = ui.painter().clone();
-    if response.hovered() {
+    let more = Rect::from_center_size(Pos2::new(rect.right() - 20.0, rect.center().y), egui::vec2(34.0, 34.0));
+    let more_response = ui.interact(more, ui.id().with(("file-more", entry.path.to_string_lossy().to_string())), Sense::click());
+    let row_hit = Rect::from_min_max(rect.min, Pos2::new(rect.right() - 44.0, rect.bottom()));
+    let response = ui.interact(
+        row_hit,
+        ui.id().with(("file-row", entry.path.to_string_lossy().to_string())),
+        Sense::click(),
+    );
+    if response.hovered() || more_response.hovered() {
         painter.rect_filled(rect.shrink2(egui::vec2(0.0, 1.0)), CornerRadius::same(12), RAISED.gamma_multiply(0.3));
     }
     let ext = entry.extension();
@@ -1927,8 +2377,6 @@ fn file_row_with(ui: &mut egui::Ui, fonts: &Fonts, entry: &LocalFileEntry) -> Op
     };
     let tile = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.center().y - 19.0), egui::vec2(38.0, 38.0));
     paint_tile(&painter, tile, icon, 20.0);
-    let more = Rect::from_center_size(Pos2::new(rect.right() - 20.0, rect.center().y), egui::vec2(34.0, 34.0));
-    let more_response = ui.interact(more, ui.id().with(("file-more", entry.path.to_string_lossy().to_string())), Sense::click());
     if more_response.hovered() {
         painter.circle_filled(more.center(), 16.0, RAISED.gamma_multiply(0.5));
     }
@@ -2157,10 +2605,15 @@ fn device_card(
                 }
             } else {
                 let (line, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(40.0), 20.0), Sense::hover());
+                let caps_text = if online {
+                    "No capabilities announced yet"
+                } else {
+                    "Offline"
+                };
                 ui.painter().text(
                     Pos2::new(line.left(), line.center().y),
                     Align2::LEFT_CENTER,
-                    "Offline",
+                    caps_text,
                     font(fonts, false, 11.5),
                     TEXT_MUTED,
                 );
@@ -2191,7 +2644,7 @@ fn device_card(
                 let id = ui.id().with(("device-action", device.id.as_str(), index));
                 let response = ui
                     .interact(rect, id, Sense::click())
-                    .on_hover_text(if enabled { "" } else { MESH_NOTE });
+                    .on_hover_text(if enabled { "" } else { "Not available in this Rust build yet." });
                 painter.rect_filled(
                     rect,
                     CornerRadius::same(12),
@@ -2385,7 +2838,7 @@ fn modal_buttons(
     confirm_label: &str,
     danger: bool,
     cancel_label: Option<&str>,
-) -> bool {
+) -> ModalChoice {
     let width = ui.available_width().max(40.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 44.0), Sense::hover());
     let painter = ui.painter().clone();
@@ -2396,11 +2849,14 @@ fn modal_buttons(
     } else {
         width
     };
-    let mut clicked = false;
+    let mut cancel_clicked = false;
     let mut x = rect.left();
     if let Some(cancel) = cancel_label {
         let cancel_rect = Rect::from_min_size(Pos2::new(x, rect.top()), egui::vec2(button_w, 44.0));
         let response = ui.interact(cancel_rect, ui.id().with("modal-cancel"), Sense::click());
+        if response.clicked() {
+            cancel_clicked = true;
+        }
         if response.hovered() {
             painter.rect_filled(cancel_rect, CornerRadius::same(22), RAISED.gamma_multiply(0.45));
         }
@@ -2437,9 +2893,69 @@ fn modal_buttons(
         ON_ACCENT,
     );
     if response.clicked() {
-        clicked = true;
+        return ModalChoice::Confirm;
     }
-    clicked
+    if cancel_clicked {
+        return ModalChoice::Cancel;
+    }
+    ModalChoice::None
+}
+
+/// Small two-way tab button in the Pair modal.
+fn pair_tab(ui: &mut egui::Ui, fonts: &Fonts, label: &str, selected: bool) -> bool {
+    let width = ((ui.available_width() - 8.0) / 2.0).max(60.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 36.0), Sense::click());
+    let painter = ui.painter().clone();
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(10),
+        if selected {
+            ACCENT.gamma_multiply(0.22)
+        } else {
+            RAISED.gamma_multiply(0.35)
+        },
+    );
+    if selected {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0, ACCENT.gamma_multiply(0.6)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        font(fonts, true, 13.0),
+        if selected { ACCENT } else { TEXT_MUTED },
+    );
+    response.clicked()
+}
+
+/// One labelled text field in the Pair modal.
+fn pair_field(ui: &mut egui::Ui, fonts: &Fonts, label: &str, hint: &str, value: &mut String) {
+    ui.label(
+        egui::RichText::new(label)
+            .font(font(fonts, true, 12.0))
+            .color(TEXT_MUTED),
+    );
+    egui::Frame::new()
+        .fill(RAISED.gamma_multiply(0.45))
+        .corner_radius(CornerRadius::same(10))
+        .stroke(Stroke::new(1.0, HAIRLINE))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .hint_text(hint)
+                    .font(font(fonts, false, 14.0))
+                    .text_color(TEXT_STRONG)
+                    .frame(egui::Frame::NONE)
+                    .desired_width(f32::INFINITY),
+            );
+        });
+    ui.add_space(4.0);
 }
 
 fn modal_action_row(ui: &mut egui::Ui, fonts: &Fonts, label: &str, icon: Icon, color: Color32) -> bool {
