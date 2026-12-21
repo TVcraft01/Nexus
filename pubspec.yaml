@@ -59,6 +59,10 @@ dependencies:
   # they forward encrypted bytes they cannot read — see lib/mesh/iroh_link.dart.
   iroh_flutter: 1.6.0
 
+dependency_overrides:
+  open_wake_word:
+    path: third_party/open_wake_word
+
 dev_dependencies:
   flutter_test:
     sdk: flutter
@@ -149,7 +153,7 @@ flutter:
     - assets/makers/dolphin.png
     - assets/wake/melspectrogram.onnx
     - assets/wake/embedding_model.onnx
-    - assets/wake/hey_jarvis_v0.1.onnx
+    - assets/wake/nexus.onnx
 
 # What the llamadart build hook fetches for the native inference runtime: the
 # llama.cpp runtime alone. The package can also carry LiteRT-LM (for

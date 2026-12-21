@@ -132,9 +132,9 @@ class CapabilityInfo {
       CapabilityInfo(
         title: 'Wake word',
         description:
-            'Say \'Hey Jarvis\' to start listening. Audio is processed '
+            'Say \'Nexus\' to start listening. Audio is processed '
             'on this phone, never sent anywhere. Uses more battery when '
-            'enabled. (Custom wake word coming in a future build.)',
+            'enabled.',
         needs: 'Needs: Microphone',
         alwaysOn: false,
         read: (s) => s.wakeWord,
