@@ -1450,6 +1450,7 @@ dependencies = [
  "eframe",
  "hkdf",
  "hmac",
+ "image",
  "rand",
  "serde_json",
  "sha2",

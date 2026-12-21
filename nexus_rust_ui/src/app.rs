@@ -6,16 +6,17 @@
 //! four seconds, records frame intervals and RSS, prints one JSON line and
 //! closes.
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Stroke};
+use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Rect, RichText, Stroke};
 
 use crate::nexus::{self, ChatMessage, ChatSessionInfo, SplitBridge};
 
-use crate::icons::draw_icon;
+use crate::icons::{draw_icon, Icon};
 use crate::screens::{Screens, Tab};
 use crate::theme::*;
 
@@ -47,7 +48,16 @@ pub struct NexusApp {
     backend_tx: Sender<BackendMsg>,
     backend_rx: Receiver<BackendMsg>,
     pending_prompt: Option<String>,
-    attach_notice: bool,
+    attach_sheet: bool,
+    attach_picker: Option<&'static str>,
+    attach_entries: Vec<(String, PathBuf)>,
+    pending_attach: Option<(String, String, String)>,
+    attach_send_path: Option<String>,
+    attach_send_peers: Vec<(String, String)>,
+    home_status: Option<(String, Instant)>,
+    image_cache: HashMap<String, Option<egui::TextureHandle>>,
+    composer_web: bool,
+    composer_memory: bool,
 
     // Bench-only state.
     bench: bool,
@@ -131,7 +141,16 @@ impl NexusApp {
             backend_tx: tx,
             backend_rx: rx,
             pending_prompt: None,
-            attach_notice: false,
+            attach_sheet: false,
+            attach_picker: None,
+            attach_entries: Vec::new(),
+            pending_attach: None,
+            attach_send_path: None,
+            attach_send_peers: Vec::new(),
+            home_status: None,
+            image_cache: HashMap::new(),
+            composer_web: nexus::read_pref_bool("composer_web_search_enabled").unwrap_or(false),
+            composer_memory: nexus::read_pref_bool("composer_memory_enabled").unwrap_or(true),
             bench,
             first_frame: None,
             first_frame_epoch_ms: None,
@@ -185,6 +204,9 @@ impl NexusApp {
                         mine: false,
                         system: false,
                         failed,
+                        image_path: None,
+                        file_path: None,
+                        attachment_name: None,
                     });
                     if let Some(id) = self.active_chat.clone() {
                         nexus::append_reply_to_session(&id, &text, failed);
@@ -196,9 +218,131 @@ impl NexusApp {
         }
     }
 
+    fn status(&mut self, text: impl Into<String>) {
+        self.home_status = Some((text.into(), Instant::now()));
+    }
+
+    fn open_attach_sheet(&mut self) {
+        self.attach_sheet = true;
+        self.attach_picker = None;
+    }
+
+    fn open_attach_picker(&mut self, kind: &'static str) {
+        self.attach_sheet = false;
+        self.attach_picker = Some(kind);
+        self.attach_entries.clear();
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        let root = PathBuf::from(&home);
+        let mut dirs = vec![
+            nexus::documents_dir().join("received"),
+            nexus::documents_dir(),
+            nexus::download_dir(),
+            root.join("Pictures"),
+            root.join("Desktop"),
+        ];
+        let mut seen: Vec<PathBuf> = Vec::new();
+        for dir in dirs.drain(..) {
+            collect_pick_files(&dir, 0, kind == "gallery", &mut self.attach_entries, &mut seen);
+        }
+        self.attach_entries
+            .sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        self.attach_entries.truncate(120);
+    }
+
+    fn choose_attachment(&mut self, path: PathBuf, kind: &'static str) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| kind.to_string());
+        let stored = nexus::keep_attachment(&path, kind);
+        self.attach_picker = None;
+        self.attach_entries.clear();
+        let Some(stored) = stored else {
+            self.status(if kind == "gallery" {
+                "That photo could not be read."
+            } else {
+                "That file could not be read."
+            });
+            return;
+        };
+        let media = if kind == "gallery" { "image" } else { "document" };
+        self.pending_attach = Some((stored, name, media.to_string()));
+    }
+
+    fn poll_home_files(&mut self) {
+        for message in self.screens.take_home_toasts() {
+            self.status(message);
+        }
+        let received = self.screens.take_received_files();
+        for (name, from_name, path) in received {
+            let is_image = nexus::is_image_path(&path);
+            let text = format!("Received {name} from {from_name}");
+            self.thread.push(ChatMessage {
+                text: text.clone(),
+                mine: false,
+                system: true,
+                failed: false,
+                image_path: if is_image { Some(path.clone()) } else { None },
+                file_path: if is_image { None } else { Some(path.clone()) },
+                attachment_name: Some(name.clone()),
+            });
+            if let Some(id) = self.active_chat.clone() {
+                nexus::append_received_file_to_session(
+                    &id,
+                    &text,
+                    if is_image { Some(path.as_str()) } else { None },
+                    if is_image { None } else { Some(path.as_str()) },
+                    &name,
+                );
+            }
+            self.status(format!("Received {name} from {from_name}."));
+        }
+        if let Some((_, when)) = &self.home_status {
+            if when.elapsed() > Duration::from_secs(5) {
+                self.home_status = None;
+            }
+        }
+    }
+
     fn send(&mut self, ctx: &egui::Context) {
         let prompt = self.input.trim().to_string();
-        if prompt.is_empty() || self.thinking {
+        if self.thinking {
+            return;
+        }
+        if let Some((stored, name, media)) = self.pending_attach.take() {
+            let is_image = media == "image";
+            let caption = if !prompt.is_empty() {
+                prompt.clone()
+            } else if is_image {
+                "Photo attached".to_string()
+            } else {
+                format!("File attached: {name}")
+            };
+            self.input.clear();
+            self.thread.push(ChatMessage {
+                text: caption.clone(),
+                mine: true,
+                system: false,
+                failed: false,
+                image_path: if is_image { Some(stored.clone()) } else { None },
+                file_path: if is_image { None } else { Some(stored.clone()) },
+                attachment_name: if is_image { Some(name) } else { Some(name) },
+            });
+            if let Some(id) = self.active_chat.clone() {
+                nexus::append_attachment_to_session(
+                    &id,
+                    &caption,
+                    if is_image { Some(stored.as_str()) } else { None },
+                    if is_image { None } else { Some(stored.as_str()) },
+                    self.thread
+                        .last()
+                        .and_then(|m| m.attachment_name.as_deref()),
+                );
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if prompt.is_empty() {
             return;
         }
         self.input.clear();
@@ -207,6 +351,9 @@ impl NexusApp {
             mine: true,
             system: false,
             failed: false,
+            image_path: None,
+            file_path: None,
+            attachment_name: None,
         });
         // A conversation keeps the title from its first user line, like Flutter.
         if let Some(session) = self
@@ -228,6 +375,9 @@ impl NexusApp {
                 mine: false,
                 system: false,
                 failed: true,
+                image_path: None,
+                file_path: None,
+                attachment_name: None,
             });
             return;
         };
@@ -687,6 +837,25 @@ impl NexusApp {
             .show(ui, |ui| {
                 let width = ui.available_width();
                 let gap = ((width - CONTENT_WIDTH) / 2.0).max(0.0);
+                if let Some((_, name, media)) = &self.pending_attach {
+                    let label = if media == "image" {
+                        format!("Photo: {name}")
+                    } else {
+                        format!("File: {name}")
+                    };
+                    ui.horizontal(|ui| {
+                        ui.add_space(gap);
+                        ui.label(
+                            RichText::new(label)
+                                .font(FontId::new(12.5, FontFamily::Name(self.fonts.semibold.clone().into())))
+                                .color(p_accent()),
+                        );
+                        if ui.small_button("Remove").clicked() {
+                            self.pending_attach = None;
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
                 ui.horizontal(|ui| {
                     ui.add_space(gap);
                     let pill = egui::Frame::new()
@@ -708,7 +877,7 @@ impl NexusApp {
                                 egui::Sense::click(),
                             );
                             if plus_response.clicked() {
-                                self.attach_notice = true;
+                                self.open_attach_sheet();
                             }
                             ui.painter().text(
                                 plus_rect.center(),
@@ -744,7 +913,7 @@ impl NexusApp {
                             );
                             let fill = if button_response.hovered() {
                                 p_accent()
-                            } else if self.input.trim().is_empty() {
+                            } else if self.input.trim().is_empty() && self.pending_attach.is_none() {
                                 p_highlight().gamma_multiply(0.55)
                             } else {
                                 p_highlight()
@@ -772,14 +941,22 @@ impl NexusApp {
     }
 
     fn thread_panel(&mut self, ui: &mut egui::Ui) {
-        egui::CentralPanel::default()
+        let ctx = ui.ctx().clone();
+        let fonts = &self.fonts;
+        let thread = &self.thread;
+        let bench = self.bench;
+        let scroll_y = self.scroll_y;
+        let thinking = self.thinking;
+        let cache = &mut self.image_cache;
+        let mut send_click: Option<String> = None;
+        let output = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(p_bg()))
             .show(ui, |ui| {
                 let mut scroll = egui::ScrollArea::vertical()
                     .id_salt("nexus-thread")
                     .auto_shrink([false, false]);
-                if self.bench {
-                    scroll = scroll.scroll_offset(egui::vec2(0.0, self.scroll_y));
+                if bench {
+                    scroll = scroll.scroll_offset(egui::vec2(0.0, scroll_y));
                 } else {
                     scroll = scroll.stick_to_bottom(false);
                 }
@@ -794,28 +971,30 @@ impl NexusApp {
                             |ui| {
                                 ui.set_width(CONTENT_WIDTH);
                                 ui.add_space(20.0);
-                                for message in &self.thread {
-                                    draw_message(ui, message, &self.fonts);
+                                for message in thread.iter() {
+                                    if let Some(path) = draw_message(ui, message, fonts, &ctx, cache) {
+                                        send_click = Some(path);
+                                    }
                                     ui.add_space(10.0);
                                 }
-                                if self.thinking {
+                                if thinking {
                                     draw_assistant(
                                         ui,
                                         "Nexus is thinking…",
-                                        &self.fonts,
+                                        fonts,
                                         p_highlight(),
                                         true,
                                     );
                                     ui.add_space(10.0);
                                 }
-                                if self.thread.is_empty() && !self.thinking {
+                                if thread.is_empty() && !thinking {
                                     ui.add_space(40.0);
                                     ui.vertical_centered(|ui| {
                                         ui.label(
                                             RichText::new("Hey, what do you need?")
                                                 .font(FontId::new(
                                                     27.0,
-                                                    FontFamily::Name(self.fonts.semibold.clone().into()),
+                                                    FontFamily::Name(fonts.semibold.clone().into()),
                                                 ))
                                                 .color(p_text_strong()),
                                         );
@@ -826,7 +1005,7 @@ impl NexusApp {
                                             )
                                             .font(FontId::new(
                                                 14.5,
-                                                FontFamily::Name(self.fonts.regular.clone().into()),
+                                                FontFamily::Name(fonts.regular.clone().into()),
                                             ))
                                             .color(p_text_muted()),
                                         );
@@ -837,8 +1016,174 @@ impl NexusApp {
                         );
                     });
                 });
-                self.scroll_y = output.state.offset().y;
+                output.state.offset().y
             });
+        self.scroll_y = output.inner;
+        if let Some(path) = send_click {
+            self.attach_send_path = Some(path);
+            self.attach_send_peers = self.screens.paired_targets();
+        }
+    }
+
+    fn show_home_overlays(&mut self, ctx: &egui::Context) {
+        let mut do_camera = false;
+        let mut do_photos = false;
+        let mut do_files = false;
+        if self.attach_sheet {
+            let mut open = self.attach_sheet;
+            let mut web = self.composer_web;
+            let mut memory = self.composer_memory;
+            egui::Window::new("Add")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -96.0))
+                .show(ctx, |ui| {
+                    ui.set_width(430.0);
+                    ui.horizontal(|ui| {
+                        if ui.add_sized([126.0, 64.0], egui::Button::new("Camera")).clicked() {
+                            do_camera = true;
+                        }
+                        if ui.add_sized([126.0, 64.0], egui::Button::new("Photos")).clicked() {
+                            do_photos = true;
+                        }
+                        if ui.add_sized([126.0, 64.0], egui::Button::new("Files")).clicked() {
+                            do_files = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut web, "Web search");
+                    ui.label(
+                        RichText::new(if web {
+                            "On — each question is sent to DuckDuckGo"
+                        } else {
+                            "Off — answers stay on this device"
+                        })
+                        .size(11.5)
+                        .color(p_text_muted()),
+                    );
+                    ui.checkbox(&mut memory, "Memory");
+                    ui.label(
+                        RichText::new(if memory {
+                            "On — remembered facts can be used in answers"
+                        } else {
+                            "Off — remembered facts are left out of answers"
+                        })
+                        .size(11.5)
+                        .color(p_text_muted()),
+                    );
+                });
+            self.attach_sheet = open && !do_camera && !do_photos && !do_files;
+            if web != self.composer_web {
+                self.composer_web = web;
+                let _ = nexus::write_pref_bool("composer_web_search_enabled", web);
+            }
+            if memory != self.composer_memory {
+                self.composer_memory = memory;
+                let _ = nexus::write_pref_bool("composer_memory_enabled", memory);
+            }
+        }
+        if do_camera {
+            self.status("The camera could not be opened on this PC. Choose a photo instead.");
+        }
+        if do_photos {
+            self.open_attach_picker("gallery");
+        }
+        if do_files {
+            self.open_attach_picker("document");
+        }
+
+        if let Some(kind) = self.attach_picker {
+            let title = if kind == "gallery" { "Choose a photo" } else { "Choose a file" };
+            let mut open = true;
+            let mut picked: Option<PathBuf> = None;
+            let entries = &self.attach_entries;
+            egui::Window::new(title)
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(460.0)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    if entries.is_empty() {
+                        ui.label("No matching files in Documents, Downloads, Pictures or Desktop.");
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("attach-picker-scroll")
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            for (label, path) in entries {
+                                if ui.selectable_label(false, label).clicked() {
+                                    picked = Some(path.clone());
+                                }
+                            }
+                        });
+                    if ui.button("Cancel").clicked() {
+                        picked = None;
+                        self.attach_picker = None;
+                    }
+                });
+            if let Some(path) = picked {
+                self.choose_attachment(path, kind);
+            } else if !open {
+                self.attach_picker = None;
+            }
+        }
+
+        if let Some(display_path) = self.attach_send_path.clone() {
+            let mut open = true;
+            let mut chosen: Option<String> = None;
+            let peers = self.attach_send_peers.clone();
+            egui::Window::new("Send to another device")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(320.0)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    if peers.is_empty() {
+                        ui.label("No paired device yet. Pair a device first.");
+                    }
+                    for (id, name) in &peers {
+                        if ui.add_sized([280.0, 34.0], egui::Button::new(name)).clicked() {
+                            chosen = Some(id.clone());
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        chosen = None;
+                        ui.close();
+                    }
+                });
+            if let Some(id) = chosen {
+                match self.screens.send_chat_file(PathBuf::from(display_path), &id) {
+                    Ok(message) => self.status(message),
+                    Err(error) => self.status(error),
+                }
+                self.attach_send_path = None;
+            } else if !open {
+                self.attach_send_path = None;
+            }
+        }
+
+        if let Some((text, _)) = self.home_status.clone() {
+            egui::Area::new(egui::Id::new("nexus-home-status"))
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -96.0))
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(p_text_strong())
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::symmetric(14, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width((text.chars().count() as f32 * 7.2).clamp(140.0, 520.0));
+                            ui.set_max_width(520.0);
+                            ui.label(
+                                RichText::new(&text)
+                                    .font(FontId::new(12.5, FontFamily::Name(self.fonts.semibold.clone().into())))
+                                    .color(p_bg()),
+                            );
+                        });
+                });
+        }
     }
 }
 
@@ -850,6 +1195,7 @@ impl eframe::App for NexusApp {
         self.poll_backend(&ctx);
         self.bench_frame(&ctx, now);
         self.screens.poll_mesh(&ctx);
+        self.poll_home_files();
 
         if self.screens.remote_control_active() {
             self.screens.show_remote_control(ui, &self.fonts);
@@ -880,28 +1226,7 @@ impl eframe::App for NexusApp {
             );
         }
         self.screens.show_clipboard_overlay(&ctx, &self.fonts);
-        if self.attach_notice {
-            let mut open = true;
-            let mut close_clicked = false;
-            egui::Window::new("Attach a photo or file")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(&ctx, |ui| {
-                    ui.set_max_width(360.0);
-                    ui.label(
-                        "Photos, files, and the camera are not in this Rust build yet. Send messages here; use the Flutter app to attach photos and files.",
-                    );
-                    ui.add_space(10.0);
-                    if ui.button("Close").clicked() {
-                        close_clicked = true;
-                    }
-                });
-            if !open || close_clicked {
-                self.attach_notice = false;
-            }
-        }
+        self.show_home_overlays(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -910,7 +1235,156 @@ impl eframe::App for NexusApp {
     }
 }
 
-fn draw_message(ui: &mut egui::Ui, message: &ChatMessage, fonts: &Fonts) {
+fn image_dims(path: &Path) -> Option<(u32, u32)> {
+    image::image_dimensions(path).ok()
+}
+
+fn load_image_texture(
+    ctx: &egui::Context,
+    path: &str,
+    cache: &mut HashMap<String, Option<egui::TextureHandle>>,
+) -> Option<egui::TextureHandle> {
+    if !cache.contains_key(path) {
+        let loaded = image::open(path).ok().map(|img| {
+            let thumb = img.thumbnail(320, 240).to_rgba8();
+            let (w, h) = thumb.dimensions();
+            ctx.load_texture(
+                format!("nexus-attach-{path}"),
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [w as usize, h as usize],
+                    thumb.as_raw(),
+                ),
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        cache.insert(path.to_string(), loaded);
+    }
+    cache.get(path).and_then(|tex| tex.clone())
+}
+
+fn draw_attachment_card(
+    ui: &mut egui::Ui,
+    message: &ChatMessage,
+    fonts: &Fonts,
+    ctx: &egui::Context,
+    cache: &mut HashMap<String, Option<egui::TextureHandle>>,
+    mine: bool,
+) -> bool {
+    let send = false;
+    let mut send_inner = false;
+    let path = message
+        .file_path
+        .clone()
+        .or_else(|| message.image_path.clone())
+        .unwrap_or_default();
+    let is_image = message.image_path.is_some();
+    let name = message
+        .attachment_name
+        .clone()
+        .or_else(|| {
+            Path::new(&path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+        })
+        .unwrap_or_else(|| if is_image { "Photo".to_string() } else { "File".to_string() });
+    egui::Frame::new()
+        .fill(if mine { p_bubble_mine() } else { p_surface() })
+        .corner_radius(CornerRadius::same(16))
+        .stroke(Stroke::new(1.0, p_hairline()))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_max_width(340.0);
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.set_max_width(340.0);
+            if is_image {
+                if let Some(tex) = load_image_texture(ctx, &path, cache) {
+                    let size = tex.size_vec2();
+                    let scale = (280.0 / size.x.max(1.0)).min(190.0 / size.y.max(1.0)).min(1.0);
+                    let shown = size * scale;
+                    ui.add(
+                        egui::Image::new(egui::load::SizedTexture::new(tex.id(), shown))
+                            .corner_radius(CornerRadius::same(10)),
+                    );
+                } else {
+                    ui.horizontal(|ui| {
+                        crate::icons::draw_icon(
+                            ui.painter(),
+                            Rect::from_min_size(ui.cursor().min, egui::vec2(20.0, 20.0)),
+                            Icon::Image,
+                            p_accent(),
+                        );
+                        ui.add_space(26.0);
+                        ui.label(
+                            RichText::new(&name)
+                                .font(FontId::new(13.0, FontFamily::Name(fonts.semibold.clone().into())))
+                                .color(p_text_strong()),
+                        );
+                    });
+                }
+                let dims = image_dims(Path::new(&path));
+                let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let meta = match dims {
+                    Some((w, h)) => format!("{w} × {h} · {}", nexus::local_file_size(bytes)),
+                    None => format!("{name} · {}", nexus::local_file_size(bytes)),
+                };
+                ui.label(
+                    RichText::new(meta)
+                        .font(FontId::new(11.0, FontFamily::Name(fonts.regular.clone().into())))
+                        .color(p_text_muted()),
+                );
+            } else {
+                let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                ui.horizontal(|ui| {
+                    let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                    crate::icons::draw_icon(ui.painter(), icon_rect, Icon::Doc, p_accent());
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(&name)
+                                .font(FontId::new(13.5, FontFamily::Name(fonts.semibold.clone().into())))
+                                .color(p_text_strong()),
+                        );
+                        ui.label(
+                            RichText::new(nexus::local_file_size(bytes))
+                                .font(FontId::new(11.0, FontFamily::Name(fonts.regular.clone().into())))
+                                .color(p_text_muted()),
+                        );
+                    });
+                });
+            }
+            if !message.text.trim().is_empty() {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&message.text)
+                            .font(FontId::new(13.0, FontFamily::Name(fonts.regular.clone().into())))
+                            .color(if mine { p_text_strong() } else { p_text_muted() }),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(4.0);
+            if ui.small_button("Send to…").clicked() {
+                send_inner = true;
+            }
+            });
+        });
+    send || send_inner
+}
+
+fn draw_message(
+    ui: &mut egui::Ui,
+    message: &ChatMessage,
+    fonts: &Fonts,
+    ctx: &egui::Context,
+    cache: &mut HashMap<String, Option<egui::TextureHandle>>,
+) -> Option<String> {
+    let has_attachment = message.image_path.is_some() || message.file_path.is_some();
+    if message.system && has_attachment {
+        ui.vertical_centered(|ui| {
+            draw_attachment_card(ui, message, fonts, ctx, cache, false);
+        });
+        return None;
+    }
     if message.system {
         ui.vertical_centered(|ui| {
             egui::Frame::new()
@@ -926,7 +1400,19 @@ fn draw_message(ui: &mut egui::Ui, message: &ChatMessage, fonts: &Fonts) {
                     );
                 });
         });
-        return;
+        return None;
+    }
+    if message.mine && has_attachment {
+        let mut send = false;
+        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+            if draw_attachment_card(ui, message, fonts, ctx, cache, true) {
+                send = true;
+            }
+        });
+        if send {
+            return message.file_path.clone().or_else(|| message.image_path.clone());
+        }
+        return None;
     }
     if message.mine {
         ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
@@ -946,7 +1432,7 @@ fn draw_message(ui: &mut egui::Ui, message: &ChatMessage, fonts: &Fonts) {
                     );
                 });
         });
-        return;
+        return None;
     }
     draw_assistant(
         ui,
@@ -955,6 +1441,50 @@ fn draw_message(ui: &mut egui::Ui, message: &ChatMessage, fonts: &Fonts) {
         if message.failed { p_danger() } else { p_text_strong() },
         false,
     );
+    None
+}
+
+fn collect_pick_files(
+    dir: &Path,
+    depth: usize,
+    images_only: bool,
+    out: &mut Vec<(String, PathBuf)>,
+    seen: &mut Vec<PathBuf>,
+) {
+    if depth > 2 || out.len() >= 300 || !dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() {
+            if matches!(name.as_str(), "nexus" | "attachments" | "received" | "node_modules" | "target") {
+                continue;
+            }
+            collect_pick_files(&path, depth + 1, images_only, out, seen);
+        } else if meta.is_file() && meta.len() > 0 {
+            if images_only && !nexus::is_image_path(&name) {
+                continue;
+            }
+            if seen.contains(&path) {
+                continue;
+            }
+            seen.push(path.clone());
+            let parent = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let label = format!("{parent}/{name} · {}", nexus::local_file_size(meta.len()));
+            out.push((label, path));
+        }
+    }
 }
 
 fn draw_assistant(ui: &mut egui::Ui, text: &str, fonts: &Fonts, color: Color32, italic: bool) {

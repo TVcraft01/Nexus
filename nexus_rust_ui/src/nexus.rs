@@ -39,6 +39,9 @@ pub struct ChatMessage {
     pub mine: bool,
     pub system: bool,
     pub failed: bool,
+    pub image_path: Option<String>,
+    pub file_path: Option<String>,
+    pub attachment_name: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -127,6 +130,18 @@ pub fn load_chats() -> (Option<String>, Vec<ChatSessionInfo>) {
                     .get("failed")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                image_path: entry
+                    .get("image")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                file_path: entry
+                    .get("file")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                attachment_name: entry
+                    .get("attachmentName")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
             });
         }
         let custom = session
@@ -177,7 +192,16 @@ fn truncate_title(text: &str) -> String {
     }
 }
 
-fn append_entry_to_session(session_id: &str, text: &str, mine: bool, failed: bool) {
+fn append_entry_to_session(
+    session_id: &str,
+    text: &str,
+    mine: bool,
+    system: bool,
+    failed: bool,
+    image_path: Option<&str>,
+    file_path: Option<&str>,
+    attachment_name: Option<&str>,
+) {
     let path = documents_dir().join("nexus").join("nexus_chats.json");
     let Ok(raw) = fs::read_to_string(&path) else {
         return;
@@ -199,13 +223,30 @@ fn append_entry_to_session(session_id: &str, text: &str, mine: bool, failed: boo
         let Some(entries) = session.get_mut("entries").and_then(|v| v.as_array_mut()) else {
             return;
         };
-        entries.push(serde_json::json!({
-            "text": text,
-            "mine": mine,
-            "failed": failed,
-            "id": format!("e-{now_us}-{}", entries.len()),
-            "at": now_us,
-        }));
+        let mut row = serde_json::Map::new();
+        row.insert("text".to_string(), serde_json::json!(text));
+        row.insert("mine".to_string(), serde_json::json!(mine));
+        row.insert("failed".to_string(), serde_json::json!(failed));
+        if system {
+            row.insert("system".to_string(), serde_json::json!(true));
+        }
+        if let Some(path) = image_path {
+            row.insert("image".to_string(), serde_json::json!(path));
+        }
+        if let Some(path) = file_path {
+            row.insert("file".to_string(), serde_json::json!(path));
+        }
+        if let Some(name) = attachment_name {
+            if !name.trim().is_empty() {
+                row.insert("attachmentName".to_string(), serde_json::json!(name));
+            }
+        }
+        row.insert(
+            "id".to_string(),
+            serde_json::json!(format!("e-{now_us}-{}", entries.len())),
+        );
+        row.insert("at".to_string(), serde_json::json!(now_us));
+        entries.push(serde_json::Value::Object(row));
         let tmp = path.with_extension("json.tmp");
         if let Ok(text) = serde_json::to_string(&data) {
             if fs::write(&tmp, text).is_ok() {
@@ -218,12 +259,92 @@ fn append_entry_to_session(session_id: &str, text: &str, mine: bool, failed: boo
 
 /// Saves the user's line as soon as it is sent, like the Flutter chat log.
 pub fn append_user_to_session(session_id: &str, user: &str) {
-    append_entry_to_session(session_id, user, true, false);
+    append_entry_to_session(session_id, user, true, false, false, None, None, None);
 }
 
 /// Appends the assistant's reply when it arrives.
 pub fn append_reply_to_session(session_id: &str, reply: &str, failed: bool) {
-    append_entry_to_session(session_id, reply, false, failed);
+    append_entry_to_session(session_id, reply, false, false, failed, None, None, None);
+}
+
+/// Saves a message that carries a kept image or document.
+pub fn append_attachment_to_session(
+    session_id: &str,
+    text: &str,
+    image_path: Option<&str>,
+    file_path: Option<&str>,
+    attachment_name: Option<&str>,
+) {
+    append_entry_to_session(
+        session_id,
+        text,
+        true,
+        false,
+        false,
+        image_path,
+        file_path,
+        attachment_name,
+    );
+}
+
+/// Saves a file that arrived from a paired device into the open conversation.
+pub fn append_received_file_to_session(
+    session_id: &str,
+    text: &str,
+    image_path: Option<&str>,
+    file_path: Option<&str>,
+    attachment_name: &str,
+) {
+    append_entry_to_session(
+        session_id,
+        text,
+        false,
+        true,
+        false,
+        image_path,
+        file_path,
+        Some(attachment_name),
+    );
+}
+
+/// Copies a picked file into Documents/attachments with Flutter's name rule.
+pub fn keep_attachment(source: &std::path::Path, kind: &str) -> Option<String> {
+    if !source.is_file() {
+        return None;
+    }
+    let folder = documents_dir().join("attachments");
+    if fs::create_dir_all(&folder).is_err() {
+        return Some(source.to_string_lossy().to_string());
+    }
+    let keep_original = kind == "document";
+    let raw_ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_lowercase()))
+        .unwrap_or_default();
+    let extension = if keep_original {
+        if raw_ext.len() > 12 { String::new() } else { raw_ext }
+    } else if raw_ext.is_empty() || raw_ext.len() > 5 {
+        ".jpg".to_string()
+    } else {
+        raw_ext
+    };
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let target = folder.join(format!("{kind}-{ms}{extension}"));
+    match fs::copy(source, &target) {
+        Ok(_) => Some(target.to_string_lossy().to_string()),
+        Err(_) => Some(source.to_string_lossy().to_string()),
+    }
+}
+
+pub fn is_image_path(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
 }
 
 /// Remembers which conversation is open across restarts.
@@ -386,7 +507,31 @@ fn http_request(method: &str, path: &str, body: Option<&str>) -> Result<String, 
     if status != "200" {
         return Err(format!("Ollama HTTP {status}"));
     }
+    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        return decode_chunked(body).ok_or_else(|| "bad chunked Ollama response".to_string());
+    }
     Ok(body.to_string())
+}
+
+fn decode_chunked(body: &str) -> Option<String> {
+    let bytes = body.as_bytes();
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    loop {
+        let rel = bytes[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let line = std::str::from_utf8(&bytes[pos..pos + rel]).ok()?;
+        let size = usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?;
+        pos += rel + 2;
+        if size == 0 {
+            break;
+        }
+        if pos + size + 2 > bytes.len() {
+            return None;
+        }
+        out.extend_from_slice(&bytes[pos..pos + size]);
+        pos += size + 2;
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Reads the installed model names from Ollama, like `/api/tags` on the PC.
@@ -439,10 +584,9 @@ pub fn chat(model: &str, prompt: &str, history: &[(bool, String)]) -> Result<Str
         "model": model,
         "messages": messages,
         "stream": false,
-        // Qwen3 and other thinking models would otherwise spend the whole
-        // 300-token budget in hidden reasoning and return empty content.
-        "think": false,
-        "options": { "temperature": 0.7, "num_predict": 300, "num_ctx": 2048 },
+        // Same budget as Flutter. Do not send "think": false: on the local
+        // Qwen3 model it puts the raw reasoning into message.content.
+        "options": { "temperature": 0.7, "num_predict": 500, "num_ctx": 2048 },
     });
     let body = http_request("POST", "/api/chat", Some(&payload.to_string()))?;
     let data: serde_json::Value =
