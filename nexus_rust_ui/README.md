@@ -14,9 +14,10 @@ Screens:
   open/delete and a file-type grouping button. Shown in the sidebar when
   Settings → File manager is on.
 - **Devices**: incoming permission request cards (Allow / Not now), device
-  cards for this PC and paired devices (online state, address, Unpair),
-  Sharing switches (mesh pairing, file sharing), shared memory, pair/discover
-  actions.
+  cards for this PC and paired devices (online state, address, Remote control,
+  Send file, Check connection, Unpair), Sharing switches (mesh pairing, file
+  sharing), shared memory, pair/discover actions. Remote control opens the
+  full-screen input view: drag to move, tap to click, Back to close.
 - **Settings**: Theme, Customization, Network (iroh), Privacy, Clipboard,
   Advanced (file manager), Connections, Devices, Chat sync, Automations,
   Server Agent, This PC (Pair Phone), AI (Ollama models, Model gallery),
@@ -48,9 +49,16 @@ Local wiring, same sources as the Flutter PC app:
   outbound pair-by-code. Pairing secrets stay in `state.json` and memory and
   are never logged.
 - runs the same HTTP file service as the Flutter app on TCP 51820, then 51821
-  (or a free port): `/nexus/hello` and `/nexus/file` with the
-  `nexus/transfer/v1` HMAC token. Send file and Check connection use it for
-  real; a cancelled or broken upload removes its `.part` file.
+  (or a free port): `/nexus/hello`, `/nexus/file` with the
+  `nexus/transfer/v1` HMAC token, and `POST /nexus/mouse` for Remote control.
+  Send file and Check connection use it for real; a cancelled or broken upload
+  removes its `.part` file. Remote control sends signed `nexus/control/v1`
+  mouse movements with the per-peer control key (the transfer token when
+  present, otherwise the HKDF key from the pairing secret), accepts only fresh
+  timestamps and unused nonces, and checks the receiver’s `controlActions`
+  permission before accepting movement. Without that permission the receiver
+  answers HTTP 403, shows the notification text to the sender and queues the
+  permission card on its own Devices screen.
 - shares the clipboard over the mesh when Clipboard sync is on: pending text
   shows a banner with Accept and Dismiss, and OTP codes or links are accepted
   automatically. No pairing secret is logged.
@@ -149,8 +157,14 @@ of 6.61 ms per frame.
   Ollama `/api/tags` + `/api/generate` and the real Wi-Fi tools; Check for
   Updates against GitHub’s latest release endpoint; and all three built-in
   themes with the choice saved to `flutter.nexus_theme_id` across restart.
-- Still not in this Rust build: Remote control (needs the mesh control
-  channel), and the direct iroh link for a phone split. A phone-only permission
+- Remote control is real and was checked between two instances of this app on
+  one PC with synthetic pairing data: allow, deny (HTTP 403 and permission
+  card), peer offline, peer drops mid-view and recovery, and restart of either
+  side. The input view appears with the drag/tap pad, sends to the peer, and
+  clears the red unreachable state after the peer returns.
+- Still not in this Rust build: the direct iroh link for a phone split, and
+  composer attachments (the Home `+` button shows a notice because camera,
+  photos and file picking are not implemented here). A phone-only permission
   prompt is shown on the PC as an incoming request card in the same way as
   Flutter, but no physical phone was available to test one here.
 - Unpair edits the local pairing records (`shared_preferences.json` and

@@ -24,6 +24,7 @@ use rand::RngCore;
 use serde_json::{json, Value};
 use sha2::Sha256;
 
+use crate::mesh::MeshService;
 use crate::nexus;
 
 const TRANSFER_NONCE_VALIDITY: Duration = Duration::from_secs(45);
@@ -77,14 +78,33 @@ struct TransferState {
     cancel: Arc<AtomicBool>,
 }
 
+/// The answer to one trackpad movement sent to a peer.
+pub struct MouseSendResult {
+    pub ok: bool,
+    pub status: Option<u16>,
+    /// The peer's own sentence, e.g. the permission refusal.
+    pub message: Option<String>,
+}
+
+struct MouseSendState {
+    busy: bool,
+    result: Option<MouseSendResult>,
+}
+
 struct Shared {
     id: String,
     name: String,
+    platform: String,
     token: String,
     nonces: HashMap<String, Instant>,
     control_nonces: HashMap<String, Instant>,
     transfer: TransferState,
     check: Option<Result<String, String>>,
+    mesh: Option<MeshService>,
+    mouse_send: MouseSendState,
+    mouse_port_cache: HashMap<String, u16>,
+    received_mice: u64,
+    last_mouse: Option<(f64, f64, bool, String)>,
 }
 
 pub struct FileService {
@@ -92,9 +112,9 @@ pub struct FileService {
 }
 
 impl FileService {
-    pub fn start() -> Self {
+    pub fn start(mesh: Option<MeshService>) -> Self {
         let state = nexus::read_state();
-        let (id, name) = state
+        let (id, name, platform) = state
             .get("identity")
             .and_then(|v| v.as_object())
             .map(|obj| {
@@ -104,13 +124,18 @@ impl FileService {
                         .and_then(|v| v.as_str())
                         .unwrap_or("My device")
                         .to_string(),
+                    obj.get("platform")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("linux")
+                        .to_string(),
                 )
             })
-            .unwrap_or_else(|| ("".to_string(), "My device".to_string()));
+            .unwrap_or_else(|| ("".to_string(), "My device".to_string(), "linux".to_string()));
         let token = ensure_transfer_token();
         let shared = Arc::new(Mutex::new(Shared {
             id,
             name,
+            platform,
             token,
             nonces: HashMap::new(),
             control_nonces: HashMap::new(),
@@ -124,6 +149,14 @@ impl FileService {
                 cancel: Arc::new(AtomicBool::new(false)),
             },
             check: None,
+            mesh,
+            mouse_send: MouseSendState {
+                busy: false,
+                result: None,
+            },
+            mouse_port_cache: HashMap::new(),
+            received_mice: 0,
+            last_mouse: None,
         }));
         let listener = bind_file_port();
         if let Some(listener) = listener {
@@ -226,6 +259,42 @@ impl FileService {
     pub fn take_check_result(&self) -> Option<Result<String, String>> {
         self.shared.lock().unwrap().check.take()
     }
+
+    /// Sends one trackpad movement in the background. Returns false when a
+    /// movement is already in flight; the caller keeps the delta until the
+    /// previous one finishes, exactly as Flutter's 33 ms ticker does.
+    pub fn send_mouse_async(&self, target: DeviceTarget, dx: f64, dy: f64, click: bool) -> bool {
+        {
+            let mut inner = self.shared.lock().unwrap();
+            if inner.mouse_send.busy {
+                return false;
+            }
+            inner.mouse_send.busy = true;
+            inner.mouse_send.result = None;
+        }
+        let shared = self.shared.clone();
+        thread::spawn(move || {
+            let result = send_mouse_worker(&shared, &target, dx, dy, click);
+            let mut inner = shared.lock().unwrap();
+            inner.mouse_send.busy = false;
+            inner.mouse_send.result = Some(result);
+        });
+        true
+    }
+
+    pub fn take_mouse_result(&self) -> Option<MouseSendResult> {
+        self.shared.lock().unwrap().mouse_send.result.take()
+    }
+
+    /// Counts of trackpad movements accepted here and the last one, for
+    /// checking that a remote action really arrived.
+    pub fn received_mouse_count(&self) -> u64 {
+        self.shared.lock().unwrap().received_mice
+    }
+
+    pub fn last_received_mouse(&self) -> Option<(f64, f64, bool, String)> {
+        self.shared.lock().unwrap().last_mouse.clone()
+    }
 }
 
 /// The device token kept in the same preference key Flutter reads.
@@ -325,6 +394,11 @@ fn serve(mut stream: TcpStream, shared: Arc<Mutex<Shared>>) {
         return;
     }
 
+    if method == "POST" && path == "/nexus/mouse" {
+        accept_mouse(stream, leftover, &header, shared);
+        return;
+    }
+
     let _ = write_json(&mut stream, 404, json!({"ok": false, "error": "not found"}));
 }
 
@@ -414,6 +488,254 @@ fn accept_ping(
     inner.control_nonces.insert(key, Instant::now() + Duration::from_secs(120));
     drop(inner);
     let _ = write_json(&mut stream, 200, json!({"ok": true}));
+}
+
+/// The received trackpad movement endpoint: `/nexus/mouse`, signed with the
+/// same per-pair control key or transfer token as Flutter, and refused unless
+/// the sender is verified and this PC's owner allowed it to control the PC.
+fn accept_mouse(
+    mut stream: TcpStream,
+    leftover: Vec<u8>,
+    header: &dyn Fn(&str) -> String,
+    shared: Arc<Mutex<Shared>>,
+) {
+    let sender_id = header("x-nexus-device").trim().to_string();
+    let sender_name = header("x-nexus-name").trim().to_string();
+    if sender_id.is_empty() {
+        let _ = write_json(&mut stream, 400, json!({"ok": false, "error": "missing device"}));
+        return;
+    }
+    let content_length = header("content-length").parse::<usize>().ok();
+    let mut body = leftover;
+    let mut buf = [0u8; 1024];
+    loop {
+        if let Some(len) = content_length {
+            if body.len() >= len {
+                body.truncate(len);
+                break;
+            }
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                body.extend_from_slice(&buf[..n]);
+                if body.len() > 4096 {
+                    let _ = write_json(&mut stream, 400, json!({"ok": false, "error": "body too large"}));
+                    return;
+                }
+                if content_length.is_none() && n < buf.len() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if body.len() > 4096 {
+        let _ = write_json(&mut stream, 400, json!({"ok": false, "error": "body too large"}));
+        return;
+    }
+    if body.is_empty() {
+        let _ = write_json(&mut stream, 400, json!({"ok": false, "error": "missing movement"}));
+        return;
+    }
+    let Ok(decoded) = serde_json::from_slice::<Value>(&body) else {
+        let _ = write_json(&mut stream, 400, json!({"ok": false, "error": "not json"}));
+        return;
+    };
+    let Some(obj) = decoded.as_object() else {
+        let _ = write_json(&mut stream, 400, json!({"ok": false, "error": "not json"}));
+        return;
+    };
+    let dx = obj.get("x").and_then(|v| v.as_f64());
+    let dy = obj.get("y").and_then(|v| v.as_f64());
+    let (Some(dx), Some(dy)) = (dx, dy) else {
+        let _ = write_json(
+            &mut stream,
+            400,
+            json!({"ok": false, "error": "x and y must be numbers"}),
+        );
+        return;
+    };
+    if !dx.is_finite() || !dy.is_finite() {
+        let _ = write_json(
+            &mut stream,
+            400,
+            json!({"ok": false, "error": "x and y must be numbers"}),
+        );
+        return;
+    }
+    let click = obj.get("click").and_then(|v| v.as_bool()).unwrap_or(false);
+    let nonce = header("x-nexus-nonce");
+    let signature = header("x-nexus-signature");
+    let ts_raw = header("x-nexus-ts");
+    let Ok(ts) = ts_raw.parse::<i64>() else {
+        let _ = write_json(
+            &mut stream,
+            401,
+            json!({"ok": false, "error": "mouse needs a verified peer"}),
+        );
+        return;
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    if (now_ms - ts).abs() > CLOCK_WINDOW_MS || nonce.is_empty() || signature.is_empty() {
+        let _ = write_json(
+            &mut stream,
+            401,
+            json!({"ok": false, "error": "mouse needs a verified peer"}),
+        );
+        return;
+    }
+    let canonical = format!(
+        "nexus/control/v1|{sender_id}|{nonce}|{ts}|mouse|{dx:.4}|{dy:.4}|{}",
+        if click { 1 } else { 0 }
+    );
+    let own_token = shared.lock().unwrap().token.clone();
+    let peer_target = nexus::peer_transfer_target(&sender_id);
+    let derived = peer_target
+        .as_ref()
+        .and_then(|target| control_key_string(target, &sender_id));
+    let mut path: Option<&'static str> = None;
+    if let Some(derived) = &derived {
+        if verify_hmac(derived, &canonical, &signature) {
+            path = Some("derived");
+        }
+    }
+    if path.is_none() && !own_token.is_empty() && verify_hmac(&own_token, &canonical, &signature) {
+        path = Some("token");
+    }
+    let Some(path) = path else {
+        let _ = write_json(
+            &mut stream,
+            401,
+            json!({"ok": false, "error": "mouse needs a verified peer"}),
+        );
+        return;
+    };
+    {
+        let mut inner = shared.lock().unwrap();
+        prune_control_nonces(&mut inner);
+        let key = format!("{sender_id}|{nonce}");
+        if inner.control_nonces.contains_key(&key) {
+            drop(inner);
+            let _ = write_json(
+                &mut stream,
+                401,
+                json!({"ok": false, "error": "mouse needs a verified peer"}),
+            );
+            return;
+        }
+        inner
+            .control_nonces
+            .insert(key, Instant::now() + Duration::from_secs(120));
+    }
+    let stored_name = peer_target
+        .as_ref()
+        .map(|target| target.name.clone())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| {
+            if sender_name.is_empty() {
+                "a paired device".to_string()
+            } else {
+                sender_name.clone()
+            }
+        });
+    if !has_control_permission(&sender_id) {
+        let (mesh, platform) = {
+            let inner = shared.lock().unwrap();
+            (inner.mesh.clone(), inner.platform.clone())
+        };
+        if let Some(mesh) = mesh {
+            let reason = if platform == "android" || platform == "ios" {
+                "to control this device"
+            } else {
+                "to control the PC"
+            };
+            mesh.queue_external_permission_request(
+                &sender_id,
+                &stored_name,
+                "controlActions",
+                reason,
+            );
+        }
+        let message = not_allowed_control_message(&shared);
+        let _ = write_json(
+            &mut stream,
+            403,
+            json!({
+                "ok": false,
+                "error": "not allowed yet",
+                "permission": "controlActions",
+                "message": message,
+            }),
+        );
+        return;
+    }
+    {
+        let mut inner = shared.lock().unwrap();
+        inner.received_mice = inner.received_mice.saturating_add(1);
+        inner.last_mouse = Some((dx, dy, click, sender_id.clone()));
+    }
+    note_control_path(path, &sender_id, &stored_name, "unknown");
+    eprintln!(
+        "NEXUS mouse: dx={dx} dy={dy} click={click} path={path} from={stored_name} ({sender_id})"
+    );
+    let _ = write_json(&mut stream, 200, json!({"ok": true}));
+}
+
+fn has_control_permission(peer_id: &str) -> bool {
+    let state = nexus::read_state();
+    let grants = state
+        .get("settings")
+        .and_then(|s| s.get("devicePermissions"))
+        .and_then(|p| p.get(peer_id))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    grants
+        .iter()
+        .filter_map(|item| item.as_str())
+        .any(|name| name == "controlActions")
+}
+
+fn not_allowed_control_message(shared: &Arc<Mutex<Shared>>) -> String {
+    let (name, platform) = {
+        let inner = shared.lock().unwrap();
+        (inner.name.clone(), inner.platform.clone())
+    };
+    let phrase = if platform == "android" || platform == "ios" {
+        "control this device"
+    } else {
+        "control the PC"
+    };
+    format!(
+        "Not allowed yet — {name} has not allowed Nexus to {phrase}. Ask {name} in Settings > Permissions, then try again."
+    )
+}
+
+fn note_control_path(path: &str, peer_id: &str, name: &str, version: &str) {
+    let state = nexus::read_state();
+    let mut paths = state
+        .get("settings")
+        .and_then(|s| s.get("controlPaths"))
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let mut entry = paths
+        .get(path)
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let seen = entry.get("seen").and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+    entry.insert("seen".to_string(), json!(seen));
+    entry.insert(
+        "last".to_string(),
+        json!(format!("{name} {version} ({peer_id})")),
+    );
+    paths.insert(path.to_string(), Value::Object(entry));
+    let _ = nexus::set_state_value("controlPaths", Value::Object(paths));
 }
 
 fn accept_file(
@@ -577,7 +899,7 @@ fn send_worker(
             .unwrap_or_default()
             .as_str(),
     );
-    let Some((hello, used_port)) = hello_dial(&address, target.port) else {
+    let Some((hello, used_port)) = hello_dial(&address, target.port, &target.id) else {
         return Err(format!(
             "{} isn't reachable — check it is on this network and Nexus is open there.",
             target.name
@@ -714,43 +1036,146 @@ fn ping_worker(shared: &Arc<Mutex<Shared>>, target: &DeviceTarget) -> Result<Str
     };
     let canonical = format!("nexus/control/v1|{self_id}|{nonce}|{ts}|ping");
     let signature = hmac_b64(&key, &canonical);
-    let mut ports = vec![target.port, 51821, 51820];
-    let mut seen = Vec::new();
-    ports.retain(|p| *p > 0 && !seen.contains(p) && { seen.push(*p); true });
-    let mut last_status: Option<u16> = None;
-    for port in ports {
-        let Ok(mut stream) = connect_addr(&address, port, PROBE_TIMEOUT) else {
-            continue;
-        };
-        let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
-        let request = format!(
-            "POST /nexus/ping HTTP/1.1\r\nHost: {address}:{port}\r\nConnection: close\r\nContent-Length: 0\r\nx-nexus-device: {self_id}\r\nx-nexus-name: {self_name}\r\nx-nexus-nonce: {nonce}\r\nx-nexus-ts: {ts}\r\nx-nexus-signature: {signature}\r\n\r\n"
-        );
-        if stream.write_all(request.as_bytes()).is_err() {
-            continue;
-        }
-        let mut response = String::new();
-        let _ = stream.read_to_string(&mut response);
-        if let Some(status) = response
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|s| s.parse::<u16>().ok())
-        {
-            if status == 200 {
-                return Ok(format!("Ping sent to {}.", target.name));
+    let Some((_hello, port)) = hello_dial(&address, target.port, &target.id) else {
+        return Err(format!(
+            "{} isn't reachable — check it is on this network and Nexus is open there.",
+            target.name
+        ));
+    };
+    let Ok(mut stream) = connect_addr(&address, port, PROBE_TIMEOUT) else {
+        return Err(format!(
+            "{} isn't reachable — check it is on this network and Nexus is open there.",
+            target.name
+        ));
+    };
+    let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
+    let request = format!(
+        "POST /nexus/ping HTTP/1.1\r\nHost: {address}:{port}\r\nConnection: close\r\nContent-Length: 0\r\nx-nexus-device: {self_id}\r\nx-nexus-name: {self_name}\r\nx-nexus-nonce: {nonce}\r\nx-nexus-ts: {ts}\r\nx-nexus-signature: {signature}\r\n\r\n"
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return Err(format!(
+            "{} isn't reachable — check it is on this network and Nexus is open there.",
+            target.name
+        ));
+    }
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response);
+    let status = response
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok());
+    match status {
+        Some(200) => Ok(format!("Ping sent to {}.", target.name)),
+        Some(code) => Err(format!("{} refused the ping (HTTP {code}).", target.name)),
+        None => Err(format!(
+            "{} isn't reachable — check it is on this network and Nexus is open there.",
+            target.name
+        )),
+    }
+}
+
+fn send_mouse_worker(
+    shared: &Arc<Mutex<Shared>>,
+    target: &DeviceTarget,
+    dx: f64,
+    dy: f64,
+    click: bool,
+) -> MouseSendResult {
+    let fail = |message: Option<String>| MouseSendResult {
+        ok: false,
+        status: None,
+        message,
+    };
+    let Some(address) = target.first_address().map(str::to_string) else {
+        return fail(None);
+    };
+    let (self_id, self_name) = {
+        let inner = shared.lock().unwrap();
+        (inner.id.clone(), inner.name.clone())
+    };
+    let key = if !target.token.trim().is_empty() {
+        target.token.trim().to_string()
+    } else {
+        control_key_string(target, &target.id).unwrap_or_default()
+    };
+    if key.is_empty() {
+        return fail(None);
+    }
+    let nonce = random_nonce();
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let canonical = format!(
+        "nexus/control/v1|{self_id}|{nonce}|{ts}|mouse|{dx:.4}|{dy:.4}|{}",
+        if click { 1 } else { 0 }
+    );
+    let signature = hmac_b64(&key, &canonical);
+    let cache_key = format!("{}@{address}", target.id);
+    let cached = shared.lock().unwrap().mouse_port_cache.get(&cache_key).copied();
+    let port = match cached {
+        Some(port) => port,
+        None => match hello_dial(&address, target.port, &target.id) {
+            Some((_hello, port)) => {
+                shared
+                    .lock()
+                    .unwrap()
+                    .mouse_port_cache
+                    .insert(cache_key.clone(), port);
+                port
             }
-            last_status = Some(status);
-            break;
+            None => return fail(None),
+        },
+    };
+    let body = if click {
+        json!({"x": dx, "y": dy, "click": true}).to_string()
+    } else {
+        json!({"x": dx, "y": dy}).to_string()
+    };
+    let request = format!(
+        "POST /nexus/mouse HTTP/1.1\r\nHost: {address}:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\nx-nexus-device: {self_id}\r\nx-nexus-name: {self_name}\r\nx-nexus-nonce: {nonce}\r\nx-nexus-ts: {ts}\r\nx-nexus-signature: {signature}\r\n\r\n{body}",
+        body.len()
+    );
+    let Ok(mut stream) = connect_addr(&address, port, PROBE_TIMEOUT) else {
+        shared.lock().unwrap().mouse_port_cache.remove(&cache_key);
+        return fail(None);
+    };
+    let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(PROBE_TIMEOUT));
+    if stream.write_all(request.as_bytes()).is_err() {
+        shared.lock().unwrap().mouse_port_cache.remove(&cache_key);
+        return fail(None);
+    }
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response);
+    let (head, body) = response.split_once("\r\n\r\n").unwrap_or((response.as_str(), ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok());
+    match status {
+        Some(200) => MouseSendResult {
+            ok: true,
+            status: Some(200),
+            message: None,
+        },
+        Some(code) => {
+            let message = serde_json::from_str::<Value>(body)
+                .ok()
+                .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string));
+            MouseSendResult {
+                ok: false,
+                status: Some(code),
+                message,
+            }
+        }
+        None => {
+            shared.lock().unwrap().mouse_port_cache.remove(&cache_key);
+            fail(None)
         }
     }
-    if let Some(status) = last_status {
-        return Err(format!("{} refused the ping (HTTP {status}).", target.name));
-    }
-    Err(format!(
-        "{} isn't reachable — check it is on this network and Nexus is open there.",
-        target.name
-    ))
 }
 
 fn control_key_string(target: &DeviceTarget, peer_id: &str) -> Option<String> {
@@ -781,12 +1206,15 @@ struct Hello {
     nonce: String,
 }
 
-fn hello_dial(address: &str, stored_port: u16) -> Option<(Hello, u16)> {
+fn hello_dial(address: &str, stored_port: u16, expected_id: &str) -> Option<(Hello, u16)> {
     let mut ports = vec![stored_port, 51821, 51820];
     let mut seen = Vec::new();
     ports.retain(|p| *p > 0 && !seen.contains(p) && { seen.push(*p); true });
     for port in ports {
         if let Some(hello) = hello_at(address, port) {
+            if !hello.device_id.is_empty() && hello.device_id != expected_id {
+                continue;
+            }
             return Some((hello, port));
         }
     }

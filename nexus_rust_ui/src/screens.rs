@@ -290,6 +290,18 @@ enum Trailing<'a> {
     Meta(&'a str),
 }
 
+struct RemoteControlState {
+    device_id: String,
+    device_name: String,
+    dx: f64,
+    dy: f64,
+    click: bool,
+    in_flight: bool,
+    touching: bool,
+    unreachable: bool,
+    last_tick: Instant,
+}
+
 pub struct Screens {
     pub tab: Tab,
     pub advanced: bool,
@@ -343,6 +355,7 @@ pub struct Screens {
     remote_transfer: Arc<Mutex<RemoteTransferJob>>,
     remote_last_saved: Option<(String, PathBuf)>,
     remote_home_abs: Option<String>,
+    remote_control: Option<RemoteControlState>,
 }
 
 impl Screens {
@@ -355,6 +368,7 @@ impl Screens {
             .filter(|id| snapshot.mesh_peers.iter().any(|p| &p.id == id))
             .or_else(|| snapshot.mesh_peers.first().map(|p| p.id.clone()));
         let mesh = MeshService::start();
+        let file_svc = FileService::start(Some(mesh.clone()));
         let device_bases = snapshot
             .rows
             .iter()
@@ -385,7 +399,7 @@ impl Screens {
             pair_qr: None,
             discover_until: None,
             discover_started: false,
-            file_svc: FileService::start(),
+            file_svc,
             split_job: Arc::new(Mutex::new(RefJob {
                 active: false,
                 result: None,
@@ -437,6 +451,7 @@ impl Screens {
             })),
             remote_last_saved: None,
             remote_home_abs: None,
+            remote_control: None,
         }
     }
 
@@ -590,6 +605,24 @@ impl Screens {
                 Ok(message) | Err(message) => self.notice("Send file", message),
             }
         }
+        if let Some(result) = self.file_svc.take_mouse_result() {
+            let mut toast_msg: Option<String> = None;
+            if let Some(rc) = &mut self.remote_control {
+                rc.in_flight = false;
+                if result.ok {
+                    rc.unreachable = false;
+                } else if !rc.unreachable {
+                    rc.unreachable = true;
+                    let name = rc.device_name.clone();
+                    toast_msg = Some(result.message.unwrap_or_else(|| {
+                        format!("Can't reach {name}. Check it is on this network.")
+                    }));
+                }
+            }
+            if let Some(message) = toast_msg {
+                self.toast(message);
+            }
+        }
         let split_done = {
             let mut job = self.split_job.lock().unwrap();
             if job.active {
@@ -738,6 +771,7 @@ impl Screens {
             body: body.into(),
         });
     }
+
 
     fn save_state_toggle(&mut self, key: &str, value: bool) {
         if let Err(error) = nexus::set_state_setting(key, value) {
@@ -1174,6 +1208,186 @@ impl Screens {
     // Devices
     // -----------------------------------------------------------------------
 
+    fn open_remote_control(&mut self, device: &Device) {
+        self.remote_control = Some(RemoteControlState {
+            device_id: device.id.clone(),
+            device_name: device.name.clone(),
+            dx: 0.0,
+            dy: 0.0,
+            click: false,
+            in_flight: false,
+            touching: false,
+            unreachable: false,
+            last_tick: Instant::now(),
+        });
+        self.modal = None;
+    }
+
+    pub fn remote_control_active(&self) -> bool {
+        self.remote_control.is_some()
+    }
+
+    /// The Remote trackpad page Flutter opens from a desktop device card.
+    /// Hard colours match `lib/ui/trackpad_page.dart` in every theme.
+    pub fn show_remote_control(&mut self, ui: &mut egui::Ui, fonts: &Fonts) {
+        let Some(mut state) = self.remote_control.take() else {
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        let ground = Color32::from_rgb(0x07, 0x08, 0x0A);
+        let pad_color = Color32::from_rgb(0x10, 0x12, 0x16);
+        let pad_border = Color32::from_rgb(0x25, 0x2A, 0x33);
+        let ink = Color32::from_rgb(0xF4, 0xF6, 0xFA);
+        let ink_muted = Color32::from_rgb(0x7D, 0x87, 0x98);
+        let online = Color32::from_rgb(0x34, 0xD3, 0x99);
+        let offline = Color32::from_rgb(0xF8, 0x71, 0x71);
+        let mut close = false;
+        let mut toast_message: Option<String> = None;
+        let file_svc = &self.file_svc;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(ground))
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                let painter = ui.painter().clone();
+                let back_rect = Rect::from_min_size(
+                    Pos2::new(rect.left() + 8.0, rect.top() + 8.0),
+                    egui::vec2(48.0, 48.0),
+                );
+                let back = ui.interact(back_rect, ui.id().with("remote-back"), Sense::click());
+                if back.hovered() {
+                    painter.circle_filled(back_rect.center(), 20.0, Color32::from_rgb(0x1B, 0x1E, 0x25));
+                }
+                draw_icon(
+                    &painter,
+                    Rect::from_center_size(back_rect.center(), egui::vec2(24.0, 24.0)),
+                    Icon::ArrowBack,
+                    ink,
+                );
+                if back.clicked() {
+                    close = true;
+                }
+                let text_x = rect.left() + 60.0;
+                painter.text(
+                    Pos2::new(text_x, rect.top() + 9.0),
+                    Align2::LEFT_TOP,
+                    "Remote",
+                    font(fonts, true, 22.0),
+                    ink,
+                );
+                let status = if state.unreachable {
+                    format!("Can't reach {}", state.device_name)
+                } else {
+                    format!("Sending to {}", state.device_name)
+                };
+                let status_y = rect.top() + 44.0;
+                painter.circle_filled(
+                    Pos2::new(text_x + 3.5, status_y),
+                    3.5,
+                    if state.unreachable { offline } else { online },
+                );
+                painter.text(
+                    Pos2::new(text_x + 14.0, status_y),
+                    Align2::LEFT_CENTER,
+                    status,
+                    font(fonts, false, 12.0),
+                    ink_muted,
+                );
+                let pad = Rect::from_min_max(
+                    Pos2::new(rect.left() + 16.0, rect.top() + 68.0),
+                    Pos2::new(rect.right() - 16.0, (rect.bottom() - 51.0).max(rect.top() + 88.0)),
+                );
+                let pad_resp = ui.interact(pad, ui.id().with("remote-pad"), Sense::click_and_drag());
+                state.touching = pad_resp.is_pointer_button_down_on() || pad_resp.dragged();
+                if pad_resp.dragged() {
+                    let delta = pad_resp.drag_delta();
+                    state.dx += delta.x as f64;
+                    state.dy += delta.y as f64;
+                }
+                if pad_resp.clicked() {
+                    state.click = true;
+                }
+                painter.rect_filled(pad, CornerRadius::same(28), pad_color);
+                painter.rect_stroke(
+                    pad,
+                    CornerRadius::same(28),
+                    Stroke::new(
+                        if state.touching { 1.4 } else { 1.0 },
+                        if state.touching {
+                            Color32::from_rgba_unmultiplied(0x34, 0xD3, 0x99, 140)
+                        } else {
+                            pad_border
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                draw_icon(
+                    &painter,
+                    Rect::from_center_size(
+                        Pos2::new(pad.center().x, pad.center().y - 24.0),
+                        egui::vec2(34.0, 34.0),
+                    ),
+                    Icon::TouchApp,
+                    Color32::from_rgba_unmultiplied(0x7D, 0x87, 0x98, 140),
+                );
+                painter.text(
+                    Pos2::new(pad.center().x, pad.center().y + 4.0),
+                    Align2::CENTER_CENTER,
+                    "Drag to move",
+                    font(fonts, true, 15.0),
+                    Color32::from_rgba_unmultiplied(0xF4, 0xF6, 0xFA, 184),
+                );
+                painter.text(
+                    Pos2::new(pad.center().x, pad.center().y + 25.0),
+                    Align2::CENTER_CENTER,
+                    "Tap to click",
+                    font(fonts, false, 12.0),
+                    ink_muted,
+                );
+                painter.text(
+                    Pos2::new(rect.center().x, rect.bottom() - 26.0),
+                    Align2::CENTER_CENTER,
+                    "One finger on the pad moves the pointer. A tap clicks.",
+                    font(fonts, false, 12.0),
+                    ink_muted,
+                );
+                let now = Instant::now();
+                if now.duration_since(state.last_tick) >= Duration::from_millis(33) {
+                    state.last_tick = now;
+                    if !state.in_flight {
+                        let rdx = state.dx.round();
+                        let rdy = state.dy.round();
+                        let click = state.click;
+                        if click || rdx != 0.0 || rdy != 0.0 {
+                            if rdx != 0.0 {
+                                state.dx -= rdx;
+                            }
+                            if rdy != 0.0 {
+                                state.dy -= rdy;
+                            }
+                            state.click = false;
+                            if let Some(target) = nexus::peer_transfer_target(&state.device_id) {
+                                if file_svc.send_mouse_async(target, rdx, rdy, click) {
+                                    state.in_flight = true;
+                                }
+                            } else {
+                                state.unreachable = true;
+                                toast_message = Some(format!(
+                                    "Can't reach {}. Check it is on this network.",
+                                    state.device_name
+                                ));
+                            }
+                        }
+                    }
+                }
+            });
+        self.remote_control = if close { None } else { Some(state) };
+        if let Some(message) = toast_message {
+            self.toast(message);
+        }
+        self.show_toast(&ctx, fonts);
+        ctx.request_repaint_after(Duration::from_millis(33));
+    }
+
     fn devices_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) {
         let add = tab_header(
             ui,
@@ -1484,10 +1698,11 @@ impl Screens {
                         }
                     }
                 }
-                _ => self.notice(
-                    "Remote control",
-                    "Remote control needs the mesh control channel, which is not in this Rust build yet.",
-                ),
+                _ => {
+                    if let Some(device) = clicked {
+                        self.open_remote_control(&device);
+                    }
+                }
             }
         }
     }
@@ -1951,7 +2166,7 @@ impl Screens {
                     }
                 }
                 "Pair Phone" => self.open_pair(false, None),
-                other => self.notice(other, format!("The {other} page is not in this Rust build yet.")),
+                _ => {}
             }
         }
     }
@@ -2550,14 +2765,18 @@ impl Screens {
                         );
                     } else {
                         for permission in ordered {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "✓ {}",
-                                    permission_label(permission, peer_platform)
-                                ))
-                                .font(font(fonts, false, 12.0))
-                                .color(p_online()),
-                            );
+                            ui.horizontal(|ui| {
+                                let (icon_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(14.0, 14.0),
+                                    egui::Sense::hover(),
+                                );
+                                draw_icon(ui.painter(), icon_rect, Icon::Check, p_online());
+                                ui.label(
+                                    egui::RichText::new(permission_label(permission, peer_platform))
+                                        .font(font(fonts, false, 12.0))
+                                        .color(p_online()),
+                                );
+                            });
                         }
                     }
                     ui.add_space(4.0);
@@ -4152,7 +4371,7 @@ impl Screens {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(
-                            "On the other device, open Nexus → Devices → Pair a device and scan this code. Without a camera, choose Enter a code there and type this code.",
+                            "On the other device, open Nexus > Devices > Pair a device and scan this code. Without a camera, choose Enter a code there and type this code.",
                         )
                         .font(font(fonts, false, 12.0))
                         .color(p_text_muted()),
@@ -4960,6 +5179,25 @@ fn platform_word(platform: &str) -> &'static str {
     }
 }
 
+fn device_is_desktop(device: &Device) -> bool {
+    match device.platform.as_str() {
+        "linux" | "windows" | "macos" => true,
+        "android" | "ios" => false,
+        _ => {
+            if device.id == "example-pc" || device.id == "example-mac" {
+                return true;
+            }
+            let words = format!("{} {}", device.name, device.detail).to_lowercase();
+            words.contains("desktop")
+                || words.contains("laptop")
+                || words.contains("pc")
+                || words.contains("linux")
+                || words.contains("windows")
+                || words.contains("mac")
+        }
+    }
+}
+
 fn device_card(
     ui: &mut egui::Ui,
     fonts: &Fonts,
@@ -4970,9 +5208,7 @@ fn device_card(
     let _ = total_ram;
     let mut event = CardEvent::None;
     let self_device = device.is_this_device;
-    let desktop = matches!(device.platform.as_str(), "linux" | "windows" | "macos")
-        || device.id == "example-pc"
-        || device.id == "example-mac";
+    let desktop = device_is_desktop(device);
     let frame = egui::Frame::new()
         .fill(p_surface())
         .corner_radius(CornerRadius::same(16))
@@ -5164,7 +5400,7 @@ fn device_card(
                     egui::vec2(button_w, 44.0),
                 );
                 let can_link = device.in_mesh || device.from_mesh_only || !device.addresses.is_empty();
-                let enabled = if index <= 1 { can_link } else { false };
+                let enabled = if index <= 1 { can_link } else { online };
                 let id = ui.id().with(("device-action", device.id.as_str(), index));
                 let response = ui
                     .interact(rect, id, Sense::click())
@@ -5173,7 +5409,7 @@ fn device_card(
                     } else if index <= 1 {
                         "Pair this device first."
                     } else {
-                        "Not available in this Rust build yet."
+                        "This device is offline."
                     });
                 painter.rect_filled(
                     rect,

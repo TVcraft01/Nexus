@@ -47,6 +47,7 @@ pub struct NexusApp {
     backend_tx: Sender<BackendMsg>,
     backend_rx: Receiver<BackendMsg>,
     pending_prompt: Option<String>,
+    attach_notice: bool,
 
     // Bench-only state.
     bench: bool,
@@ -130,6 +131,7 @@ impl NexusApp {
             backend_tx: tx,
             backend_rx: rx,
             pending_prompt: None,
+            attach_notice: false,
             bench,
             first_frame: None,
             first_frame_epoch_ms: None,
@@ -185,8 +187,9 @@ impl NexusApp {
                         failed,
                     });
                     if let Some(id) = self.active_chat.clone() {
-                        nexus::append_to_active_session(&id, &prompt, &text, failed);
+                        nexus::append_reply_to_session(&id, &text, failed);
                     }
+                    let _ = prompt;
                     ctx.request_repaint();
                 }
             }
@@ -205,13 +208,18 @@ impl NexusApp {
             system: false,
             failed: false,
         });
-        // Keep the latest conversation title in the sidebar in step.
+        // A conversation keeps the title from its first user line, like Flutter.
         if let Some(session) = self
             .chats
             .iter_mut()
             .find(|session| Some(&session.id) == self.active_chat.as_ref())
         {
-            session.title = nexus_title(&prompt);
+            if !session.entries.iter().any(|e| e.mine && !e.system) {
+                session.title = nexus_title(&prompt);
+            }
+        }
+        if let Some(id) = self.active_chat.clone() {
+            nexus::append_user_to_session(&id, &prompt);
         }
         let Some(model) = self.selected_model.clone() else {
             self.thread.push(ChatMessage {
@@ -513,6 +521,7 @@ impl NexusApp {
                         }
                         if let Some(id) = switch_to {
                             self.active_chat = Some(id.clone());
+                            nexus::set_active_session(&id);
                             if let Some(session) = self.chats.iter().find(|s| s.id == id) {
                                 self.thread = session.entries.clone();
                             }
@@ -621,7 +630,7 @@ impl NexusApp {
                                 ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::new(1.0, p_hairline());
                                 egui::ComboBox::from_id_salt("model-picker")
                                     .selected_text(
-                                        RichText::new(if self.models.is_empty() { "Model" } else { "▾" })
+                                        RichText::new(if self.models.is_empty() { "Model" } else { " " })
                                             .size(12.0)
                                             .color(p_text_muted()),
                                     )
@@ -698,6 +707,9 @@ impl NexusApp {
                                 egui::vec2(36.0, 44.0),
                                 egui::Sense::click(),
                             );
+                            if plus_response.clicked() {
+                                self.attach_notice = true;
+                            }
                             ui.painter().text(
                                 plus_rect.center(),
                                 egui::Align2::CENTER_CENTER,
@@ -738,12 +750,17 @@ impl NexusApp {
                                 p_highlight()
                             };
                             ui.painter().circle_filled(button_rect.center(), 22.0, fill);
-                            ui.painter().text(
-                                button_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "↑",
-                                FontId::new(20.0, FontFamily::Name(self.fonts.semibold.clone().into())),
-                                p_on_accent(),
+                            let center = button_rect.center();
+                            let arrow_stroke = Stroke::new(2.0, p_on_accent());
+                            let tip = center + egui::vec2(0.0, -7.5);
+                            ui.painter().line_segment([center + egui::vec2(0.0, 7.5), tip], arrow_stroke);
+                            ui.painter().line_segment(
+                                [tip, tip + egui::vec2(-5.0, 5.0)],
+                                arrow_stroke,
+                            );
+                            ui.painter().line_segment(
+                                [tip, tip + egui::vec2(5.0, 5.0)],
+                                arrow_stroke,
                             );
                             if button_response.clicked() {
                                 self.send(ui.ctx());
@@ -834,6 +851,10 @@ impl eframe::App for NexusApp {
         self.bench_frame(&ctx, now);
         self.screens.poll_mesh(&ctx);
 
+        if self.screens.remote_control_active() {
+            self.screens.show_remote_control(ui, &self.fonts);
+            return;
+        }
         self.sidebar(ui);
         if self.screens.tab == Tab::Home {
             self.header(ui);
@@ -859,6 +880,28 @@ impl eframe::App for NexusApp {
             );
         }
         self.screens.show_clipboard_overlay(&ctx, &self.fonts);
+        if self.attach_notice {
+            let mut open = true;
+            let mut close_clicked = false;
+            egui::Window::new("Attach a photo or file")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(&ctx, |ui| {
+                    ui.set_max_width(360.0);
+                    ui.label(
+                        "Photos, files, and the camera are not in this Rust build yet. Send messages here; use the Flutter app to attach photos and files.",
+                    );
+                    ui.add_space(10.0);
+                    if ui.button("Close").clicked() {
+                        close_clicked = true;
+                    }
+                });
+            if !open || close_clicked {
+                self.attach_notice = false;
+            }
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

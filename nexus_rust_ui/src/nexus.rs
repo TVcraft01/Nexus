@@ -177,8 +177,7 @@ fn truncate_title(text: &str) -> String {
     }
 }
 
-/// Appends two lines to the active conversation, in the same file format.
-pub fn append_to_active_session(session_id: &str, user: &str, reply: &str, failed: bool) {
+fn append_entry_to_session(session_id: &str, text: &str, mine: bool, failed: bool) {
     let path = documents_dir().join("nexus").join("nexus_chats.json");
     let Ok(raw) = fs::read_to_string(&path) else {
         return;
@@ -201,18 +200,11 @@ pub fn append_to_active_session(session_id: &str, user: &str, reply: &str, faile
             return;
         };
         entries.push(serde_json::json!({
-            "text": user,
-            "mine": true,
-            "failed": false,
-            "id": format!("e-{now_us}-0"),
-            "at": now_us,
-        }));
-        entries.push(serde_json::json!({
-            "text": reply,
-            "mine": false,
+            "text": text,
+            "mine": mine,
             "failed": failed,
-            "id": format!("e-{}-1", now_us + 1),
-            "at": now_us + 1,
+            "id": format!("e-{now_us}-{}", entries.len()),
+            "at": now_us,
         }));
         let tmp = path.with_extension("json.tmp");
         if let Ok(text) = serde_json::to_string(&data) {
@@ -221,6 +213,40 @@ pub fn append_to_active_session(session_id: &str, user: &str, reply: &str, faile
             }
         }
         return;
+    }
+}
+
+/// Saves the user's line as soon as it is sent, like the Flutter chat log.
+pub fn append_user_to_session(session_id: &str, user: &str) {
+    append_entry_to_session(session_id, user, true, false);
+}
+
+/// Appends the assistant's reply when it arrives.
+pub fn append_reply_to_session(session_id: &str, reply: &str, failed: bool) {
+    append_entry_to_session(session_id, reply, false, failed);
+}
+
+/// Remembers which conversation is open across restarts.
+pub fn set_active_session(session_id: &str) {
+    let path = documents_dir().join("nexus").join("nexus_chats.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(mut data) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let Some(object) = data.as_object_mut() else {
+        return;
+    };
+    object.insert(
+        "active".to_string(),
+        serde_json::Value::String(session_id.to_string()),
+    );
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(text) = serde_json::to_string(&data) {
+        if fs::write(&tmp, text).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
     }
 }
 
@@ -413,6 +439,9 @@ pub fn chat(model: &str, prompt: &str, history: &[(bool, String)]) -> Result<Str
         "model": model,
         "messages": messages,
         "stream": false,
+        // Qwen3 and other thinking models would otherwise spend the whole
+        // 300-token budget in hidden reasoning and return empty content.
+        "think": false,
         "options": { "temperature": 0.7, "num_predict": 300, "num_ctx": 2048 },
     });
     let body = http_request("POST", "/api/chat", Some(&payload.to_string()))?;
