@@ -79,6 +79,14 @@ pub struct PairingSession {
     pub expires_at: Instant,
 }
 
+#[derive(Clone, Debug)]
+pub struct PendingClipboard {
+    pub text: String,
+    pub from_name: String,
+    pub from_id: String,
+    pub auto_accepted: bool,
+}
+
 struct Inner {
     id: String,
     name: String,
@@ -106,6 +114,11 @@ struct Inner {
     pair_result: Option<Result<String, String>>,
     pairing_in_flight: bool,
     pair_worker: Option<thread::JoinHandle<()>>,
+    pending_clipboard: Option<PendingClipboard>,
+    last_clipboard: Option<String>,
+    clipboard_busy: bool,
+    clipboard_result: Option<Result<(usize, usize), String>>,
+    clipboard_handle: Option<arboard::Clipboard>,
 }
 
 pub struct MeshService {
@@ -183,6 +196,19 @@ impl MeshService {
                 }
             }
         }
+        // Bind the mesh port before the file link starts so the file link can
+        // take 51821 and never steals the mesh's 51820.
+        let (tcp_listener, tcp_ok, tcp_error) = match TcpListener::bind(("0.0.0.0", port)) {
+            Ok(listener) => {
+                let _ = listener.set_nonblocking(true);
+                (Some(listener), true, None)
+            }
+            Err(error) => (
+                None,
+                false,
+                Some(format!("TCP port {port} is busy ({error})")),
+            ),
+        };
         let inner = Inner {
             id,
             name,
@@ -196,9 +222,9 @@ impl MeshService {
             pending: None,
             spent: None,
             anon_nonce: (random_id(), Instant::now()),
-            tcp_ok: false,
-            tcp_error: None,
-            bound_port: None,
+            tcp_ok,
+            tcp_error,
+            bound_port: Some(port),
             self_check: None,
             udp_unavailable: false,
             announced: 0,
@@ -210,46 +236,36 @@ impl MeshService {
             pair_result: None,
             pairing_in_flight: false,
             pair_worker: None,
+            pending_clipboard: None,
+            last_clipboard: None,
+            clipboard_busy: false,
+            clipboard_result: None,
+            clipboard_handle: None,
         };
         let shared = Arc::new(Mutex::new(inner));
         let stop = Arc::new(AtomicBool::new(false));
         let service = Self { shared, stop };
-        service.spawn_tcp();
+        service.spawn_tcp(tcp_listener);
         service.spawn_presence();
         service.spawn_discovery();
         service
     }
 
-    fn spawn_tcp(&self) {
+    fn spawn_tcp(&self, listener: Option<TcpListener>) {
+        let Some(listener) = listener else { return };
         let shared = self.shared.clone();
         let stop = self.stop.clone();
         thread::spawn(move || {
-            let port = { shared.lock().unwrap().port };
-            match TcpListener::bind(("0.0.0.0", port)) {
-                Ok(listener) => {
-                    let _ = listener.set_nonblocking(true);
-                    {
-                        let mut inner = shared.lock().unwrap();
-                        inner.tcp_ok = true;
-                        inner.tcp_error = None;
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, addr)) => {
+                        let shared = shared.clone();
+                        thread::spawn(move || handle_connection(stream, addr.ip(), shared));
                     }
-                    while !stop.load(Ordering::Relaxed) {
-                        match listener.accept() {
-                            Ok((stream, addr)) => {
-                                let shared = shared.clone();
-                                thread::spawn(move || handle_connection(stream, addr.ip(), shared));
-                            }
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(60));
-                            }
-                            Err(_) => thread::sleep(Duration::from_millis(120)),
-                        }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(60));
                     }
-                }
-                Err(error) => {
-                    let mut inner = shared.lock().unwrap();
-                    inner.tcp_ok = false;
-                    inner.tcp_error = Some(format!("TCP port {port} is busy ({error})"));
+                    Err(_) => thread::sleep(Duration::from_millis(120)),
                 }
             }
         });
@@ -681,6 +697,207 @@ impl MeshService {
     pub fn remember(&self, id: &str) {
         self.shared.lock().unwrap().forgotten.remove(id);
     }
+
+    // ------------------------------------------------------------------
+    // Clipboard over the mesh channel
+    // ------------------------------------------------------------------
+
+    pub fn pending_clipboard(&self) -> Option<PendingClipboard> {
+        self.shared.lock().unwrap().pending_clipboard.clone()
+    }
+
+    pub fn accept_pending_clipboard(&self) -> bool {
+        let pending = { self.shared.lock().unwrap().pending_clipboard.take() };
+        let Some(pending) = pending else { return false };
+        let mut inner = self.shared.lock().unwrap();
+        if write_clipboard_held(&mut inner, &pending.text) {
+            inner.last_clipboard = Some(pending.text);
+            true
+        } else {
+            inner.pending_clipboard = Some(pending);
+            false
+        }
+    }
+
+    pub fn dismiss_pending_clipboard(&self) {
+        self.shared.lock().unwrap().pending_clipboard = None;
+    }
+
+    pub fn take_pending_auto_clipboard(&self) -> Option<PendingClipboard> {
+        let mut inner = self.shared.lock().unwrap();
+        let auto = inner
+            .pending_clipboard
+            .as_ref()
+            .map(|p| p.auto_accepted)
+            .unwrap_or(false);
+        if auto {
+            inner.pending_clipboard.take()
+        } else {
+            None
+        }
+    }
+
+    pub fn clipboard_busy(&self) -> bool {
+        self.shared.lock().unwrap().clipboard_busy
+    }
+
+    pub fn take_clipboard_result(&self) -> Option<Result<(usize, usize), String>> {
+        self.shared.lock().unwrap().clipboard_result.take()
+    }
+
+    /// Sends [text] to every paired peer over the encrypted mesh channel in
+    /// the background, counting the peers that acknowledged it.
+    pub fn send_clipboard_async(&self, text: String) {
+        {
+            let mut inner = self.shared.lock().unwrap();
+            if inner.clipboard_busy || text.trim().is_empty() {
+                return;
+            }
+            inner.clipboard_busy = true;
+            inner.clipboard_result = None;
+            inner.last_clipboard = Some(text.clone());
+        }
+        let shared = self.shared.clone();
+        thread::spawn(move || {
+            let peers: Vec<Contact> = shared.lock().unwrap().peers.values().cloned().collect();
+            let total = peers.len();
+            let mut handles = Vec::new();
+            for peer in peers {
+                let shared = shared.clone();
+                let text = text.clone();
+                handles.push(thread::spawn(move || send_clipboard_one(&shared, &peer, &text)));
+            }
+            let mut sent = 0usize;
+            for handle in handles {
+                if handle.join().unwrap_or(false) {
+                    sent += 1;
+                }
+            }
+            let mut inner = shared.lock().unwrap();
+            inner.clipboard_busy = false;
+            inner.clipboard_result = Some(Ok((sent, total)));
+        });
+    }
+}
+
+fn write_local_clipboard(text: &str) -> bool {
+    arboard::Clipboard::new()
+        .and_then(|mut clip| clip.set_text(text.to_string()))
+        .is_ok()
+}
+
+/// Keeps one clipboard handle alive so the X11 selection stays owned after
+/// the write returns.
+fn write_clipboard_held(inner: &mut Inner, text: &str) -> bool {
+    if inner.clipboard_handle.is_none() {
+        inner.clipboard_handle = arboard::Clipboard::new().ok();
+    }
+    match inner.clipboard_handle.as_mut() {
+        Some(clip) => clip.set_text(text.to_string()).is_ok(),
+        None => false,
+    }
+}
+
+pub fn read_local_clipboard() -> Option<String> {
+    arboard::Clipboard::new()
+        .ok()
+        .and_then(|mut clip| clip.get_text().ok())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+fn is_clipboard_auto_accept(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if (6..=8).contains(&trimmed.len()) && trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn send_clipboard_one(shared: &Arc<Mutex<Inner>>, peer: &Contact, text: &str) -> bool {
+    if peer.secret.is_empty() {
+        return false;
+    }
+    let (self_id, self_name) = {
+        let inner = shared.lock().unwrap();
+        (inner.id.clone(), inner.name.clone())
+    };
+    let mut targets: Vec<(String, u16)> = Vec::new();
+    for address in &peer.addresses {
+        if !address.trim().is_empty() {
+            targets.push((address.trim().to_string(), peer.port));
+            if peer.port != 0 && peer.port != DEFAULT_MESH_PORT {
+                targets.push((address.trim().to_string(), DEFAULT_MESH_PORT));
+            }
+        }
+    }
+    if !peer.address.is_empty() && !targets.iter().any(|(a, _)| a == &peer.address) {
+        targets.push((peer.address.clone(), peer.port));
+    }
+    let key = session_key(&peer.secret, &self_id, &peer.id);
+    let req = random_id();
+    let msg = json!({
+        "type": "clipboard",
+        "from": self_id,
+        "to": peer.id,
+        "payload": { "req": req, "text": text, "fromName": self_name },
+        "id": random_id(),
+        "ts": now_ms(),
+    });
+    for (address, port) in targets {
+        if port == 0 {
+            continue;
+        }
+        let Ok(socket_addr) = format!("{address}:{port}").parse::<SocketAddr>() else {
+            continue;
+        };
+        let Ok(mut stream) = TcpStream::connect_timeout(&socket_addr, Duration::from_secs(2)) else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        if !send_encrypted(&mut stream, &msg, &key) {
+            continue;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match read_frame(&mut stream) {
+                Ok(Some(bytes)) => {
+                    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { continue };
+                    let Some(enc) = value.get("enc").and_then(|v| v.as_str()) else { continue };
+                    let Ok(raw) = STANDARD.decode(enc) else { continue };
+                    let Some(clear) = decrypt_bytes(&raw, &key) else { continue };
+                    let Ok(reply) = serde_json::from_slice::<Value>(&clear) else { continue };
+                    if reply.get("type").and_then(|v| v.as_str()) == Some("clipboard.ack")
+                        && reply
+                            .get("payload")
+                            .and_then(|p| p.get("req"))
+                            .and_then(|v| v.as_str())
+                            == Some(req.as_str())
+                    {
+                        let now = Instant::now();
+                        let mut inner = shared.lock().unwrap();
+                        inner.seen.insert(peer.id.clone(), now);
+                        inner.verified.insert(peer.id.clone(), now);
+                        return true;
+                    }
+                }
+                Ok(None) => return false,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+    false
 }
 
 fn handle_connection(mut stream: TcpStream, source_ip: IpAddr, shared: Arc<Mutex<Inner>>) {
@@ -795,6 +1012,8 @@ fn handle_encrypted(stream: &mut TcpStream, enc: &str, shared: &Arc<Mutex<Inner>
                         }
                     }
                 }
+            } else if typ == "clipboard" {
+                handle_incoming_clipboard(stream, peer, &msg, &self_id, shared);
             }
             return true;
         }
@@ -841,6 +1060,66 @@ fn handle_encrypted(stream: &mut TcpStream, enc: &str, shared: &Arc<Mutex<Inner>
         }
     }
     false
+}
+
+fn handle_incoming_clipboard(
+    stream: &mut TcpStream,
+    peer: &Contact,
+    msg: &Value,
+    self_id: &str,
+    shared: &Arc<Mutex<Inner>>,
+) {
+    let payload = msg.get("payload").cloned().unwrap_or(Value::Null);
+    let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let req = payload.get("req").and_then(|v| v.as_str()).map(str::to_string);
+    let from_name = payload
+        .get("fromName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Another device")
+        .to_string();
+    if text.trim().is_empty() {
+        return;
+    }
+    if let Some(req) = req {
+        let ack = json!({
+            "type": "clipboard.ack",
+            "from": self_id,
+            "to": peer.id,
+            "payload": { "req": req },
+            "id": random_id(),
+            "ts": now_ms(),
+        });
+        if let Some(key) = session_key_opt(peer, self_id) {
+            let _ = send_encrypted(stream, &ack, &key);
+        }
+    }
+    let mut inner = shared.lock().unwrap();
+    let now = Instant::now();
+    inner.verified.insert(peer.id.clone(), now);
+    inner.seen.insert(peer.id.clone(), now);
+    if inner.last_clipboard.as_deref() == Some(text.as_str()) {
+        return;
+    }
+    if inner.pending_clipboard.is_some() {
+        return;
+    }
+    let auto = nexus::load_settings().clipboard_sync && is_clipboard_auto_accept(&text);
+    if auto && write_clipboard_held(&mut inner, &text) {
+        inner.last_clipboard = Some(text.clone());
+        inner.pending_clipboard = Some(PendingClipboard {
+            text,
+            from_name,
+            from_id: peer.id.clone(),
+            auto_accepted: true,
+        });
+    } else {
+        inner.pending_clipboard = Some(PendingClipboard {
+            text,
+            from_name,
+            from_id: peer.id.clone(),
+            auto_accepted: false,
+        });
+    }
 }
 
 fn handle_pair_request(
@@ -900,16 +1179,30 @@ fn handle_pair_request(
         inner.pending = None;
         inner.paired_event = Some(name.clone());
     }
-    let _ = nexus::upsert_paired_row(&from, &name, &platform, &remote_ip, peer_port, code);
+    let peer_token = payload
+        .get("transferToken")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let _ = nexus::upsert_paired_row(
+        &from,
+        &name,
+        &platform,
+        &remote_ip,
+        peer_port,
+        code,
+        &peer_token,
+    );
     let identity = {
         let inner = shared.lock().unwrap();
         (inner.name.clone(), inner.platform.clone(), inner.port)
     };
+    let own_token = crate::file_service::ensure_transfer_token();
     let reply = json!({
         "type": "pair-accept",
         "from": self_id,
         "to": from,
-        "payload": { "name": identity.0, "platform": identity.1, "port": identity.2 },
+        "payload": { "name": identity.0, "platform": identity.1, "port": identity.2, "transferToken": own_token },
         "id": random_id(),
         "ts": now_ms(),
     });
@@ -931,10 +1224,11 @@ fn pair_with(shared: &Arc<Mutex<Inner>>, clean_code: &str, address: &str, port: 
         let inner = shared.lock().unwrap();
         (inner.id.clone(), inner.name.clone(), inner.platform.clone(), inner.port)
     };
+    let own_token = crate::file_service::ensure_transfer_token();
     let request = json!({
         "type": "pair-request",
         "from": self_id,
-        "payload": { "name": self_name, "platform": self_platform, "port": self_port },
+        "payload": { "name": self_name, "platform": self_platform, "port": self_port, "transferToken": own_token },
         "id": random_id(),
         "ts": now_ms(),
     });
@@ -981,7 +1275,19 @@ fn pair_with(shared: &Arc<Mutex<Inner>>, clean_code: &str, address: &str, port: 
                         inner.verified.insert(from.clone(), now);
                         inner.seen.insert(from.clone(), now);
                     }
-                    let _ = nexus::upsert_paired_row(&from, &name, &platform, address, port, clean_code);
+                    let peer_token = payload
+                        .get("transferToken")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let _ = nexus::upsert_paired_row(
+                        &from,
+                        &name,
+                        &platform,
+                        address,
+                        port,
+                        clean_code,
+                        peer_token,
+                    );
                     return Ok(name);
                 }
                 if typ == "pair-reject" {
@@ -1389,6 +1695,9 @@ pub fn pair_payload(
     }
     obj.insert("mesh_code".into(), json!(code));
     obj.insert("mesh_port".into(), json!(mesh_port.to_string()));
+    let token = crate::file_service::ensure_transfer_token();
+    obj.insert("code".into(), json!(token));
+    obj.insert("token".into(), json!(token));
     Value::Object(obj).to_string()
 }
 

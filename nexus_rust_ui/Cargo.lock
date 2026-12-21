@@ -1444,6 +1444,7 @@ name = "nexus_rust_ui"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "arboard",
  "base64",
  "chrono",
  "eframe",

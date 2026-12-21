@@ -557,6 +557,7 @@ pub fn upsert_paired_row(
     address: &str,
     port: u16,
     secret: &str,
+    transfer_token: &str,
 ) -> Result<(), String> {
     let path = state_path();
     let mut root = read_json_object(&path);
@@ -576,6 +577,7 @@ pub fn upsert_paired_row(
         "addresses": [address],
         "port": port,
         "pairingSecret": secret,
+        "transferToken": transfer_token,
         "pairingProtocol": 0,
         "lastVerified": now,
         "announcedCaps": [],
@@ -646,6 +648,16 @@ pub fn load_settings() -> AppSettings {
 /// Writes one boolean into `state.json` → `settings`, keeping every other key
 /// (including the pairing records) as it was.
 pub fn set_state_setting(key: &str, value: bool) -> Result<(), String> {
+    set_state_value(key, serde_json::Value::Bool(value))
+}
+
+/// Writes one string into `state.json` → `settings`.
+pub fn set_state_string(key: &str, value: &str) -> Result<(), String> {
+    set_state_value(key, serde_json::Value::String(value.to_string()))
+}
+
+/// Writes any JSON value into `state.json` → `settings`.
+pub fn set_state_value(key: &str, value: serde_json::Value) -> Result<(), String> {
     let path = state_path();
     let mut root = read_json_object(&path);
     let settings = root
@@ -655,9 +667,116 @@ pub fn set_state_setting(key: &str, value: bool) -> Result<(), String> {
         *settings = serde_json::json!({});
     }
     if let Some(obj) = settings.as_object_mut() {
-        obj.insert(key.to_string(), serde_json::Value::Bool(value));
+        obj.insert(key.to_string(), value);
     }
     write_json_atomic(&path, &serde_json::Value::Object(root))
+}
+
+/// Reads one `settings` object from state.json.
+pub fn read_state_setting_object(key: &str) -> serde_json::Map<String, serde_json::Value> {
+    read_json_object(&state_path())
+        .get("settings")
+        .and_then(|s| s.get(key))
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// Reads one string setting from state.json.
+pub fn read_state_setting_string(key: &str) -> Option<String> {
+    read_json_object(&state_path())
+        .get("settings")
+        .and_then(|s| s.get(key))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+/// Reads a string list preference (`flutter.<key>`). Accepts both the JSON
+/// array shared_preferences writes and a JSON-encoded string.
+pub fn read_pref_list(key: &str) -> Vec<String> {
+    let map = read_json_object(&prefs_path());
+    let Some(value) = map.get(&format!("flutter.{key}")) else {
+        return Vec::new();
+    };
+    let parsed = match value {
+        serde_json::Value::Array(items) => serde_json::Value::Array(items.clone()),
+        serde_json::Value::String(raw) => match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(_) => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    parsed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect()
+}
+
+/// Writes a string list preference as the JSON array Flutter reads.
+pub fn write_pref_list(key: &str, values: &[String]) -> Result<(), String> {
+    let path = prefs_path();
+    let mut map = read_json_object(&path);
+    map.insert(
+        format!("flutter.{key}"),
+        serde_json::json!(values),
+    );
+    write_json_atomic(&path, &serde_json::Value::Object(map))
+}
+
+/// The file the Flutter AgentStore writes (`agents.json` in app support).
+pub fn agents_path() -> PathBuf {
+    app_support_dir().join("agents.json")
+}
+
+/// The transfer target for a paired device, if this device knows the peer.
+pub fn peer_transfer_target(id: &str) -> Option<crate::file_service::DeviceTarget> {
+    let state = read_json_object(&state_path());
+    let items = state.get("paired").and_then(|v| v.as_array())?;
+    for item in items {
+        let Some(obj) = item.as_object() else { continue };
+        if obj.get("id").and_then(|v| v.as_str()) != Some(id) {
+            continue;
+        }
+        let mut addresses: Vec<String> = obj
+            .get("addresses")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(addr) = obj.get("address").and_then(|v| v.as_str()) {
+            let addr = addr.trim();
+            if !addr.is_empty() && !addresses.iter().any(|a| a == addr) {
+                addresses.insert(0, addr.to_string());
+            }
+        }
+        let token = ["transferToken", "token", "code"]
+            .iter()
+            .find_map(|key| obj.get(*key).and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        return Some(crate::file_service::DeviceTarget {
+            id: id.to_string(),
+            name: obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Device")
+                .to_string(),
+            addresses,
+            port: obj.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
+            token,
+            pairing_secret: obj
+                .get("pairingSecret")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    None
 }
 
 /// One paired or mesh-known device, with the fields the screens show.
