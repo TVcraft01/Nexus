@@ -52,6 +52,7 @@ import 'package:nexus/core/voice_settings.dart';
 import 'package:nexus/main_ui.dart';
 import 'package:nexus/ui/artifact_page.dart';
 import 'package:nexus/ui/text_file_page.dart';
+import 'package:nexus/mesh/chat_sync_bridge.dart';
 import 'package:nexus/mesh/mesh_service.dart' show MeshService;
 import 'package:nexus/mesh/updater.dart' show UpdateCheck, UpdateInfo;
 import 'package:nexus/split/split_lab_service.dart';
@@ -850,7 +851,7 @@ void main() {
     expect(sendButton(), findsNothing);
   });
 
-  testWidgets('the empty home offers three suggestions that fill the field', (
+  testWidgets('the empty home offers three suggestions that send when tapped', (
     tester,
   ) async {
     await pumpShell(tester);
@@ -864,7 +865,7 @@ void main() {
     // a chip only that platform offers used to go uncounted, so a screen
     // honestly drawing three could count two. The per-platform pools are held
     // by suggestion_platform_test.dart; what this test owns is that the screen
-    // draws three chips and that each one fills the field.
+    // draws three chips and that a tap sends the chip's sentence.
     final Finder chips = find.byWidgetPredicate(
       (Widget w) =>
           w is ActionChip &&
@@ -873,21 +874,83 @@ void main() {
     );
     expect(chips, findsNWidgets(3));
 
-    final List<String> labels = <String>[
-      for (final Widget chip in tester.widgetList(chips))
-        ((chip as ActionChip).label as Text).data!,
-    ];
-    for (final String label in labels) {
-      await tester.tap(find.byKey(ValueKey<String>('nexus-suggestion-$label')));
-      await tester.pumpAndSettle();
-      // Filled, not sent: the suggestion is a draft the user can finish, and
-      // every wish's prompt is the sentence on its chip.
-      expect(
-        tester.widget<TextField>(find.byType(TextField)).controller!.text,
-        label,
-      );
-      expect(ollama.prompts, isEmpty, reason: 'a chip is a draft, not a send');
-    }
+    final String label =
+        ((tester.widgetList(chips).first as ActionChip).label as Text).data!;
+    await tester.tap(find.byKey(ValueKey<String>('nexus-suggestion-$label')));
+    await tester.pumpAndSettle();
+
+    // Sent, not filled: one tap turns the chip into the user's message, the
+    // welcome and its chips go, and the field is empty again.
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      '',
+    );
+    expect(find.byType(ActionChip), findsNothing);
+    expect(find.text(label), findsOneWidget);
+  });
+
+  testWidgets('home does not say Synced when no device is paired', (
+    tester,
+  ) async {
+    ChatSyncBridge.enabled.value = true;
+    addTearDown(() => ChatSyncBridge.enabled.value = true);
+    final PairedDevices alone = PairedDevices(
+      store: MemoryPairedDevicesStore(),
+      seed: const <PairedDevice>[
+        PairedDevice(
+          id: 'this-device',
+          name: 'This Phone',
+          publicKey: '',
+          online: true,
+          isThisDevice: true,
+        ),
+      ],
+    );
+    PairedDevices.override = () => alone;
+    addTearDown(() {
+      PairedDevices.override = null;
+      PairedDevices.debugReset();
+    });
+
+    await pumpShell(tester);
+
+    // Sync is on, but there is no other device to sync with: the pill says so
+    // instead of claiming a copy that does not exist.
+    expect(find.text('Synced'), findsNothing);
+    expect(find.text('Sync on'), findsOneWidget);
+  });
+
+  testWidgets('home says Synced once a device is paired', (tester) async {
+    ChatSyncBridge.enabled.value = true;
+    addTearDown(() => ChatSyncBridge.enabled.value = true);
+    final PairedDevices paired = PairedDevices(
+      store: MemoryPairedDevicesStore(),
+      seed: const <PairedDevice>[
+        PairedDevice(
+          id: 'this-device',
+          name: 'This Phone',
+          publicKey: '',
+          online: true,
+          isThisDevice: true,
+        ),
+        PairedDevice(
+          id: 'pc-1',
+          name: 'My PC',
+          publicKey: 'pc-key',
+          online: true,
+        ),
+      ],
+    );
+    PairedDevices.override = () => paired;
+    addTearDown(() {
+      PairedDevices.override = null;
+      PairedDevices.debugReset();
+    });
+
+    await pumpShell(tester);
+
+    expect(find.text('Synced'), findsOneWidget);
+    expect(find.text('Sync on'), findsNothing);
   });
 
   testWidgets('the composer turns the mic into send, and posts the message', (
@@ -3627,6 +3690,55 @@ void main() {
   /// Android's `onRmsChanged` hands over. [db] of -2 is a silent room and +10 a
   /// raised voice ([rmsToLevel] owns that mapping), so a test can say "the user
   /// is speaking" without inventing numbers.
+
+  testWidgets(
+    'live conversation opens with the mic on after the permission answer',
+    (tester) async {
+      // The system dialog takes focus (inactive) and answers just before the
+      // app is resumed. The page must open on that first tap and listen at
+      // once, without a second tap.
+      final Completer<MicrophonePermissionResult> ask =
+          Completer<MicrophonePermissionResult>();
+      MicrophoneAccess.debugRequestOverride = () => ask.future;
+      addTearDown(() {
+        MicrophoneAccess.debugRequestOverride = null;
+        if (tester.binding.lifecycleState != AppLifecycleState.resumed) {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+        }
+      });
+      final mic = _FakeSpeechInput();
+      SpeechInput.override = () => mic;
+      addTearDown(() => SpeechInput.override = null);
+      await pumpShell(tester);
+
+      await tester.tap(liveButton());
+      await tester.pump();
+
+      // The dialog is up: the app is inactive while the user reads it.
+      tester.binding.handleAppLifecycleStateChanged(
+        AppLifecycleState.inactive,
+      );
+      await tester.pump();
+      // The user allows it; Android answers the permission before onResume.
+      ask.complete(const MicrophonePermissionResult(granted: true));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 320));
+
+      // The page is up, waiting for the app to come back in front.
+      expect(liveOverlay, findsOneWidget);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // First tap, one page, microphone on: the recognizer is listening now.
+      expect(liveOverlay, findsOneWidget);
+      expect(mic.listens, 1);
+      expect(liveText(tester), 'Listening…');
+    },
+  );
 
   testWidgets('dictation turns the composer into the listening layout', (
     tester,

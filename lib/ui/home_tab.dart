@@ -894,18 +894,15 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// speaker button is a deliberate press and is not gated by this.
   bool get _maySpeak => VoiceSettings.instance.speakReplies;
 
-  /// Puts one of the empty screen's suggestions into the field.
+  /// Sends one of the empty screen's suggestions, like a typed message.
   ///
-  /// Fills the draft rather than sending it: the suggestion is a sentence the
-  /// user can finish or edit ("Turn on the flashlight … in the kitchen" is not
-  /// the same request), and a tap that fired an action immediately would be a
-  /// one-tap way to turn the torch on by accident.
+  /// A chip is a sentence the user picked to send: filling the field and
+  /// waiting for a second tap on Send left them to finish a job they had
+  /// already started.
   void _useSuggestion(String text) {
-    setState(() {
-      _message.text = text;
-      _message.selection = TextSelection.collapsed(offset: text.length);
-    });
-    _focus.requestFocus();
+    _message.text = text;
+    _message.selection = TextSelection.collapsed(offset: text.length);
+    _send();
   }
 
   /// Applies memory tags the user typed, and shows the pill for each change.
@@ -2837,7 +2834,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     });
     _syncLive();
     _pushLive();
-    unawaited(_liveTurn());
+    // The permission dialog made the app inactive a moment before it answered.
+    // A turn started while still inactive would close the page it just opened;
+    // the resumed event starts the turn when the app is back in front.
+    if (_inForeground) unawaited(_liveTurn());
   }
 
   /// One turn of live conversation: listen, and let the recognizer decide when
@@ -2849,10 +2849,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// turn, the close of the overlay) is [_onLiveHeard].
   Future<void> _liveTurn() async {
     if (!_liveOpen || _listening) return;
-    if (!_inForeground) {
-      _closeLive(reason: 'background');
-      return;
-    }
+    // Not in front yet (the permission dialog's inactive moment): wait for the
+    // resumed event, which starts this turn. A page the app really left is
+    // closed by the lifecycle observer itself.
+    if (!_inForeground) return;
     // Every route back to a live microphone passes through here, and the state
     // of the last turn is cleared on the way: the next turn is one the user
     // asked for, it starts with nothing said, and any answer still in flight
@@ -3871,7 +3871,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                       ? null
                       : () => _homeScaffold.currentState?.openDrawer(),
                 ),
-              if (!cramped) const _ChatSyncChip(),
+              if (!cramped) _ChatSyncChip(mesh: widget.mesh),
               if (!cramped && _hiveBanner)
                 _PcConnectedBanner(
                   onDismiss: () => setState(() => _hiveBanner = false),
@@ -4648,11 +4648,17 @@ class _HiveChip extends StatelessWidget {
 /// answer to "will this conversation sync?" even weeks after the switch was
 /// set.
 class _ChatSyncChip extends StatelessWidget {
-  const _ChatSyncChip();
+  const _ChatSyncChip({this.mesh});
+
+  /// The running mesh, when there is one. A device paired through the mesh has
+  /// no shell row of its own, so the mesh's list is the other half of "is
+  /// anything paired with this device".
+  final MeshService? mesh;
 
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
+    final MeshService? mesh = this.mesh;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
       child: Align(
@@ -4660,9 +4666,18 @@ class _ChatSyncChip extends StatelessWidget {
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: NexusLayout.content),
           child: ListenableBuilder(
-            listenable: ChatLog.instance,
+            listenable: Listenable.merge(<Listenable>[
+              ChatLog.instance,
+              PairedDevices.instance,
+              if (mesh != null) mesh,
+            ]),
             builder: (BuildContext context, Widget? _) {
               final ChatSession? session = ChatLog.instance.activeSession;
+              final bool hasPairedDevice =
+                  PairedDevices.instance.devices.any(
+                    (PairedDevice d) => !d.isThisDevice,
+                  ) ||
+                  (mesh?.pairedDevices.isNotEmpty ?? false);
               return ValueListenableBuilder<bool>(
                 valueListenable: ChatSyncBridge.enabled,
                 builder: (BuildContext context, bool syncOn, Widget? _) {
@@ -4685,6 +4700,13 @@ class _ChatSyncChip extends StatelessWidget {
                   } else if (!syncOn) {
                     icon = Icons.cloud_off_rounded;
                     label = 'Sync off';
+                    ink = c.textMuted;
+                    bg = c.raised;
+                  } else if (!hasPairedDevice) {
+                    // Nothing is paired, so no other copy exists yet. "Synced"
+                    // would claim a copy the user does not have.
+                    icon = Icons.cloud_queue_rounded;
+                    label = 'Sync on';
                     ink = c.textMuted;
                     bg = c.raised;
                   } else {
@@ -4759,7 +4781,7 @@ class _ChatSyncChip extends StatelessWidget {
 ///
 /// The screen draws three, chosen at random, rather than the same three every
 /// launch — a first screen that never changes stops being a suggestion and
-/// becomes furniture. Tapping one fills the field; it never sends.
+/// becomes furniture. Tapping one sends it, like typing it and tapping Send.
 /// The commands the empty screen may offer, each tied to the registry id it
 /// needs. The id is what makes the list platform-correct: `flashlight` is
 /// Android-only in `capability.dart`, so this one list drops it on a computer
@@ -4831,8 +4853,8 @@ class _Welcome extends StatelessWidget {
     this.suggestions = const <(String, String)>[],
   });
 
-  /// Called with the sentence a chip stands for: the screen puts it in the
-  /// draft, and the user decides whether to send it.
+  /// Called with the sentence a chip stands for: the screen sends it as the
+  /// user's message.
   final ValueChanged<String> onSuggestion;
 
   /// The three (or, in a test that passes the pool, five) sentences to show.

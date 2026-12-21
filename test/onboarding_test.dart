@@ -12,6 +12,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus/core/device_memory.dart';
+import 'package:nexus/core/huggingface_catalog.dart';
 import 'package:nexus/core/llm.dart';
 import 'package:nexus/core/on_device_ai_service.dart';
 import 'package:nexus/core/on_device_model.dart';
@@ -20,6 +21,7 @@ import 'package:nexus/main_ui.dart'
     show
         kNexusWelcomeDownload,
         kNexusWelcomeProgress,
+        kNexusWelcomeProgressLabel,
         kNexusWelcomeSkip,
         NexusTheme,
         NexusUiApp,
@@ -127,6 +129,27 @@ void main() {
       expect(DeviceMemory.label(0), 'Could not tell');
     });
 
+    test('the welcome pick is the gallery\'s Best for this phone', () {
+      for (final int? ram in <int?>[
+        8 * 1024 * 1024 * 1024,
+        5 * 1024 * 1024 * 1024,
+        4 * 1024 * 1024 * 1024,
+        null,
+      ]) {
+        final List<GalleryModel> sorted = HuggingFaceCatalog.sortedForPhone(
+          HuggingFaceCatalog.saved().inSection(GallerySection.main),
+          ramBytes: ram,
+          supported: true,
+        );
+        final GalleryModel? best = bestModelForPhone(
+          sorted,
+          ramBytes: ram,
+          supported: true,
+        );
+        expect(best?.choice, recommendedModel(ram), reason: 'RAM $ram');
+      }
+    });
+
     test('the reason names the memory either way, so it can be checked', () {
       expect(
         recommendationReason(8 * 1024 * 1024 * 1024, OnDeviceModelChoice.llama),
@@ -214,6 +237,42 @@ void main() {
       expect(choice.choice, OnDeviceModelChoice.llama);
       expect(await Onboarding.isDone(), isTrue);
       expect(done, 1);
+    });
+
+    testWidgets('the download shows its progress as words, not only a bar', (
+      tester,
+    ) async {
+      final _FakeDownload download = _FakeDownload(
+        model: OnDeviceModelChoice.qwen.weights,
+        dir: dir,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NexusTheme.light(),
+          home: WelcomeView(
+            ramProbe: () async => 4 * 1024 * 1024 * 1024,
+            onDevice: OnDeviceAiService(
+              model: OnDeviceModel(
+                directory: () async => dir,
+                engine: () => download,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(kNexusWelcomeDownload));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1));
+
+      final Finder label = find.byKey(kNexusWelcomeProgressLabel);
+      expect(label, findsOneWidget);
+      final String shown = tester.widget<Text>(label).data!;
+      expect(shown, contains('Downloading Qwen 2.5 0.5B'));
+      expect(shown, matches(RegExp(r'\d+%')));
+      expect(shown, contains('of 469 MB'));
+      await tester.pumpAndSettle();
     });
 
     testWidgets('skipping leaves without a download and is not asked again', (

@@ -430,6 +430,13 @@ class _ModelGalleryPageState extends State<ModelGalleryPage> {
             ramBytes: ram,
             supported: visionSupported,
           );
+    // The one "Best for this phone" row: the same rule the welcome screen
+    // recommends by, so both screens name the same model.
+    final GalleryModel? bestMain = bestModelForPhone(
+      mainModels,
+      ramBytes: ram,
+      supported: mainSupported,
+    );
 
     return Scaffold(
       backgroundColor: c.background,
@@ -671,9 +678,7 @@ class _ModelGalleryPageState extends State<ModelGalleryPage> {
                               state?.entryFor(entry.choice!).canRun ?? false,
                           reason: state?.entryFor(entry.choice!).reason ?? '',
                           active: state?.readyChoice == entry.choice,
-                          best:
-                              entry == mainModels.first &&
-                              (state?.entryFor(entry.choice!).canRun ?? false),
+                          best: entry == bestMain,
                           vision: false,
                           downloading: downloadingId == entry.id,
                           busy: downloadingId != null &&
