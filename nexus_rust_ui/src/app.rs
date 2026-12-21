@@ -627,6 +627,12 @@ impl NexusApp {
                                 .then_with(|| b.updated_at.cmp(&a.updated_at))
                         });
                         let mut switch_to: Option<String> = None;
+                        let list_height = (ui.available_height() - 66.0).max(60.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("nexus-sidebar-chats")
+                            .max_height(list_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
                         for session in ordered.iter().filter(|s| !s.entries.is_empty() || Some(&s.id) == self.active_chat.as_ref()) {
                             let active = Some(&session.id) == self.active_chat.as_ref();
                             let (rect, response) = ui.allocate_exact_size(
@@ -669,6 +675,7 @@ impl NexusApp {
                                 }
                             }
                         }
+                            });
                         if let Some(id) = switch_to {
                             self.active_chat = Some(id.clone());
                             nexus::set_active_session(&id);

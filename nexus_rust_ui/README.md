@@ -75,14 +75,35 @@ Local wiring, same sources as the Flutter PC app:
   files as Flutter; Server Agent runs real `ssh` and cleans its temporary key
   directory.
 
-## Build and run
+## Launch
+
+The installed app lives in `~/.local/opt/nexus-rust/`: `nexus-rust-ui` (the
+release binary), `nexus-core` (the bridge the app starts) and `nexus` (the
+launcher script that sets `NEXUS_CORE_BIN`, uses X11 and starts the app).
+
+The desktop entry `~/.local/share/applications/nexus.desktop` is named
+**Nexus**. It runs `~/.local/opt/nexus-rust/nexus`. Start it from the
+applications menu, or from a shell with:
+
+```sh
+gtk-launch nexus
+# or the launcher directly:
+~/.local/opt/nexus-rust/nexus
+```
+
+The launcher sets the needed environment: `NEXUS_CORE_BIN` points to the
+installed `nexus-core`, `GDK_BACKEND=x11` and `WINIT_X11_SCALE_FACTOR=1` keep
+the window on X11, and `WAYLAND_DISPLAY` is unset. The Flutter install in
+`~/.local/opt/nexus/` is left untouched.
+
+## Build and run from source
 
 ```sh
 export PATH=$HOME/nexus-build/ninja:$HOME/nexus-build/cargo/bin:$PATH
 export CARGO_HOME=$HOME/nexus-build/cargo RUSTUP_HOME=$HOME/nexus-build/rustup
 cd nexus_rust_ui
 cargo build --release
-./target/release/nexus-rust-ui
+NEXUS_CORE_BIN=$HOME/nexus-rust-core/build/nexus_core/nexus-core ./target/release/nexus-rust-ui
 ```
 
 ## Benchmark
@@ -136,6 +157,18 @@ Commands for the numbers:
 Both apps are vsync-limited at ~60 Hz (16.67 ms) during most of the scroll.
 Flutter's own `FrameTiming` reports a median average build of 2.85 ms and raster
 of 6.61 ms per frame.
+
+## What is real and what needs a phone
+
+Real on this PC: Home chat and attachments (photo, file, “Send to…”),
+Files, Devices, Settings, Themes, Model gallery, Permissions, Automations,
+Server Agent, Clipboard, Remote control, Send file, Check connection,
+Pair and Discover (two PC instances), Ollama chat, the Model split lab
+reference run and the verified 771 MB Llama 3.2 1B download.
+
+Needs a phone: the direct iroh link for a phone split, pairing with a real
+phone, the Android/iOS touch UI, and a real camera image (desktop camera
+shows an honest toast because Flutter Linux has no camera delegate).
 
 ## Limits
 
