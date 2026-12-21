@@ -1,19 +1,22 @@
 # Nexus PC screens — Rust (egui)
 
-A native Rust PC app that reproduces the Nexus PC window in the Dusk theme. It
-uses `eframe`/`egui` 0.38 and sits beside the Flutter app; neither the Flutter
-code nor `nexus_core/` is changed.
+A native Rust PC app that reproduces the Nexus PC window in the Dusk, Cyan and
+Daylight themes. It uses `eframe`/`egui` 0.38 and sits beside the Flutter app;
+neither the Flutter code nor `nexus_core/` is changed.
 
 Screens:
 
 - **Home**: chat screen — sidebar, header with the model picker, message list,
   input row with send.
-- **Files**: paired devices, then local files from Documents, Received (when it
-  exists) and Downloads, newest first, with open/delete and a file-type
-  grouping button. Shown in the sidebar when Settings → File manager is on.
-- **Devices**: device cards for this PC and paired devices (online state,
-  address, Unpair), Sharing switches (mesh pairing, file sharing), shared
-  memory, pair/discover actions.
+- **Files**: paired devices (browse another device’s folders and download files
+  over the encrypted mesh, with progress and errors), then local files from
+  Documents, Received (when it exists) and Downloads, newest first, with
+  open/delete and a file-type grouping button. Shown in the sidebar when
+  Settings → File manager is on.
+- **Devices**: incoming permission request cards (Allow / Not now), device
+  cards for this PC and paired devices (online state, address, Unpair),
+  Sharing switches (mesh pairing, file sharing), shared memory, pair/discover
+  actions.
 - **Settings**: Theme, Customization, Network (iroh), Privacy, Clipboard,
   Advanced (file manager), Connections, Devices, Chat sync, Automations,
   Server Agent, This PC (Pair Phone), AI (Ollama models, Model gallery),
@@ -36,7 +39,8 @@ Local wiring, same sources as the Flutter PC app:
 - reads and writes shared settings in `nexus/state.json` (`settings.*`),
   `shared_preferences.json` (`flutter.nexus.advancedMode`,
   `flutter.nexus.system.prompt`, `flutter.ollama_model_name`,
-  `flutter.nexus.splitPeer`), and reads RAM from `/proc/meminfo`;
+  `flutter.nexus.splitPeer`, `flutter.nexus_theme_id`), and reads RAM from
+  `/proc/meminfo`;
 - runs the same native mesh protocol as the Flutter app on this PC: TCP mesh
   port (default 51820) presence with signed heartbeat and AES-256-GCM,
   UDP 51822 discovery (multicast, broadcast and loopback), the `nexus_pair`
@@ -137,16 +141,25 @@ of 6.61 ms per frame.
   lab reference run plus Llama download. File send, clipboard receive and mesh
   presence were checked between two instances of this app on one PC, with
   synthetic test data.
+- Now real and checked with two synthetic instances on one PC: browsing a
+  paired device’s folders and downloading files over the mesh protocol Flutter
+  uses (`file.list`, `file.get`, `file.chunk`, `file.error`), including the
+  permission prompt, progress and error paths; Permissions Ask / Allow / Not
+  now and state sync between peers; Automations Run now through the fast path,
+  Ollama `/api/tags` + `/api/generate` and the real Wi-Fi tools; Check for
+  Updates against GitHub’s latest release endpoint; and all three built-in
+  themes with the choice saved to `flutter.nexus_theme_id` across restart.
 - Still not in this Rust build: Remote control (needs the mesh control
-  channel), browsing another device's folders, Run now for automations (the
-  Flutter runner runs the local model and tools), Check for Updates, themes
-  other than Dusk, and the direct iroh link for a phone split. Phone-only
-  permission prompts are not shown here.
+  channel), and the direct iroh link for a phone split. A phone-only permission
+  prompt is shown on the PC as an incoming request card in the same way as
+  Flutter, but no physical phone was available to test one here.
 - Unpair edits the local pairing records (`shared_preferences.json` and
   `state.json`); deleting and opening a local file use the filesystem and
   `xdg-open`. Sort with AI groups by file type (no model call).
 - Theme, Customization, Privacy, Connections, Server Agent, Pair Phone,
-  Automations and Model gallery are simpler than their Flutter pages; only
-  Dusk is painted. The Voice section is hidden on Linux, as in Flutter.
+  Automations and Model gallery are simpler than their Flutter pages. Dusk,
+  Cyan and Daylight are painted everywhere and selected in Settings → Theme;
+  the saved custom theme id is read for painting too, though the picker lists
+  the built-in themes. The Voice section is hidden on Linux, as in Flutter.
 - The Flutter startup number is on this PC with `NEXUS_IDENTITY_SEED_FILE=1`
   because no keyring service is running.
