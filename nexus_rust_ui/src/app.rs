@@ -15,21 +15,10 @@ use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layou
 
 use crate::nexus::{self, ChatMessage, ChatSessionInfo, SplitBridge};
 
-// Dusk theme and the derived NexusUiColors values (lib/main_ui.dart).
-const BG: Color32 = Color32::from_rgb(0x16, 0x11, 0x2A);
-const SURFACE: Color32 = Color32::from_rgb(0x23, 0x1B, 0x3F);
-const RAISED: Color32 = Color32::from_rgb(0x34, 0x2C, 0x4E);
-const HAIRLINE: Color32 = Color32::from_rgb(0x44, 0x3D, 0x5E);
-const TEXT_STRONG: Color32 = Color32::from_rgb(0xF4, 0xEF, 0xFF);
-const TEXT_MUTED: Color32 = Color32::from_rgb(0xB5, 0xAF, 0xC5);
-const BUBBLE_MINE: Color32 = Color32::from_rgb(0x40, 0x33, 0x71);
-const ACCENT: Color32 = Color32::from_rgb(0x92, 0x77, 0xFF);
-const HIGHLIGHT: Color32 = Color32::from_rgb(0xFF, 0x7E, 0xB8);
-const ON_ACCENT: Color32 = Color32::from_rgb(0x14, 0x14, 0x14);
-const DANGER: Color32 = Color32::from_rgb(0xFF, 0x6E, 0x6E);
+use crate::icons::draw_icon;
+use crate::screens::{Screens, Tab};
+use crate::theme::*;
 
-const SIDEBAR_WIDTH: f32 = 280.0;
-const CONTENT_WIDTH: f32 = 560.0;
 const BUBBLE_WIDTH: f32 = (CONTENT_WIDTH - 40.0) * 0.82;
 const SCROLL_SPEED_PX_S: f32 = 600.0;
 const BENCH_IDLE_BEFORE_SCROLL: Duration = Duration::from_millis(1500);
@@ -41,12 +30,8 @@ enum BackendMsg {
     Reply(Result<String, String>),
 }
 
-struct Fonts {
-    regular: String,
-    semibold: String,
-}
-
 pub struct NexusApp {
+    screens: Screens,
     chats: Vec<ChatSessionInfo>,
     active_chat: Option<String>,
     thread: Vec<ChatMessage>,
@@ -128,6 +113,7 @@ impl NexusApp {
         });
 
         Self {
+            screens: Screens::new(),
             chats,
             active_chat: active,
             thread,
@@ -407,7 +393,9 @@ impl NexusApp {
                             );
                         });
                         ui.add_space(14.0);
-                        for (label, selected) in [("Home", true), ("Devices", false), ("Settings", false)] {
+                        let nav_tabs = self.screens.visible_tabs();
+                        for (tab, label, icon) in nav_tabs {
+                            let selected = self.screens.tab == tab;
                             let (rect, response) = ui.allocate_exact_size(
                                 egui::vec2(SIDEBAR_WIDTH, 44.0),
                                 egui::Sense::click(),
@@ -427,16 +415,11 @@ impl NexusApp {
                                 );
                             }
                             let ink = if selected { ACCENT } else { TEXT_MUTED };
-                            let icon = egui::Rect::from_min_size(
+                            let icon_rect = egui::Rect::from_min_size(
                                 egui::pos2(row_rect.left() + 12.0, row_rect.center().y - 10.0),
                                 egui::vec2(20.0, 20.0),
                             );
-                            ui.painter().rect_stroke(
-                                icon,
-                                CornerRadius::same(5),
-                                Stroke::new(1.6, ink),
-                                egui::StrokeKind::Inside,
-                            );
+                            draw_icon(ui.painter(), icon_rect, icon, ink);
                             ui.painter().text(
                                 egui::pos2(row_rect.left() + 43.0, row_rect.center().y),
                                 egui::Align2::LEFT_CENTER,
@@ -449,8 +432,11 @@ impl NexusApp {
                                         self.fonts.regular.clone().into()
                                     }),
                                 ),
-                                if selected { ACCENT } else { TEXT_STRONG },
+                                if selected { TEXT_STRONG } else { TEXT_MUTED },
                             );
+                            if response.clicked() && !selected {
+                                self.screens.tab = tab;
+                            }
                         }
                         ui.add_space(10.0);
                         let (sep, _) = ui.allocate_exact_size(
@@ -515,8 +501,11 @@ impl NexusApp {
                                 ),
                                 ink,
                             );
-                            if response.clicked() && !active {
-                                switch_to = Some(session.id.clone());
+                            if response.clicked() {
+                                self.screens.tab = Tab::Home;
+                                if !active {
+                                    switch_to = Some(session.id.clone());
+                                }
                             }
                         }
                         if let Some(id) = switch_to {
@@ -840,9 +829,29 @@ impl eframe::App for NexusApp {
         self.bench_frame(&ctx, now);
 
         self.sidebar(ui);
-        self.header(ui);
-        self.composer(ui);
-        self.thread_panel(ui);
+        if self.screens.tab == Tab::Home {
+            self.header(ui);
+            self.composer(ui);
+            self.thread_panel(ui);
+        } else {
+            let NexusApp {
+                screens,
+                fonts,
+                models,
+                selected_model,
+                models_loaded,
+                list_error,
+                ..
+            } = self;
+            screens.show(
+                ui,
+                fonts,
+                models,
+                selected_model,
+                *models_loaded,
+                list_error.as_deref(),
+            );
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

@@ -9,7 +9,10 @@
 //! scroll measurement that prints one `NEXUS_BENCH_JSON` line and exits.
 
 mod app;
+mod icons;
 mod nexus;
+mod screens;
+mod theme;
 
 use eframe::egui;
 
