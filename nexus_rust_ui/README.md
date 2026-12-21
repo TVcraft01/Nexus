@@ -1,18 +1,40 @@
-# Nexus PC chat screen — Rust (egui) benchmark
+# Nexus PC screens — Rust (egui)
 
-A small native Rust PC app that reproduces the Nexus PC window with one screen,
-the chat screen: sidebar, header with the model picker, message list, and the
-input row with the send button. It uses `eframe`/`egui` 0.38 and sits beside the
-Flutter app; neither the Flutter code nor `nexus_core/` is changed.
+A native Rust PC app that reproduces the Nexus PC window in the Dusk theme. It
+uses `eframe`/`egui` 0.38 and sits beside the Flutter app; neither the Flutter
+code nor `nexus_core/` is changed.
 
-Same startup path as the PC app:
+Screens:
+
+- **Home**: chat screen — sidebar, header with the model picker, message list,
+  input row with send.
+- **Files**: paired devices, then local files from Documents, Received (when it
+  exists) and Downloads, newest first, with open/delete and a file-type
+  grouping button. Shown in the sidebar when Settings → File manager is on.
+- **Devices**: device cards for this PC and paired devices (online state,
+  address, Unpair), Sharing switches (mesh pairing, file sharing), shared
+  memory, pair/discover actions.
+- **Settings**: Theme, Customization, Network (iroh), Privacy, Clipboard,
+  Advanced (file manager), Connections, Devices, Chat sync, Automations,
+  Server Agent, This PC (Pair Phone), AI (Ollama models, Model gallery),
+  Model split lab, System prompt and About.
+- **Model split lab**: enable switch, paired-device picker, reference run and
+  Llama 3.2 1B sections.
+
+Local wiring, same sources as the Flutter PC app:
 
 - starts `nexus-core bridge` (same lookup order as `resolveRustCoreBinary`, or
   `NEXUS_CORE_BIN`) and sends the same INIT record;
 - loads `Documents/nexus/nexus_chats.json` (resolved through
   `user-dirs.dirs`);
 - fetches the model list from Ollama at `http://127.0.0.1:11434/api/tags`,
-  shows it in the picker, and sends with `/api/chat`.
+  shows it in the picker and in Settings → AI / Model gallery, and sends with
+  `/api/chat`;
+- reads devices from `shared_preferences.json` (`flutter.paired_devices`) and
+  `nexus/state.json` (`paired`), merged like the Flutter `meshOnlyRows`;
+- reads and writes shared settings in `nexus/state.json` (`settings.*`),
+  `shared_preferences.json` (`flutter.nexus.advancedMode`,
+  `flutter.nexus.system.prompt`), and reads RAM from `/proc/meminfo`.
 
 ## Build and run
 
@@ -54,7 +76,7 @@ What is measured, identically for both apps:
 - **Frame timing**: after 1.5 s idle, the message list is scrolled at 600 px/s
   for 4 s; average and worst interval between frame starts.
 
-## Measured results (5 runs, median)
+## Measured results (5 runs, median, chat-screen build `8853927`)
 
 | Metric | Flutter | Rust (egui) |
 | --- | --- | --- |
@@ -80,7 +102,16 @@ of 6.61 ms per frame.
 
 - PC only: the phone app (Android/iOS touch UI, startup, battery, thermal
   limits, platform channels) is not covered here.
-- The Rust screen covers the chat screen only; the other tabs, pairing, voice,
-  phone mesh and the rest of the Flutter app are not rebuilt.
+- The Rust app does not start the mesh service. Presence, pairing, discovery,
+  Send file, Check connection, Remote control, Send clipboard, Peer requests,
+  Permissions, Pair Phone, server control, automations, updates and split lab
+  runs show an honest notice and are not wired. Devices in `state.json` are
+  drawn offline; this PC's own row is online.
+- Unpair edits the local pairing records (`shared_preferences.json` and
+  `state.json`); deleting and opening a local file use the filesystem and
+  `xdg-open`. Sort with AI groups by file type (no model call).
+- Theme, Customization, Privacy, Connections, Server Agent, Pair Phone,
+  Automations and Model gallery are simpler than their Flutter pages; only
+  Dusk is painted. The Voice section is hidden on Linux, as in Flutter.
 - The Flutter startup number is on this PC with `NEXUS_IDENTITY_SEED_FILE=1`
   because no keyring service is running.

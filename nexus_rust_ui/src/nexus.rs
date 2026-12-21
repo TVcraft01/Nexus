@@ -13,7 +13,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// Where Ollama listens on this PC (same default as `LocalBrain`).
 pub const OLLAMA_ADDR: &str = "127.0.0.1:11434";
@@ -440,4 +440,607 @@ pub fn rss_kb() -> u64 {
         }
     }
     0
+}
+
+
+// ---------------------------------------------------------------------------
+// Local app data shared with the Flutter PC app: preferences, state, device
+// list, the local file folders and machine memory.
+// ---------------------------------------------------------------------------
+
+/// The Downloads folder, resolved like xdg-user-dir DOWNLOADS.
+pub fn download_dir() -> PathBuf {
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let config_home = env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
+    let dirs_file = Path::new(&config_home).join("user-dirs.dirs");
+    if let Ok(text) = fs::read_to_string(&dirs_file) {
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("XDG_DOWNLOAD_DIR=") {
+                let raw = rest.trim().trim_matches('"');
+                let expanded = raw.replace("$HOME", &home);
+                if !expanded.is_empty() {
+                    return PathBuf::from(expanded);
+                }
+            }
+        }
+    }
+    PathBuf::from(&home).join("Downloads")
+}
+
+fn prefs_path() -> PathBuf {
+    app_support_dir().join("shared_preferences.json")
+}
+
+fn state_path() -> PathBuf {
+    app_support_dir().join("nexus").join("state.json")
+}
+
+fn read_json_object(path: &Path) -> serde_json::Map<String, serde_json::Value> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn write_json_atomic(path: &Path, value: &serde_json::Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Reads a boolean from shared_preferences.json (`flutter.<key>`).
+pub fn read_pref_bool(key: &str) -> Option<bool> {
+    let map = read_json_object(&prefs_path());
+    map.get(&format!("flutter.{key}"))
+        .and_then(|v| v.as_bool())
+}
+
+/// Reads a string from shared_preferences.json (`flutter.<key>`).
+pub fn read_pref_string(key: &str) -> Option<String> {
+    let map = read_json_object(&prefs_path());
+    map.get(&format!("flutter.{key}"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+/// Writes a string to shared_preferences.json, keeping every other key.
+pub fn write_pref_string(key: &str, value: &str) -> Result<(), String> {
+    let path = prefs_path();
+    let mut map = read_json_object(&path);
+    map.insert(
+        format!("flutter.{key}"),
+        serde_json::Value::String(value.to_string()),
+    );
+    write_json_atomic(&path, &serde_json::Value::Object(map))
+}
+
+/// Writes a boolean to shared_preferences.json, keeping every other key.
+pub fn write_pref_bool(key: &str, value: bool) -> Result<(), String> {
+    let path = prefs_path();
+    let mut map = read_json_object(&path);
+    map.insert(
+        format!("flutter.{key}"),
+        serde_json::Value::Bool(value),
+    );
+    write_json_atomic(&path, &serde_json::Value::Object(map))
+}
+
+/// Local settings read from `state.json` → `settings`.
+#[derive(Clone, Debug)]
+pub struct AppSettings {
+    pub iroh_reach: bool,
+    pub clipboard_sync: bool,
+    pub chat_sync_enabled: bool,
+    pub pairing_enabled: bool,
+    pub file_share: bool,
+    pub split_lab_enabled: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            iroh_reach: true,
+            clipboard_sync: false,
+            chat_sync_enabled: true,
+            pairing_enabled: false,
+            file_share: false,
+            split_lab_enabled: false,
+        }
+    }
+}
+
+pub fn load_settings() -> AppSettings {
+    let map = read_json_object(&state_path());
+    let settings = map
+        .get("settings")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let get = |key: &str, fallback: bool| -> bool {
+        settings.get(key).and_then(|v| v.as_bool()).unwrap_or(fallback)
+    };
+    AppSettings {
+        iroh_reach: get("irohReach", true),
+        clipboard_sync: get("clipboardSync", false),
+        chat_sync_enabled: get("chatSyncEnabled", true),
+        pairing_enabled: get("pairingEnabled", false),
+        file_share: get("fileShare", false),
+        split_lab_enabled: get("splitLabEnabled", false),
+    }
+}
+
+/// Writes one boolean into `state.json` → `settings`, keeping every other key
+/// (including the pairing records) as it was.
+pub fn set_state_setting(key: &str, value: bool) -> Result<(), String> {
+    let path = state_path();
+    let mut root = read_json_object(&path);
+    let settings = root
+        .entry("settings".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if !settings.is_object() {
+        *settings = serde_json::json!({});
+    }
+    if let Some(obj) = settings.as_object_mut() {
+        obj.insert(key.to_string(), serde_json::Value::Bool(value));
+    }
+    write_json_atomic(&path, &serde_json::Value::Object(root))
+}
+
+/// One paired or mesh-known device, with the fields the screens show.
+/// The pairing secret in state.json is never read into this struct.
+#[derive(Clone, Debug)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+    pub online: bool,
+    pub is_this_device: bool,
+    pub addresses: Vec<String>,
+    pub port: u64,
+    pub ram_bytes: Option<u64>,
+    pub platform: String,
+    pub in_mesh: bool,
+    pub from_mesh_only: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MeshPeer {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub address: String,
+    pub port: u64,
+}
+
+pub struct DeviceSnapshot {
+    /// Rows in the order the Devices and Files tabs draw them: the shell's
+    /// paired rows (this device first), then mesh-only peers.
+    pub rows: Vec<Device>,
+    pub mesh_peers: Vec<MeshPeer>,
+}
+
+fn this_device() -> Device {
+    let raw = fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .or_else(|| env::var("HOSTNAME").ok())
+        .unwrap_or_default();
+    let host = raw.trim().split('.').next().unwrap_or("").trim().to_string();
+    let mut name = if host.is_empty() {
+        "My computer".to_string()
+    } else {
+        host
+    };
+    if name.chars().count() > 24 {
+        name = name.chars().take(24).collect();
+    }
+    Device {
+        id: "this-device".to_string(),
+        name,
+        detail: "This device".to_string(),
+        online: true,
+        is_this_device: true,
+        addresses: Vec::new(),
+        port: 0,
+        ram_bytes: None,
+        platform: "linux".to_string(),
+        in_mesh: false,
+        from_mesh_only: false,
+    }
+}
+
+fn json_string_list(value: Option<&serde_json::Value>) -> Vec<String> {
+    value
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Loads the same device lists the Flutter PC app reads: shell paired rows
+/// from `shared_preferences.json` (`flutter.paired_devices`) plus the mesh's
+/// paired peers from `state.json`. Online presence needs the running mesh
+/// service; mesh peers are drawn offline here, as on a cold Flutter launch.
+pub fn load_devices() -> DeviceSnapshot {
+    let prefs = read_json_object(&prefs_path());
+    let mut shell: Vec<Device> = Vec::new();
+    if let Some(raw) = prefs
+        .get("flutter.paired_devices")
+        .and_then(|v| v.as_str())
+    {
+        if let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw)
+        {
+            for item in &items {
+                let Some(obj) = item.as_object() else { continue };
+                let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if id.is_empty() || name.is_empty() {
+                    continue;
+                }
+                shell.push(Device {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    detail: obj
+                        .get("detail")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    online: obj.get("online").and_then(|v| v.as_bool()).unwrap_or(false),
+                    is_this_device: obj
+                        .get("is_this_device")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    addresses: json_string_list(obj.get("addresses")),
+                    port: obj.get("port").and_then(|v| v.as_u64()).unwrap_or(0),
+                    ram_bytes: obj.get("ram_bytes").and_then(|v| v.as_u64()),
+                    platform: obj
+                        .get("platform")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    in_mesh: false,
+                    from_mesh_only: false,
+                });
+            }
+        }
+    }
+    if !shell.iter().any(|d| d.is_this_device) {
+        shell.insert(0, this_device());
+    }
+
+    let state = read_json_object(&state_path());
+    let mut mesh_peers: Vec<MeshPeer> = Vec::new();
+    let mut mesh_devices: Vec<Device> = Vec::new();
+    if let Some(items) = state.get("paired").and_then(|v| v.as_array()) {
+        for item in items {
+            let Some(obj) = item.as_object() else { continue };
+            let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() {
+                continue;
+            }
+            let addresses = {
+                let mut list = json_string_list(obj.get("addresses"));
+                if list.is_empty() {
+                    if let Some(addr) = obj.get("address").and_then(|v| v.as_str()) {
+                        if !addr.trim().is_empty() {
+                            list.push(addr.trim().to_string());
+                        }
+                    }
+                }
+                list
+            };
+            let port = obj.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+            let platform = obj
+                .get("platform")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let address = addresses.first().cloned().unwrap_or_default();
+            mesh_peers.push(MeshPeer {
+                id: id.to_string(),
+                name: name.to_string(),
+                platform: platform.clone(),
+                address,
+                port,
+            });
+            mesh_devices.push(Device {
+                id: id.to_string(),
+                name: name.to_string(),
+                detail: "Paired over the mesh · scan its code to send files".to_string(),
+                online: false,
+                is_this_device: false,
+                addresses,
+                port,
+                ram_bytes: None,
+                platform,
+                in_mesh: true,
+                from_mesh_only: true,
+            });
+        }
+    }
+    let mesh_ids: Vec<String> = mesh_devices.iter().map(|d| d.id.clone()).collect();
+    for device in &mut shell {
+        if mesh_ids.iter().any(|id| id == &device.id) {
+            device.in_mesh = true;
+        }
+    }
+    let mut rows = shell;
+    for peer in mesh_devices {
+        if !rows.iter().any(|d| d.id == peer.id) {
+            rows.push(peer);
+        }
+    }
+    DeviceSnapshot {
+        rows,
+        mesh_peers,
+    }
+}
+
+/// Forgets one device: removes the shell row from shared_preferences and the
+/// mesh pairing record from state.json (never this device itself).
+pub fn unpair_device(id: &str) -> Result<(), String> {
+    if id == "this-device" {
+        return Ok(());
+    }
+    let prefs_path = prefs_path();
+    let mut prefs = read_json_object(&prefs_path);
+    if let Some(raw) = prefs
+        .get("flutter.paired_devices")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    {
+        if let Ok(mut list) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+            let before = list.len();
+            list.retain(|item| {
+                let is_id = item.get("id").and_then(|v| v.as_str()) == Some(id);
+                let is_self = item.get("is_this_device").and_then(|v| v.as_bool()) == Some(true);
+                !(is_id && !is_self)
+            });
+            if list.len() != before {
+                prefs.insert(
+                    "flutter.paired_devices".to_string(),
+                    serde_json::Value::String(serde_json::to_string(&list).unwrap_or_default()),
+                );
+                write_json_atomic(&prefs_path, &serde_json::Value::Object(prefs))?;
+            }
+        }
+    }
+    let state_path = state_path();
+    let mut state = read_json_object(&state_path);
+    let mut changed = false;
+    if let Some(list) = state.get_mut("paired").and_then(|v| v.as_array_mut()) {
+        let before = list.len();
+        list.retain(|item| item.get("id").and_then(|v| v.as_str()) != Some(id));
+        changed |= list.len() != before;
+    }
+    if let Some(list) = state.get_mut("neighbors").and_then(|v| v.as_array_mut()) {
+        let before = list.len();
+        list.retain(|item| item.get("id").and_then(|v| v.as_str()) != Some(id));
+        changed |= list.len() != before;
+    }
+    if changed {
+        write_json_atomic(&state_path, &serde_json::Value::Object(state))?;
+    }
+    Ok(())
+}
+
+/// Total physical memory from /proc/meminfo, like `totalRamBytes`.
+pub fn total_ram_bytes() -> Option<u64> {
+    let info = fs::read_to_string("/proc/meminfo").ok()?;
+    for line in info.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb * 1024);
+        }
+    }
+    None
+}
+
+/// `DeviceMemory.label`: "16 GB", "512 MB", or "Could not tell".
+pub fn memory_label(bytes: Option<u64>) -> String {
+    match bytes {
+        None | Some(0) => "Could not tell".to_string(),
+        Some(b) if b >= 1024 * 1024 * 1024 => {
+            format!("{} GB", ((b as f64) / (1024.0 * 1024.0 * 1024.0)).round() as u64)
+        }
+        Some(b) => format!("{} MB", ((b as f64) / (1024.0 * 1024.0)).round() as u64),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local files: Documents, Received (when present) and Downloads, newest first.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct LocalFileEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub modified: Option<SystemTime>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalFolder {
+    pub label: String,
+    pub path: PathBuf,
+    pub entries: Vec<LocalFileEntry>,
+    pub error: Option<String>,
+}
+
+impl LocalFileEntry {
+    pub fn extension(&self) -> String {
+        self.name
+            .rsplit_once('.')
+            .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+            .map(|(_, ext)| ext.to_ascii_lowercase())
+            .unwrap_or_default()
+    }
+
+    pub fn is_image(&self) -> bool {
+        matches!(
+            self.extension().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "heic" | "heif"
+        )
+    }
+}
+
+pub fn read_local_folder(label: &str, path: &Path) -> LocalFolder {
+    const MAX_ENTRIES: usize = 200;
+    if path.as_os_str().is_empty() {
+        return LocalFolder {
+            label: label.to_string(),
+            path: path.to_path_buf(),
+            entries: Vec::new(),
+            error: Some("No folder path.".to_string()),
+        };
+    }
+    if !path.exists() {
+        return LocalFolder {
+            label: label.to_string(),
+            path: path.to_path_buf(),
+            entries: Vec::new(),
+            error: None,
+        };
+    }
+    let mut entries = Vec::new();
+    match fs::read_dir(path) {
+        Ok(iter) => {
+            for item in iter.flatten() {
+                let file_path = item.path();
+                let Ok(meta) = fs::metadata(&file_path) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let name = item.file_name().to_string_lossy().to_string();
+                entries.push(LocalFileEntry {
+                    name,
+                    path: file_path,
+                    bytes: meta.len(),
+                    modified: meta.modified().ok(),
+                });
+            }
+        }
+        Err(error) => {
+            return LocalFolder {
+                label: label.to_string(),
+                path: path.to_path_buf(),
+                entries: Vec::new(),
+                error: Some(format!("Nexus cannot read this folder ({error}).")),
+            };
+        }
+    }
+    entries.sort_by(|a, b| match (&a.modified, &b.modified) {
+        (None, None) => a.name.cmp(&b.name),
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(am), Some(bm)) => bm.cmp(am),
+    });
+    entries.truncate(MAX_ENTRIES);
+    LocalFolder {
+        label: label.to_string(),
+        path: path.to_path_buf(),
+        entries,
+        error: None,
+    }
+}
+
+/// Documents, Received (only when it exists), Downloads — same order as
+/// `DeviceLocalLibrary.read`.
+pub fn read_local_folders() -> Vec<LocalFolder> {
+    let mut folders = Vec::new();
+    let documents = documents_dir();
+    folders.push(read_local_folder("Documents", &documents));
+    let received = documents.join("received");
+    if received.is_dir() {
+        folders.push(read_local_folder("Received", &received));
+    }
+    folders.push(read_local_folder("Downloads", &download_dir()));
+    folders
+}
+
+pub fn local_file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+pub fn local_file_date(at: Option<SystemTime>) -> String {
+    use chrono::{Datelike, Timelike};
+    let Some(at) = at else {
+        return String::new();
+    };
+    let local: chrono::DateTime<chrono::Local> = at.into();
+    let now = chrono::Local::now();
+    if local.year() == now.year() && local.month() == now.month() && local.day() == now.day() {
+        return format!("Today, {:02}:{:02}", local.hour(), local.minute());
+    }
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!("{} {}", MONTHS[(local.month() - 1) as usize], local.day())
+}
+
+/// The extension fallback groups from `groupFilesByExtension`.
+pub fn group_files_by_extension(entries: &[LocalFileEntry]) -> Vec<(String, Vec<LocalFileEntry>)> {
+    let documents = [
+        "pdf", "doc", "docx", "odt", "rtf", "txt", "md", "markdown", "csv", "xls", "xlsx", "ppt",
+        "pptx",
+    ];
+    let code = [
+        "dart", "py", "js", "ts", "kt", "java", "c", "cpp", "h", "html", "css", "xml", "json",
+        "yaml", "yml", "sh", "toml", "ini", "log",
+    ];
+    let audio = ["mp3", "wav", "m4a", "ogg", "flac"];
+    let video = ["mp4", "mov", "mkv", "webm", "avi"];
+    let archives = ["zip", "gz", "tar", "rar", "7z", "apk"];
+    let labels = [
+        "Images",
+        "Documents",
+        "Code",
+        "Audio",
+        "Video",
+        "Archives",
+        "Other",
+    ];
+    let mut buckets: Vec<(String, Vec<LocalFileEntry>)> =
+        labels.iter().map(|l| ((*l).to_string(), Vec::new())).collect();
+    for entry in entries {
+        let ext = entry.extension();
+        let label = if entry.is_image() {
+            "Images"
+        } else if documents.contains(&ext.as_str()) {
+            "Documents"
+        } else if code.contains(&ext.as_str()) {
+            "Code"
+        } else if audio.contains(&ext.as_str()) {
+            "Audio"
+        } else if video.contains(&ext.as_str()) {
+            "Video"
+        } else if archives.contains(&ext.as_str()) {
+            "Archives"
+        } else {
+            "Other"
+        };
+        if let Some((_, list)) = buckets.iter_mut().find(|(name, _)| name == label) {
+            list.push(entry.clone());
+        }
+    }
+    buckets.into_iter().filter(|(_, list)| !list.is_empty()).collect()
 }
