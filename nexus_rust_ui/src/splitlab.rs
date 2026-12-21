@@ -785,11 +785,23 @@ fn download_worker(job: &Arc<Mutex<DownloadJob>>) -> Result<String, String> {
         let _ = fs::remove_file(&part);
         return Err("The download did not finish. Check your connection and try again.".to_string());
     }
+    if !has_gguf_header(&part) {
+        let _ = fs::remove_file(&part);
+        return Err("The downloaded model has no GGUF header. Check your connection and try again.".to_string());
+    }
     if fs::rename(&part, &target).is_err() {
         let _ = fs::remove_file(&part);
         return Err("The download did not finish. Check your connection and try again.".to_string());
     }
     Ok("Llama 3.2 1B downloaded and verified.".to_string())
+}
+
+fn has_gguf_header(path: &std::path::Path) -> bool {
+    let mut magic = [0u8; 4];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .map(|_| &magic == b"GGUF")
+        .unwrap_or(false)
 }
 
 fn sha256_file(path: &std::path::Path) -> Option<String> {

@@ -7,7 +7,15 @@ neither the Flutter code nor `nexus_core/` is changed.
 Screens:
 
 - **Home**: chat screen — sidebar, header with the model picker, message list,
-  input row with send.
+  input row with send, and the `+` attachment sheet (Camera, Photos, Files,
+  Web search, Memory). Photos and files are copied into
+  `Documents/attachments` like Flutter, shown in the chat as image/file cards,
+  and each card has “Send to…” to transfer it to a paired device over
+  `/nexus/file`. Received files land in `Documents/received` and add a
+  `Received <name> from <sender>` card. The switches save to
+  `flutter.composer_web_search_enabled` and `flutter.composer_memory_enabled`.
+  Camera shows an honest toast because Flutter Linux `image_picker` has no
+  camera delegate on desktop.
 - **Files**: paired devices (browse another device’s folders and download files
   over the encrypted mesh, with progress and errors), then local files from
   Documents, Received (when it exists) and Downloads, newest first, with
@@ -146,7 +154,9 @@ of 6.61 ms per frame.
   Customization, Privacy, Connections, Peer requests, Permissions,
   Automations (save, start, pause, halt, resume, delete), Server Agent (`ssh`
   explore and playbook execute, which need a reachable server), and the split
-  lab reference run plus Llama download. File send, clipboard receive and mesh
+  lab reference run plus Llama download. The 771 MB Llama 3.2 1B Q4_K_M
+  download was run once and verified by size, SHA-256 and `GGUF` header; the
+  split lab then showed it ready. File send, clipboard receive and mesh
   presence were checked between two instances of this app on one PC, with
   synthetic test data.
 - Now real and checked with two synthetic instances on one PC: browsing a
@@ -162,11 +172,15 @@ of 6.61 ms per frame.
   card), peer offline, peer drops mid-view and recovery, and restart of either
   side. The input view appears with the drag/tap pad, sends to the peer, and
   clears the red unreachable state after the peer returns.
-- Still not in this Rust build: the direct iroh link for a phone split, and
-  composer attachments (the Home `+` button shows a notice because camera,
-  photos and file picking are not implemented here). A phone-only permission
-  prompt is shown on the PC as an incoming request card in the same way as
-  Flutter, but no physical phone was available to test one here.
+- Attachments are real and were checked between two instances of this app on
+  one PC: a real PNG photo and a real text file picked from Home `+`, stored
+  in `Documents/attachments`, added to `nexus_chats.json`, sent with “Send
+  to…”, received in `Documents/received` and shown on the peer as a photo or
+  file card plus the `Received …` chat entry, including restart persistence.
+- Still not in this Rust build: the direct iroh link for a phone split (it
+  needs a phone to test the phone side). A phone-only permission prompt is
+  shown on the PC as an incoming request card in the same way as Flutter, but
+  no physical phone was available to test one here.
 - Unpair edits the local pairing records (`shared_preferences.json` and
   `state.json`); deleting and opening a local file use the filesystem and
   `xdg-open`. Sort with AI groups by file type (no model call).

@@ -356,6 +356,7 @@ pub struct Screens {
     remote_last_saved: Option<(String, PathBuf)>,
     remote_home_abs: Option<String>,
     remote_control: Option<RemoteControlState>,
+    home_toasts: Vec<String>,
 }
 
 impl Screens {
@@ -452,6 +453,7 @@ impl Screens {
             remote_last_saved: None,
             remote_home_abs: None,
             remote_control: None,
+            home_toasts: Vec::new(),
         }
     }
 
@@ -494,6 +496,35 @@ impl Screens {
             .filter(|p| !p.is_empty())
             .unwrap_or_else(|| "linux".to_string())
     }
+    /// Messages from a Home attachment transfer, shown by the chat screen.
+    pub fn take_home_toasts(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.home_toasts)
+    }
+
+    /// Files received over the file link since the last call.
+    pub fn take_received_files(&self) -> Vec<(String, String, String)> {
+        self.file_svc.take_received_files()
+    }
+
+    /// Paired devices that can receive a file from the chat.
+    pub fn paired_targets(&self) -> Vec<(String, String)> {
+        self.devices
+            .iter()
+            .filter(|d| !d.is_this_device)
+            .map(|d| (d.id.clone(), d.name.clone()))
+            .collect()
+    }
+
+    /// Sends one chat attachment to a paired device over the real file link.
+    pub fn send_chat_file(&self, path: PathBuf, peer_id: &str) -> Result<String, String> {
+        let Some(target) = nexus::peer_transfer_target(peer_id) else {
+            return Err("That device is not paired over the mesh yet.".to_string());
+        };
+        let name = target.name.clone();
+        self.file_svc.start_send(path, target)?;
+        Ok(format!("Sending to {name}…"))
+    }
+
     pub fn poll_mesh(&mut self, ctx: &egui::Context) {
         let update_done = {
             let mut job = self.update_job.lock().unwrap();
@@ -602,7 +633,13 @@ impl Screens {
         }
         if let Some(result) = self.file_svc.take_transfer_result() {
             match result {
-                Ok(message) | Err(message) => self.notice("Send file", message),
+                Ok(message) | Err(message) => {
+                    if self.tab == Tab::Home {
+                        self.home_toasts.push(message);
+                    } else {
+                        self.notice("Send file", message);
+                    }
+                }
             }
         }
         if let Some(result) = self.file_svc.take_mouse_result() {

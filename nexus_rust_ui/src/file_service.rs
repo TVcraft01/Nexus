@@ -105,6 +105,7 @@ struct Shared {
     mouse_port_cache: HashMap<String, u16>,
     received_mice: u64,
     last_mouse: Option<(f64, f64, bool, String)>,
+    received_files: Vec<(String, String, String)>,
 }
 
 pub struct FileService {
@@ -157,6 +158,7 @@ impl FileService {
             mouse_port_cache: HashMap::new(),
             received_mice: 0,
             last_mouse: None,
+            received_files: Vec::new(),
         }));
         let listener = bind_file_port();
         if let Some(listener) = listener {
@@ -294,6 +296,12 @@ impl FileService {
 
     pub fn last_received_mouse(&self) -> Option<(f64, f64, bool, String)> {
         self.shared.lock().unwrap().last_mouse.clone()
+    }
+
+    /// Files that arrived here since the last call: (name, sender name, path).
+    pub fn take_received_files(&self) -> Vec<(String, String, String)> {
+        let mut inner = self.shared.lock().unwrap();
+        std::mem::take(&mut inner.received_files)
     }
 }
 
@@ -745,7 +753,7 @@ fn accept_file(
     shared: Arc<Mutex<Shared>>,
 ) {
     let sender_id = header("x-nexus-device");
-    let _sender_name = header("x-nexus-name");
+    let sender_name = header("x-nexus-name");
     let nonce = header("x-nexus-nonce");
     let signature = header("x-nexus-signature");
     let raw_name = header("x-nexus-filename");
@@ -863,6 +871,19 @@ fn accept_file(
             json!({"ok": false, "error": "could not save"}),
         );
         return;
+    }
+    let saved_path = target.to_string_lossy().to_string();
+    {
+        let mut inner = shared.lock().unwrap();
+        inner.received_files.push((
+            name.clone(),
+            if sender_name.trim().is_empty() {
+                "a paired device".to_string()
+            } else {
+                sender_name.trim().to_string()
+            },
+            saved_path,
+        ));
     }
     let _ = write_json(&mut stream, 200, json!({"ok": true, "saved": name}));
 }

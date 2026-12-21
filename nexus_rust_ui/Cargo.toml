@@ -21,6 +21,7 @@ sha2 = "0.10.9"
 base64 = "0.22.1"
 rand = "0.8.8"
 arboard = "3.7.0"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 [profile.release]
 strip = true
