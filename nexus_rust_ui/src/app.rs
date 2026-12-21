@@ -856,6 +856,7 @@ impl eframe::App for NexusApp {
                 list_error.as_deref(),
             );
         }
+        self.screens.show_clipboard_overlay(&ctx, &self.fonts);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

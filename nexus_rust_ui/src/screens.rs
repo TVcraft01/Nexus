@@ -6,25 +6,188 @@
 //! Documents and Downloads, /proc/meminfo, and the Ollama model list owned by
 //! the app's backend thread.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::Datelike;
 use eframe::egui::{self, Align2, Color32, CornerRadius, Layout, Margin, Pos2, Rect, Sense, Stroke};
 
+use crate::file_service::FileService;
 use crate::icons::{draw_icon, Icon};
 use crate::mesh::{self, MeshService, NearbyDevice};
 use crate::nexus::{self, Device, LocalFileEntry, LocalFolder, MeshPeer};
+use crate::server_agent::{self, ServerJob, SshTarget};
+use crate::splitlab::{self, DownloadJob, Gate, RefJob, RefRun};
 use crate::theme::*;
 
 const NEXUS_VERSION: &str = "1.3.0";
 const GALLERY_NOTE: &str = "The model list comes from Ollama on this PC (127.0.0.1:11434).";
-const SPLIT_NOTE: &str =
-    "Split runs need the iroh link and a paired phone. Not in this Rust build yet.";
-const FILE_NOTE: &str =
-    "This action needs the file-transfer link (port 51821), which is not in this Rust build yet.";
+const PRIVACY_POLICY: &str = "Nexus is 100% local. No data, audio, or images are ever sent to a cloud server. No accounts are required. All AI processing happens on-device or via your own paired local network.\n\nNothing leaves this device unless you send it yourself: a file to a device you paired, a message to your own PC, or a request to a server you added in the Server Agent. There is no cloud copy, no telemetry, and no training on your data.\n\nNexus learns about you using a local memory vault, including the summaries it writes about servers you connect. That vault never leaves your device, is never used to train models, and you can view, edit, or delete it at any time.";
+const PEER_REQUESTS_EXPLAINER: &str = "What a paired device may ask this one to do. Nothing is pre-approved until you choose it here. \"Auto-approve\" runs a request without asking, but only when the other device is paired and the request is verified.";
+
+const CAPABILITIES: [(&str, &str); 21] = [
+    ("ledBlink", "Blink"),
+    ("fileFetch", "Fetch file"),
+    ("webSearch", "Search"),
+    ("noteCreate", "Notes"),
+    ("timerSet", "Timers"),
+    ("openUrl", "Open"),
+    ("systemInfo", "System info"),
+    ("volumeSet", "Volume"),
+    ("appOpen", "Apps"),
+    ("screenshot", "Screenshot"),
+    ("batteryGet", "Battery"),
+    ("emailSend", "Email"),
+    ("mediaPlay", "Music"),
+    ("mediaPause", "Pause"),
+    ("mediaNext", "Next track"),
+    ("mediaPrev", "Previous track"),
+    ("timerStatus", "Timer status"),
+    ("timerCancel", "Cancel timer"),
+    ("weatherGet", "Weather"),
+    ("navOpen", "Navigate"),
+    ("darkModeSet", "Dark mode"),
+];
+
+const PERMISSIONS: [&str; 7] = [
+    "controlActions",
+    "readScreen",
+    "readFiles",
+    "answerHere",
+    "shareAiModel",
+    "syncChats",
+    "runSplitModels",
+];
+
+struct ConnectorSpec {
+    id: &'static str,
+    name: &'static str,
+    summary: &'static str,
+    permissions: &'static [&'static str],
+}
+
+const CONNECTORS: [ConnectorSpec; 3] = [
+    ConnectorSpec {
+        id: "music_player",
+        name: "Music Player",
+        summary: "The playback keys, sent to whatever is playing",
+        permissions: &["Play and pause media", "Skip tracks", "Restart the current song"],
+    },
+    ConnectorSpec {
+        id: "phone_system",
+        name: "Phone System",
+        summary: "The torch, the clock, the radios and the dialer",
+        permissions: &[
+            "Torch and brightness",
+            "Set alarms and timers",
+            "Read battery, switch radios",
+            "Volume",
+            "Calls, texts and email",
+            "Open apps and settings",
+        ],
+    },
+    ConnectorSpec {
+        id: "ai_model",
+        name: "AI Model",
+        summary: "What the on-device model is shown of your phone",
+        permissions: &["Read the screen"],
+    },
+];
+
+struct ToolSpec {
+    name: &'static str,
+    description: &'static str,
+    level: &'static str,
+    default_on: bool,
+}
+
+const AGENT_TOOLS: [ToolSpec; 6] = [
+    ToolSpec {
+        name: "wifi_status",
+        description: "Read the Wi-Fi connection, band, signal and link rate. Changes nothing.",
+        level: "low",
+        default_on: true,
+    },
+    ToolSpec {
+        name: "wifi_signal",
+        description: "Read the signal strength of the Wi-Fi this PC is on. Changes nothing.",
+        level: "low",
+        default_on: true,
+    },
+    ToolSpec {
+        name: "wifi_speed",
+        description: "Read the Wi-Fi link rate and measure the latency to the gateway. Changes nothing.",
+        level: "low",
+        default_on: true,
+    },
+    ToolSpec {
+        name: "wifi_band_set",
+        description: "Set the Wi-Fi band a connection uses: auto, bg (2.4 GHz only) or a (5 GHz only). Arms a revert timer before changing anything.",
+        level: "medium",
+        default_on: false,
+    },
+    ToolSpec {
+        name: "wifi_powersave_set",
+        description: "Set Wi-Fi power saving on a connection: 0 default, 1 off (fastest), 2 on, 3 aggressive. Arms a revert timer before changing anything.",
+        level: "medium",
+        default_on: false,
+    },
+    ToolSpec {
+        name: "wifi_dns_set",
+        description: "Set the DNS servers on a connection, comma separated, or empty to go back to automatic. Arms a revert timer before changing anything.",
+        level: "medium",
+        default_on: false,
+    },
+];
+
+const APPROVAL_POLICIES: [(&str, &str); 4] = [
+    ("askEveryChange", "ask me before every change"),
+    ("askDestructive", "ask me only for destructive steps"),
+    ("readOnly", "read only, never change anything"),
+    ("askEverything", "ask me before every step, reading included"),
+];
+
+#[derive(Clone, Default)]
+struct AgentDef {
+    name: String,
+    goal: String,
+    tools: Vec<String>,
+    schedule: Option<String>,
+    approval: String,
+    status: String,
+    last_run_at: Option<String>,
+    last_result: String,
+}
+
+struct AgentForm {
+    name: String,
+    goal: String,
+    schedule: String,
+    approval: String,
+    tools: Vec<String>,
+    error: Option<String>,
+}
+
+impl AgentForm {
+    fn new() -> Self {
+        Self {
+            name: String::new(),
+            goal: String::new(),
+            schedule: String::new(),
+            approval: "askEveryChange".to_string(),
+            tools: AGENT_TOOLS
+                .iter()
+                .filter(|t| t.default_on)
+                .map(|t| t.name.to_string())
+                .collect(),
+            error: None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -55,6 +218,25 @@ enum Modal {
     Theme,
     Gallery,
     Pair,
+    Customization,
+    IconPicker,
+    Privacy,
+    Connections,
+    PeerRequests,
+    Permissions,
+    Automations,
+    NewAutomation,
+    ConfirmDeleteAgent {
+        name: String,
+    },
+    ConfirmHaltAll,
+    ServerAgent,
+    ConfirmServerPlaybook,
+    SendPick {
+        device_id: String,
+        device_name: String,
+    },
+    Transfer,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -139,6 +321,24 @@ pub struct Screens {
     pair_qr: Option<(String, Vec<Vec<bool>>)>,
     discover_until: Option<Instant>,
     discover_started: bool,
+    file_svc: FileService,
+    split_job: Arc<Mutex<RefJob>>,
+    download_job: Arc<Mutex<DownloadJob>>,
+    last_split_line: Option<String>,
+    last_split_run: Option<RefRun>,
+    last_gate: Option<Gate>,
+    download_result: Option<Result<String, String>>,
+    connections_revoked: Vec<String>,
+    icon_mode: String,
+    agents: Vec<AgentDef>,
+    agents_halted: bool,
+    agent_form: AgentForm,
+    server_addr: String,
+    server_user: String,
+    server_password: String,
+    server_composer: String,
+    server_job: Arc<Mutex<ServerJob>>,
+    server_target: Option<SshTarget>,
 }
 
 impl Screens {
@@ -181,6 +381,32 @@ impl Screens {
             pair_qr: None,
             discover_until: None,
             discover_started: false,
+            file_svc: FileService::start(),
+            split_job: Arc::new(Mutex::new(RefJob {
+                active: false,
+                result: None,
+            })),
+            download_job: Arc::new(Mutex::new(DownloadJob {
+                active: false,
+                progress: 0.0,
+                result: None,
+            })),
+            last_split_line: None,
+            last_split_run: None,
+            last_gate: nexus::read_state_setting_string("splitLabLastGate")
+                .and_then(|raw| parse_gate(&raw)),
+            download_result: None,
+            connections_revoked: nexus::read_pref_list("connections_revoked"),
+            icon_mode: nexus::read_pref_string("icon_mode").unwrap_or_else(|| "auto".to_string()),
+            agents: load_agents(),
+            agents_halted: false,
+            agent_form: AgentForm::new(),
+            server_addr: String::new(),
+            server_user: String::new(),
+            server_password: String::new(),
+            server_composer: String::new(),
+            server_job: ServerJob::new(),
+            server_target: None,
         }
     }
 
@@ -239,6 +465,76 @@ impl Screens {
                 self.toast(format!("Paired with {name}."));
             }
         }
+        if let Some(result) = self.mesh.take_clipboard_result() {
+            match result {
+                Ok((sent, _total)) => {
+                    if sent == 0 {
+                        self.toast("No paired device took it. Check that one is online.");
+                    } else {
+                        self.toast(format!(
+                            "Sent to {sent} {}.",
+                            if sent == 1 { "device" } else { "devices" }
+                        ));
+                    }
+                }
+                Err(error) => self.toast(error),
+            }
+        }
+        if let Some(auto) = self.mesh.take_pending_auto_clipboard() {
+            self.toast(format!("Clipboard received from {}.", auto.from_name));
+        }
+        if let Some(result) = self.file_svc.take_check_result() {
+            match result {
+                Ok(message) | Err(message) => self.notice("Check connection", message),
+            }
+        }
+        if let Some(result) = self.file_svc.take_transfer_result() {
+            match result {
+                Ok(message) | Err(message) => self.notice("Send file", message),
+            }
+        }
+        let split_done = {
+            let mut job = self.split_job.lock().unwrap();
+            if job.active {
+                None
+            } else {
+                job.result.take()
+            }
+        };
+        if let Some(result) = split_done {
+            match result {
+                Ok(run) => {
+                    let text = run.text.clone();
+                    let line = format!(
+                        "Split ran on {} tokens. One-device match: {}.{}",
+                        run.tokens.len(),
+                        if run.matched { "yes" } else { "no" },
+                        if text.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\nText: {text}")
+                        }
+                    );
+                    self.last_split_line = Some(line);
+                    self.last_gate = Some(run.gate.clone());
+                    self.last_split_run = Some(run);
+                }
+                Err(error) => {
+                    self.last_split_line = Some(error);
+                }
+            }
+        }
+        let download_done = {
+            let mut job = self.download_job.lock().unwrap();
+            if job.active {
+                None
+            } else {
+                job.result.take()
+            }
+        };
+        if let Some(result) = download_done {
+            self.download_result = Some(result);
+        }
         // Presence is live: overlay verified online state and fresh discovery
         // addresses on the rows loaded from state.json.
         let bases = &self.device_bases;
@@ -263,8 +559,21 @@ impl Screens {
             .discover_until
             .map(|until| until > Instant::now())
             .unwrap_or(false);
-        if self.pair_waiting || discovering {
-            ctx.request_repaint_after(Duration::from_millis(120));
+        let transfer_busy = self.file_svc.transfer_snapshot().active;
+        let split_busy = self.split_job.lock().unwrap().active;
+        let download_busy = self.download_job.lock().unwrap().active;
+        let server_busy = {
+            let job = self.server_job.lock().unwrap();
+            job.active || job.exploring
+        };
+        if self.pair_waiting
+            || discovering
+            || transfer_busy
+            || split_busy
+            || download_busy
+            || server_busy
+        {
+            ctx.request_repaint_after(Duration::from_millis(100));
         } else {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
@@ -519,7 +828,7 @@ impl Screens {
         let open_pair_enter: Option<(String, u64)> = None;
         let mut forget: Option<(String, String)> = None;
         let mut pair_again_for: Option<(String, u64)> = None;
-        let mut action_clicked: Option<usize> = None;
+        let mut action_clicked: Option<(usize, Device)> = None;
         let mut toggle_pairing: Option<bool> = None;
         let mut toggle_share: Option<bool> = None;
         let mut discover_clicked = false;
@@ -554,7 +863,9 @@ impl Screens {
                         let address = device.addresses.first().cloned().unwrap_or_default();
                         pair_again_for = Some((address, device.port));
                     }
-                    CardEvent::Action(index) => action_clicked = Some(index),
+                    CardEvent::Action(index) => {
+                        action_clicked = Some((index, device.clone()))
+                    }
                 }
                 ui.add_space(10.0);
             }
@@ -706,16 +1017,33 @@ impl Screens {
         if let Some(prefill) = open_pair_enter.or(pair_again_for).or(nearby_clicked) {
             self.open_pair(true, Some(prefill));
         }
-        if let Some(index) = action_clicked {
-            let (label, body) = match index {
-                0 => ("Send file", FILE_NOTE),
-                1 => ("Check connection", FILE_NOTE),
-                _ => (
+        if let Some((index, clicked_device)) = action_clicked {
+            let clicked = Some(clicked_device);
+            match index {
+                0 => {
+                    if let Some(device) = clicked {
+                        self.modal = Some(Modal::SendPick {
+                            device_id: device.id,
+                            device_name: device.name,
+                        });
+                    }
+                }
+                1 => {
+                    if let Some(device) = clicked {
+                        match nexus::peer_transfer_target(&device.id) {
+                            Some(target) => self.file_svc.ping_async(target),
+                            None => self.notice(
+                                "Check connection",
+                                format!("{} is not paired over the mesh yet.", device.name),
+                            ),
+                        }
+                    }
+                }
+                _ => self.notice(
                     "Remote control",
                     "Remote control needs the mesh control channel, which is not in this Rust build yet.",
                 ),
-            };
-            self.notice(label, body);
+            }
         }
     }
 
@@ -1116,10 +1444,31 @@ impl Screens {
         if let Some(row) = clicked_row {
             match row {
                 "Model split lab" => self.tab = Tab::SplitLab,
-                "Send this clipboard" => self.notice(
-                    "Send this clipboard",
-                    "Sending the clipboard to paired devices is not in this Rust build yet.",
-                ),
+                "Customization" => self.modal = Some(Modal::Customization),
+                "Privacy" => self.modal = Some(Modal::Privacy),
+                "Connections" => {
+                    self.connections_revoked = nexus::read_pref_list("connections_revoked");
+                    self.modal = Some(Modal::Connections);
+                }
+                "Peer requests" => self.modal = Some(Modal::PeerRequests),
+                "Permissions" => self.modal = Some(Modal::Permissions),
+                "Automations" => {
+                    self.reload_agents();
+                    self.modal = Some(Modal::Automations);
+                }
+                "Server Agent (Advanced)" => self.modal = Some(Modal::ServerAgent),
+                "Send this clipboard" => {
+                    if !self.mesh.clipboard_busy() {
+                        match mesh::read_local_clipboard() {
+                            Some(text) if !text.trim().is_empty() => {
+                                self.mesh.send_clipboard_async(text);
+                            }
+                            _ => {
+                                self.toast("Nothing to send — copy some text first.");
+                            }
+                        }
+                    }
+                }
                 "Check for Updates" => self.notice(
                     "Check for Updates",
                     format!("This Rust build does not download updates. The Flutter app checks GitHub for the newest release.\n\nInstalled version: Nexus {NEXUS_VERSION}"),
@@ -1145,6 +1494,24 @@ impl Screens {
         let mut toggle: Option<bool> = None;
         let mut select_peer: Option<String> = None;
         let mut run_clicked = false;
+        let mut download_clicked = false;
+        let run_busy = self.split_job.lock().unwrap().active;
+        let (dl_active, dl_progress) = {
+            let job = self.download_job.lock().unwrap();
+            (job.active, job.progress)
+        };
+        let core_line = match nexus::resolve_nexus_core() {
+            Some(path) => format!(
+                "Local nexus core: {}. The reference split runs through the real bridge process on this PC.",
+                path.display()
+            ),
+            None => "Local nexus core: not found. Set NEXUS_CORE_BIN to the nexus-core binary.".to_string(),
+        };
+        let present = splitlab::llama_model_present();
+        let last_line = self.last_split_line.clone();
+        let last_run = self.last_split_run.clone();
+        let last_gate = self.last_gate.clone();
+        let download_result = self.download_result.clone();
 
         tab_body(ui, "nexus-split-scroll", |ui| {
             ui.add_space(8.0);
@@ -1167,13 +1534,7 @@ impl Screens {
             {
                 toggle = Some(!enabled);
             }
-            padded_paragraph(
-                ui,
-                fonts,
-                "Direct iroh link: unavailable in this build. The lab needs the shared iroh endpoint with relays and hosted discovery off.",
-                TEXT_MUTED,
-                8.0,
-            );
+            padded_paragraph(ui, fonts, &core_line, TEXT_MUTED, 8.0);
 
             section_label(ui, fonts, "Paired device (PC stage)", false);
             if peers.is_empty() {
@@ -1209,31 +1570,69 @@ impl Screens {
                 }
             }
             ui.add_space(12.0);
-            let can_run = enabled && selected.is_some();
-            if filled_button(ui, fonts, "Run reference split", Some(Icon::Play), 44.0, can_run) {
+            let can_run = enabled && !run_busy;
+            let run_label = if run_busy { "Running reference split…" } else { "Run reference split" };
+            if filled_button(ui, fonts, run_label, Some(Icon::Play), 44.0, can_run) {
                 run_clicked = true;
             }
-            if !can_run {
-                padded_paragraph(ui, fonts, SPLIT_NOTE, TEXT_MUTED, 8.0);
+            if !enabled {
+                padded_paragraph(ui, fonts, "Turn on the lab above to run the reference split.", TEXT_MUTED, 8.0);
             }
 
             section_label(ui, fonts, "Local measurements", false);
-            padded_paragraph(
-                ui,
-                fonts,
-                "No local measurements yet — the reference split has not run on this PC.",
-                TEXT_MUTED,
-                4.0,
-            );
+            if let Some(run) = &last_run {
+                padded_paragraph(
+                    ui,
+                    fonts,
+                    &format!(
+                        "Prepare {} ms · prefill {} ms · steps {} ms · total {} ms · PC alone {} ms",
+                        run.prepare_ms,
+                        run.prefill_ms,
+                        run.step_rtts.iter().sum::<u64>(),
+                        run.total_ms,
+                        run.pc_ms
+                    ),
+                    TEXT_MUTED,
+                    4.0,
+                );
+            }
+            match &last_line {
+                Some(line) => padded_paragraph(ui, fonts, line, TEXT_STRONG, 4.0),
+                None => padded_paragraph(
+                    ui,
+                    fonts,
+                    "No local measurements yet — the reference split has not run on this PC.",
+                    TEXT_MUTED,
+                    4.0,
+                ),
+            }
 
             section_label(ui, fonts, "Gate before real chat", false);
-            padded_paragraph(
-                ui,
-                fonts,
-                "No gate result yet. Phase A stays the only chat path.",
-                TEXT_MUTED,
-                4.0,
-            );
+            match &last_gate {
+                Some(gate) => padded_paragraph(
+                    ui,
+                    fonts,
+                    &format!(
+                        "{} — {} · split {} ms · PC alone {} ms · failure rate {:.0}%",
+                        if gate.promote { "Promote candidate" } else { "Keep Phase A" },
+                        gate.reason,
+                        gate.split_total_ms,
+                        gate.pc_only_ms
+                            .map(|ms| format!("{ms} ms"))
+                            .unwrap_or_else(|| "not set".to_string()),
+                        gate.failure_rate * 100.0
+                    ),
+                    TEXT_MUTED,
+                    4.0,
+                ),
+                None => padded_paragraph(
+                    ui,
+                    fonts,
+                    "No gate result yet. Phase A stays the only chat path.",
+                    TEXT_MUTED,
+                    4.0,
+                ),
+            }
 
             section_label(ui, fonts, "Llama 3.2 1B split", false);
             padded_paragraph(
@@ -1243,9 +1642,45 @@ impl Screens {
                 TEXT_MUTED,
                 4.0,
             );
-            ui.add_space(8.0);
-            let _ = outlined_button(ui, fonts, "Download Llama 3.2 1B", Some(Icon::Upload), false);
-            padded_paragraph(ui, fonts, SPLIT_NOTE, TEXT_MUTED, 8.0);
+            padded_paragraph(
+                ui,
+                fonts,
+                if present {
+                    "Llama 3.2 1B Q4_K_M is ready on this device (771 MB)."
+                } else {
+                    "Llama 3.2 1B Q4_K_M is not on this phone yet (771 MB)."
+                },
+                TEXT_MUTED,
+                4.0,
+            );
+            if dl_active {
+                ui.add(egui::ProgressBar::new(dl_progress).show_percentage());
+                padded_paragraph(
+                    ui,
+                    fonts,
+                    &format!("Downloading… {}%", (dl_progress * 100.0).floor()),
+                    TEXT_MUTED,
+                    4.0,
+                );
+            }
+            if !present {
+                if let Some(Err(error)) = &download_result {
+                    padded_paragraph(ui, fonts, error, DANGER, 4.0);
+                }
+                if let Some(Ok(message)) = &download_result {
+                    padded_paragraph(ui, fonts, message, ONLINE, 4.0);
+                }
+                ui.add_space(8.0);
+                if outlined_button(
+                    ui,
+                    fonts,
+                    "Download Llama 3.2 1B",
+                    Some(Icon::Upload),
+                    !dl_active,
+                ) {
+                    download_clicked = true;
+                }
+            }
             ui.add_space(12.0);
         });
 
@@ -1258,7 +1693,1363 @@ impl Screens {
             self.split_peer = Some(peer);
         }
         if run_clicked {
-            self.notice("Run reference split", SPLIT_NOTE);
+            splitlab::start_reference(self.split_job.clone());
+        }
+        if download_clicked {
+            self.download_result = None;
+            splitlab::start_download(self.download_job.clone());
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Real settings dialogs
+    // -----------------------------------------------------------------------
+
+    fn modal_title(ui: &mut egui::Ui, fonts: &Fonts, title: &str, subtitle: Option<&str>) {
+        ui.label(
+            egui::RichText::new(title)
+                .font(font(fonts, true, 18.0))
+                .color(TEXT_STRONG),
+        );
+        if let Some(sub) = subtitle {
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(sub)
+                        .font(font(fonts, false, 12.5))
+                        .color(TEXT_MUTED),
+                )
+                .wrap(),
+            );
+        }
+        ui.add_space(10.0);
+    }
+
+    fn customization_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) -> bool {
+        Self::modal_title(ui, fonts, "Customization", None);
+        section_label(ui, fonts, "Launcher icon", true);
+        let label = mode_label(&self.icon_mode);
+        if row_ui(
+            ui,
+            fonts,
+            "App icon",
+            Some("Light, Dark or Auto — the launcher mark switches on Android."),
+            Some(Icon::Widgets),
+            Trailing::Text(label),
+            false,
+            false,
+            true,
+        )
+        .clicked
+        {
+            self.modal = Some(Modal::IconPicker);
+            return false;
+        }
+        ui.add_space(12.0);
+        modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm
+    }
+
+    fn icon_picker_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) -> bool {
+        Self::modal_title(ui, fonts, "App icon", None);
+        for (token, label, meaning) in [
+            ("light", "Light", "Always the light mark."),
+            ("dark", "Dark", "Always the dark mark."),
+            ("auto", "Auto", "Follows the system theme."),
+        ] {
+            let selected = self.icon_mode == token;
+            if row_ui(
+                ui,
+                fonts,
+                label,
+                Some(meaning),
+                None,
+                if selected { Trailing::Text("Selected") } else { Trailing::None },
+                selected,
+                false,
+                true,
+            )
+            .clicked
+            {
+                match nexus::write_pref_string("icon_mode", token) {
+                    Ok(()) => {
+                        self.icon_mode = token.to_string();
+                        self.toast("Saved — the launcher mark switches on Android");
+                    }
+                    Err(error) => {
+                        self.modal = Some(Modal::Notice {
+                            title: "Icon not switched".to_string(),
+                            body: format!("Icon not switched: {error}"),
+                        });
+                        return false;
+                    }
+                }
+                self.modal = Some(Modal::Customization);
+                return false;
+            }
+        }
+        ui.add_space(12.0);
+        if modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm {
+            self.modal = Some(Modal::Customization);
+            return false;
+        }
+        false
+    }
+
+    fn privacy_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) -> bool {
+        Self::modal_title(ui, fonts, "Privacy Policy", Some("What happens to your data."));
+        for part in PRIVACY_POLICY.split("\n\n") {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(part)
+                        .font(font(fonts, false, 13.0))
+                        .color(TEXT_STRONG),
+                )
+                .wrap(),
+            );
+            ui.add_space(10.0);
+        }
+        ui.add_space(6.0);
+        modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm
+    }
+
+    fn connections_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) -> bool {
+        Self::modal_title(ui, fonts, "Connections", None);
+        padded_paragraph(
+            ui,
+            fonts,
+            "Nexus can reach three systems on this phone. Revoke one and every action it covers stops — the instant ones included.",
+            TEXT_MUTED,
+            0.0,
+        );
+        ui.add_space(8.0);
+        let mut toggle: Option<&'static str> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("connections-scroll")
+            .max_height(430.0)
+            .min_scrolled_height(430.0)
+            .show(ui, |ui| {
+                section_label(ui, fonts, "Connectors", true);
+                for connector in &CONNECTORS {
+                    let revoked = self.connections_revoked.iter().any(|id| id == connector.id);
+                    let frame = egui::Frame::new()
+                        .fill(RAISED.gamma_multiply(0.35))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(10, 8));
+                    frame.show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new(connector.name)
+                                .font(font(fonts, true, 14.5))
+                                .color(TEXT_STRONG),
+                        );
+                        ui.label(
+                            egui::RichText::new(connector.summary)
+                                .font(font(fonts, false, 12.5))
+                                .color(TEXT_MUTED),
+                        );
+                        for permission in connector.permissions {
+                            ui.label(
+                                egui::RichText::new(format!("• {permission}"))
+                                    .font(font(fonts, false, 12.0))
+                                    .color(if revoked { DANGER } else { TEXT_MUTED }),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        let label = if revoked { "Restore" } else { "Revoke" };
+                        if modal_action_row(
+                            ui,
+                            fonts,
+                            label,
+                            if revoked { Icon::Check } else { Icon::LinkOff },
+                            if revoked { ACCENT } else { DANGER },
+                        ) {
+                            toggle = Some(connector.id);
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+                section_label(ui, fonts, "Recent activity", false);
+                padded_paragraph(
+                    ui,
+                    fonts,
+                    "The last 10 things Nexus did to this phone, newest first. Kept in memory, gone when the app closes.",
+                    TEXT_MUTED,
+                    0.0,
+                );
+                ui.add_space(8.0);
+                let _ = row_ui(
+                    ui,
+                    fonts,
+                    "No actions yet",
+                    Some("Ask for the torch, a timer or the next track — whatever Nexus runs is listed here."),
+                                                Some(Icon::Info),
+                    Trailing::None,
+                    false,
+                    false,
+                    false,
+                );
+            });
+        if let Some(id) = toggle {
+            if let Some(connector) = CONNECTORS.iter().find(|c| c.id == id) {
+                let was_revoked = self.connections_revoked.iter().any(|r| r == id);
+                let mut updated = self.connections_revoked.clone();
+                if was_revoked {
+                    updated.retain(|r| r != id);
+                } else if !updated.iter().any(|r| r == id) {
+                    updated.push(id.to_string());
+                }
+                match nexus::write_pref_list("connections_revoked", &updated) {
+                    Ok(()) => {
+                        self.connections_revoked = updated;
+                        if was_revoked {
+                            self.toast(format!("{} restored.", connector.name));
+                        } else {
+                            self.toast(format!(
+                                "{} revoked. Nexus cannot use it until you restore it.",
+                                connector.name
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        self.modal = Some(Modal::Notice {
+                            title: "Setting not saved".to_string(),
+                            body: format!("Nexus could not write shared_preferences.json ({error})."),
+                        });
+                        return false;
+                    }
+                }
+            }
+        }
+        ui.add_space(10.0);
+        modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm
+    }
+
+    fn peer_requests_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) -> bool {
+        Self::modal_title(ui, fonts, "Peer requests", Some(PEER_REQUESTS_EXPLAINER));
+        let map = nexus::read_state_setting_object("agentPolicy");
+        let mut change: Option<(&str, &str)> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("peer-requests-scroll")
+            .max_height(470.0)
+            .min_scrolled_height(470.0)
+            .show(ui, |ui| {
+                for (action, title) in CAPABILITIES {
+                    let stored = map
+                        .get(action)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("ask");
+                    let (label, explain) = policy_text(stored);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2((ui.available_width() - 150.0).max(120.0), 0.0),
+                            Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.label(
+                                    egui::RichText::new(title)
+                                        .font(font(fonts, true, 14.0))
+                                        .color(TEXT_STRONG),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(explain)
+                                            .font(font(fonts, false, 11.5))
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                        );
+                        egui::ComboBox::from_id_salt(("peer-policy", action))
+                            .selected_text(label)
+                            .width(130.0)
+                            .show_ui(ui, |ui| {
+                                for choice in ["ask", "auto", "deny"] {
+                                    let (choice_label, _) = policy_text(choice);
+                                    if ui.selectable_label(stored == choice, choice_label).clicked() {
+                                        change = Some((action, choice));
+                                    }
+                                }
+                            });
+                    });
+                    ui.separator();
+                }
+            });
+        if let Some((action, policy)) = change {
+            let mut updated = nexus::read_state_setting_object("agentPolicy");
+            updated.insert(action.to_string(), serde_json::Value::String(policy.to_string()));
+            if let Err(error) = nexus::set_state_value(
+                "agentPolicy",
+                serde_json::Value::Object(updated),
+            ) {
+                self.modal = Some(Modal::Notice {
+                    title: "Setting not saved".to_string(),
+                    body: format!("Nexus could not write nexus/state.json ({error})."),
+                });
+                return false;
+            }
+        }
+        ui.add_space(10.0);
+        modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm
+    }
+
+    fn permissions_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) -> bool {
+        Self::modal_title(ui, fonts, "Permissions", None);
+        let peers: Vec<(String, String, String)> = self
+            .devices
+            .iter()
+            .filter(|d| !d.is_this_device)
+            .map(|d| (d.id.clone(), d.name.clone(), d.platform.clone()))
+            .collect();
+        let device_map = nexus::read_state_setting_object("devicePermissions");
+        let peer_map = nexus::read_state_setting_object("peerPermissions");
+        let mut toggle: Option<(String, &str)> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("permissions-scroll")
+            .max_height(480.0)
+            .min_scrolled_height(480.0)
+            .show(ui, |ui| {
+                if peers.is_empty() {
+                    padded_paragraph(ui, fonts, "No paired devices yet.", TEXT_MUTED, 0.0);
+                }
+                for (id, name, peer_platform) in &peers {
+                    let granted = string_set(device_map.get(id));
+                    let peer_grants = string_set(peer_map.get(id));
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(name)
+                            .font(font(fonts, true, 15.0))
+                            .color(TEXT_STRONG),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("What {name} may do on this device"))
+                            .font(font(fonts, false, 12.0))
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    for permission in PERMISSIONS {
+                        let is_on = granted.iter().any(|p| p == permission);
+                        if row_ui(
+                            ui,
+                            fonts,
+                            permission_label(permission, "linux"),
+                            Some(permission_description(permission, "linux")),
+                            None,
+                            Trailing::Switch(is_on),
+                            false,
+                            false,
+                            true,
+                        )
+                        .clicked
+                        {
+                            toggle = Some((id.clone(), permission));
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!("What {name} allows you to do there"))
+                            .font(font(fonts, true, 12.0))
+                            .color(TEXT_MUTED),
+                    );
+                    let ordered: Vec<&str> = PERMISSIONS
+                        .iter()
+                        .copied()
+                        .filter(|p| peer_grants.iter().any(|g| g == p))
+                        .collect();
+                    if ordered.is_empty() {
+                        ui.label(
+                            egui::RichText::new("Nothing granted yet.")
+                                .font(font(fonts, false, 12.0))
+                                .color(TEXT_MUTED),
+                        );
+                    } else {
+                        for permission in ordered {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "✓ {}",
+                                    permission_label(permission, peer_platform)
+                                ))
+                                .font(font(fonts, false, 12.0))
+                                .color(ONLINE),
+                            );
+                        }
+                    }
+                    ui.add_space(10.0);
+                }
+            });
+        if let Some((peer_id, permission)) = toggle {
+            let mut all = nexus::read_state_setting_object("devicePermissions");
+            let mut set: BTreeSet<String> = string_set(all.get(&peer_id)).into_iter().collect();
+            if !set.remove(permission) {
+                set.insert(permission.to_string());
+            }
+            let names: Vec<String> = set.into_iter().collect();
+            all.insert(peer_id, serde_json::json!(names));
+            if let Err(error) = nexus::set_state_value(
+                "devicePermissions",
+                serde_json::Value::Object(all),
+            ) {
+                self.modal = Some(Modal::Notice {
+                    title: "Setting not saved".to_string(),
+                    body: format!("Nexus could not write nexus/state.json ({error})."),
+                });
+                return false;
+            }
+        }
+        ui.add_space(10.0);
+        modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm
+    }
+
+    fn reload_agents(&mut self) {
+        self.agents = load_agents();
+    }
+
+    fn automations_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) -> bool {
+        let count = self.agents.len();
+        let running = self
+            .agents
+            .iter()
+            .filter(|a| a.status == "running")
+            .count();
+        let subtitle = if count == 0 {
+            "Give one a job and the hours to do it in".to_string()
+        } else {
+            format!(
+                "{} {} · {}",
+                count,
+                if count == 1 { "automation" } else { "automations" },
+                if running == 0 {
+                    "none running".to_string()
+                } else {
+                    format!("{running} running")
+                }
+            )
+        };
+        Self::modal_title(ui, fonts, "Automations", Some(&subtitle));
+        let mut open_new = false;
+        let mut close = false;
+        let mut halt_clicked = false;
+        let mut resume_clicked = false;
+        let mut toggle_status: Option<String> = None;
+        let mut delete_agent: Option<String> = None;
+        let mut run_now: Option<String> = None;
+        let agents = self.agents.clone();
+        let halted = self.agents_halted;
+        egui::ScrollArea::vertical()
+            .id_salt("automations-scroll")
+            .max_height(440.0)
+            .min_scrolled_height(440.0)
+            .show(ui, |ui| {
+                if halted {
+                    let frame = egui::Frame::new()
+                        .fill(RAISED.gamma_multiply(0.45))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(10, 8));
+                    frame.show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new("Everything is halted")
+                                .font(font(fonts, true, 14.5))
+                                .color(TEXT_STRONG),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "No automation will start, on a schedule or by hand, until you resume them.",
+                                )
+                                .font(font(fonts, false, 12.0))
+                                .color(TEXT_MUTED),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(6.0);
+                        if outlined_button(ui, fonts, "Resume", None, true) {
+                            resume_clicked = true;
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+                if agents.is_empty() {
+                    padded_paragraph(
+                        ui,
+                        fonts,
+                        "No automations yet. Give one a job, the hours to run it, and the tools it may use.",
+                        TEXT_MUTED,
+                        0.0,
+                    );
+                }
+                for agent in &agents {
+                    let frame = egui::Frame::new()
+                        .fill(RAISED.gamma_multiply(0.32))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(10, 8));
+                    frame.show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new(&agent.name)
+                                .font(font(fonts, true, 15.0))
+                                .color(TEXT_STRONG),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&agent.goal)
+                                    .font(font(fonts, false, 12.5))
+                                    .color(TEXT_MUTED),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Stands: {}",
+                                status_label(&agent.status)
+                            ))
+                            .font(font(fonts, false, 12.0))
+                            .color(TEXT_MUTED),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Runs: {}",
+                                match &agent.schedule {
+                                    Some(schedule) if schedule_valid(schedule) => schedule.clone(),
+                                    _ => "Only when you run it".to_string(),
+                                }
+                            ))
+                            .font(font(fonts, false, 12.0))
+                            .color(TEXT_MUTED),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "May do on its own: {}",
+                                approval_label(&agent.approval)
+                            ))
+                            .font(font(fonts, false, 12.0))
+                            .color(TEXT_MUTED),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Last run: {}",
+                                when_line(agent.last_run_at.as_deref())
+                            ))
+                            .font(font(fonts, false, 12.0))
+                            .color(TEXT_MUTED),
+                        );
+                        if !agent.last_result.trim().is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&agent.last_result)
+                                        .font(font(fonts, false, 12.0))
+                                        .color(TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if halted {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Everything is halted, so nothing will run until you resume.",
+                                )
+                                .font(font(fonts, false, 12.0))
+                                .color(DANGER),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        let running_now = agent.status == "running";
+                        if filled_button(ui, fonts, "Run now", Some(Icon::Play), 38.0, !halted) {
+                            run_now = Some(agent.name.clone());
+                        }
+                        ui.add_space(4.0);
+                        let label = if running_now {
+                            "Pause it"
+                        } else {
+                            "Start on its schedule"
+                        };
+                        if outlined_button(ui, fonts, label, None, true) {
+                            toggle_status = Some(agent.name.clone());
+                        }
+                        ui.add_space(2.0);
+                        if modal_action_row(
+                            ui,
+                            fonts,
+                            "Delete automation",
+                            Icon::LinkOff,
+                            DANGER,
+                        ) {
+                            delete_agent = Some(agent.name.clone());
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+                ui.add_space(4.0);
+                if outlined_button(ui, fonts, "New automation", Some(Icon::Plus), true) {
+                    open_new = true;
+                }
+                if !halted {
+                    ui.add_space(6.0);
+                    if modal_action_row(ui, fonts, "Halt all", Icon::Lock, DANGER) {
+                        halt_clicked = true;
+                    }
+                }
+            });
+        if open_new {
+            self.agent_form = AgentForm::new();
+            self.modal = Some(Modal::NewAutomation);
+            return false;
+        }
+        if resume_clicked {
+            self.agents_halted = false;
+        }
+        if halt_clicked {
+            self.modal = Some(Modal::ConfirmHaltAll);
+            return false;
+        }
+        if let Some(_name) = run_now {
+            self.notice(
+                "Run now",
+                "The automations runner is not in this Rust build yet. The Flutter app runs it with the local model and the tools you ticked.",
+            );
+            return false;
+        }
+        if let Some(name) = toggle_status {
+            if let Some(agent) = self.agents.iter_mut().find(|a| a.name == name) {
+                agent.status = if agent.status == "running" {
+                    "paused".to_string()
+                } else {
+                    "running".to_string()
+                };
+            }
+            if let Err(error) = save_agents(&self.agents) {
+                self.notice(
+                    "Automation not saved",
+                    format!("Nexus could not write agents.json ({error})."),
+                );
+                return false;
+            }
+        }
+        if let Some(name) = delete_agent {
+            self.modal = Some(Modal::ConfirmDeleteAgent { name });
+            return false;
+        }
+        ui.add_space(10.0);
+        if modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm {
+            close = true;
+        }
+        close
+    }
+
+    fn new_automation_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) -> bool {
+        Self::modal_title(
+            ui,
+            fonts,
+            "New automation",
+            Some("Name it, say what it does, and choose the tools it may use."),
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("new-automation-scroll")
+            .max_height(400.0)
+            .min_scrolled_height(400.0)
+            .show(ui, |ui| {
+                pair_field(ui, fonts, "Name", "Wi-Fi check", &mut self.agent_form.name);
+                ui.label(
+                    egui::RichText::new("What should it do?")
+                        .font(font(fonts, true, 12.0))
+                        .color(TEXT_MUTED),
+                );
+                egui::Frame::new()
+                    .fill(RAISED.gamma_multiply(0.45))
+                    .corner_radius(CornerRadius::same(10))
+                    .stroke(Stroke::new(1.0, HAIRLINE))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.agent_form.goal)
+                                .hint_text("Check my Wi-Fi signal and speed")
+                                .font(font(fonts, false, 13.0))
+                                .text_color(TEXT_STRONG)
+                                .frame(egui::Frame::NONE)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(2),
+                        );
+                    });
+                ui.add_space(4.0);
+                pair_field(
+                    ui,
+                    fonts,
+                    "When may it run?",
+                    "9:00-18:00 on weekdays",
+                    &mut self.agent_form.schedule,
+                );
+                section_label(ui, fonts, "May do on its own", false);
+                let approval_label = approval_label(&self.agent_form.approval);
+                egui::ComboBox::from_id_salt("agent-approval")
+                    .selected_text(approval_label)
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for (name, label) in APPROVAL_POLICIES {
+                            if ui
+                                .selectable_label(self.agent_form.approval == name, label)
+                                .clicked()
+                            {
+                                self.agent_form.approval = name.to_string();
+                            }
+                        }
+                    });
+                section_label(ui, fonts, "Tools it may use", false);
+                for tool in &AGENT_TOOLS {
+                    let on = self.agent_form.tools.iter().any(|t| t == tool.name);
+                    let title = tool.name.replace('_', " ");
+                    let subtitle = format!("{} · {} risk", tool.description, tool.level);
+                    if row_ui(
+                        ui,
+                        fonts,
+                        &title,
+                        Some(&subtitle),
+                        None,
+                        Trailing::Switch(on),
+                        false,
+                        false,
+                        true,
+                    )
+                    .clicked
+                    {
+                        if on {
+                            self.agent_form.tools.retain(|t| t != tool.name);
+                        } else {
+                            self.agent_form.tools.push(tool.name.to_string());
+                        }
+                    }
+                }
+            });
+        if let Some(error) = &self.agent_form.error {
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(error)
+                        .font(font(fonts, false, 12.5))
+                        .color(DANGER),
+                )
+                .wrap(),
+            );
+        }
+        ui.add_space(6.0);
+        match modal_buttons(ui, fonts, "Create automation", false, Some("Cancel")) {
+            ModalChoice::Cancel => {
+                self.modal = Some(Modal::Automations);
+                return false;
+            }
+            ModalChoice::Confirm => {
+                let form = &mut self.agent_form;
+                let name = form.name.trim().to_string();
+                let goal = form.goal.trim().to_string();
+                let schedule = form.schedule.trim().to_string();
+                let problem = if name.is_empty() {
+                    Some("Give the automation a name.".to_string())
+                } else if self.agents.iter().any(|a| a.name == name) {
+                    Some(format!("There is already an automation called “{name}”."))
+                } else if goal.is_empty() {
+                    Some("Say what it should do.".to_string())
+                } else if !schedule.is_empty() && !schedule_valid(&schedule) {
+                    Some("Write the hours as 9:00-18:00, or leave the field empty.".to_string())
+                } else if form.tools.is_empty() {
+                    Some("Choose at least one tool it may use.".to_string())
+                } else {
+                    None
+                };
+                if let Some(problem) = problem {
+                    form.error = Some(problem);
+                    return false;
+                }
+                form.error = None;
+                let mut tools = form.tools.clone();
+                tools.sort();
+                let agent = AgentDef {
+                    name,
+                    goal,
+                    tools,
+                    schedule: if schedule.is_empty() {
+                        None
+                    } else {
+                        Some(schedule)
+                    },
+                    approval: form.approval.clone(),
+                    status: "stopped".to_string(),
+                    last_run_at: None,
+                    last_result: String::new(),
+                };
+                self.agents.push(agent);
+                if let Err(error) = save_agents(&self.agents) {
+                    self.notice(
+                        "Automation not saved",
+                        format!("Nexus could not write agents.json ({error})."),
+                    );
+                    return false;
+                }
+                self.modal = Some(Modal::Automations);
+                return false;
+            }
+            ModalChoice::None => {}
+        }
+        false
+    }
+
+    fn confirm_delete_agent_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        fonts: &Fonts,
+        name: &str,
+    ) -> bool {
+        Self::modal_title(ui, fonts, &format!("Delete {name}?"), None);
+        padded_paragraph(
+            ui,
+            fonts,
+            "Its definition and schedule are removed from this PC. Its log lines stay.",
+            TEXT_MUTED,
+            0.0,
+        );
+        ui.add_space(10.0);
+        match modal_buttons(ui, fonts, "Delete automation", true, Some("Cancel")) {
+            ModalChoice::Confirm => {
+                self.agents.retain(|a| a.name != name);
+                if let Err(error) = save_agents(&self.agents) {
+                    self.notice(
+                        "Automation not deleted",
+                        format!("Nexus could not write agents.json ({error})."),
+                    );
+                } else {
+                    self.modal = Some(Modal::Automations);
+                }
+                false
+            }
+            ModalChoice::Cancel => {
+                self.modal = Some(Modal::Automations);
+                false
+            }
+            ModalChoice::None => false,
+        }
+    }
+
+    fn confirm_halt_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) -> bool {
+        Self::modal_title(ui, fonts, "Halt all automations?", None);
+        padded_paragraph(
+            ui,
+            fonts,
+            "Nothing new will start, and a run already working stops before its next step. Nothing already done is undone.",
+            TEXT_MUTED,
+            0.0,
+        );
+        ui.add_space(10.0);
+        match modal_buttons(ui, fonts, "Halt all", true, Some("Cancel")) {
+            ModalChoice::Confirm => {
+                self.agents_halted = true;
+                self.modal = Some(Modal::Automations);
+                false
+            }
+            ModalChoice::Cancel => {
+                self.modal = Some(Modal::Automations);
+                false
+            }
+            ModalChoice::None => false,
+        }
+    }
+
+    fn server_agent_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) -> bool {
+        let (active, exploring, lines, status, show_terminal, report) = {
+            let job = self.server_job.lock().unwrap();
+            (
+                job.active,
+                job.exploring,
+                job.lines.clone(),
+                job.status.clone(),
+                job.show_terminal,
+                job.report.as_ref().map(|r| {
+                    (
+                        r.label.clone(),
+                        r.summary.clone(),
+                        r.summary_error.clone(),
+                    )
+                }),
+            )
+        };
+        Self::modal_title(
+            ui,
+            fonts,
+            "Server Agent",
+            Some("Nexus can set up software on a Linux server you already own, over SSH."),
+        );
+        let mut explore_clicked = false;
+        let mut playbook_clicked = false;
+        let mut submit_composer = false;
+        let mut set_terminal: Option<bool> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("server-agent-scroll")
+            .max_height(330.0)
+            .min_scrolled_height(330.0)
+            .show(ui, |ui| {
+                pair_field(
+                    ui,
+                    fonts,
+                    "Address",
+                    "192.168.1.20 or host:22",
+                    &mut self.server_addr,
+                );
+                pair_field(ui, fonts, "Username", "ubuntu", &mut self.server_user);
+                ui.label(
+                    egui::RichText::new("Password")
+                        .font(font(fonts, true, 12.0))
+                        .color(TEXT_MUTED),
+                );
+                egui::Frame::new()
+                    .fill(RAISED.gamma_multiply(0.45))
+                    .corner_radius(CornerRadius::same(10))
+                    .stroke(Stroke::new(1.0, HAIRLINE))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.server_password)
+                                .password(true)
+                                .hint_text("Kept in memory only")
+                                .font(font(fonts, false, 14.0))
+                                .text_color(TEXT_STRONG)
+                                .frame(egui::Frame::NONE)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                ui.add_space(8.0);
+                if outlined_button(
+                    ui,
+                    fonts,
+                    if exploring { "Exploring…" } else { "Explore Server" },
+                    Some(Icon::Radar),
+                    !active && !exploring,
+                ) {
+                    explore_clicked = true;
+                }
+                padded_paragraph(
+                    ui,
+                    fonts,
+                    "Explore is read-only: it asks the server about its CPU, memory, disks, USB, Docker and GPU, and changes nothing.",
+                    TEXT_MUTED,
+                    4.0,
+                );
+                section_label(ui, fonts, "Playbooks", false);
+                if row_ui(
+                    ui,
+                    fonts,
+                    server_agent::PLAYBOOK_TITLE,
+                    Some(server_agent::PLAYBOOK_DESCRIPTION),
+                    Some(Icon::Dns),
+                    Trailing::Chevron,
+                    false,
+                    false,
+                    !active && !exploring,
+                )
+                .clicked
+                {
+                    playbook_clicked = true;
+                }
+                section_label(ui, fonts, "Output", false);
+                ui.horizontal(|ui| {
+                    if pair_tab(ui, fonts, "Summary", !show_terminal) {
+                        set_terminal = Some(false);
+                    }
+                    if pair_tab(ui, fonts, "Terminal", show_terminal) {
+                        set_terminal = Some(true);
+                    }
+                });
+                ui.add_space(6.0);
+                if show_terminal {
+                    let frame = egui::Frame::new()
+                        .fill(Color32::BLACK)
+                        .corner_radius(CornerRadius::same(10))
+                        .stroke(Stroke::new(1.0, HAIRLINE))
+                        .inner_margin(Margin::same(8));
+                    frame.show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let text = if lines.is_empty() {
+                            "Output appears here.".to_string()
+                        } else {
+                            lines.join("\n")
+                        };
+                        let color = if lines.is_empty() {
+                            Color32::from_rgb(0x5C, 0x7A, 0x61)
+                        } else {
+                            Color32::from_rgb(0x7C, 0xE3, 0x8B)
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text)
+                                    .font(egui::FontId::monospace(11.0))
+                                    .color(color),
+                            )
+                            .wrap(),
+                        );
+                    });
+                } else {
+                    let frame = egui::Frame::new()
+                        .fill(RAISED.gamma_multiply(0.3))
+                        .corner_radius(CornerRadius::same(10))
+                        .stroke(Stroke::new(1.0, HAIRLINE))
+                        .inner_margin(Margin::same(8));
+                    frame.show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new(match &report {
+                                Some((label, _, _)) => label.as_str(),
+                                None => "Not explored yet",
+                            })
+                            .font(font(fonts, true, 11.0))
+                            .color(TEXT_MUTED),
+                        );
+                        if exploring {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Reading the server, then asking the local model to describe it…",
+                                )
+                                .font(font(fonts, false, 12.0))
+                                .color(TEXT_MUTED),
+                            );
+                        } else if let Some((_, Some(summary), _)) = &report {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(summary)
+                                        .font(font(fonts, false, 12.5))
+                                        .color(TEXT_STRONG),
+                                )
+                                .wrap(),
+                            );
+                        } else if let Some((_, None, Some(error))) = &report {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(error)
+                                        .font(font(fonts, false, 12.0))
+                                        .color(TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(
+                                        "Explore reads the server's hardware, disks and tools without changing anything, and writes a short summary the assistant will remember.",
+                                    )
+                                    .font(font(fonts, false, 12.0))
+                                    .color(TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+                }
+            });
+        if let Some(status) = &status {
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(status)
+                        .font(font(fonts, false, 12.0))
+                        .color(TEXT_MUTED),
+                )
+                .wrap(),
+            );
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let field_width = (ui.available_width() - 74.0).max(80.0);
+            let response = ui.add_sized(
+                egui::vec2(field_width, 40.0),
+                egui::TextEdit::singleline(&mut self.server_composer)
+                    .hint_text("What do you want to build?")
+                    .font(font(fonts, false, 13.5))
+                    .text_color(TEXT_STRONG),
+            );
+            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submit_composer = true;
+            }
+            if ui.add_sized(egui::vec2(64.0, 40.0), egui::Button::new("Send")).clicked()
+                || submit_composer
+            {
+                submit_composer = true;
+            }
+        });
+        if let Some(value) = set_terminal {
+            self.server_job.lock().unwrap().show_terminal = value;
+        }
+        if explore_clicked {
+            match SshTarget::from_fields(&self.server_addr, &self.server_user, &self.server_password) {
+                Some(target) => {
+                    server_agent::start_explore(self.server_job.clone(), target);
+                }
+                None => {
+                    self.server_job.lock().unwrap().status =
+                        Some("Fill in the server address and the username first.".to_string());
+                }
+            }
+        }
+        if playbook_clicked {
+            self.start_server_playbook_flow();
+            return false;
+        }
+        if submit_composer {
+            let sentence = self.server_composer.trim().to_string();
+            if !sentence.is_empty() && !active && !exploring {
+                if !server_agent::playbook_for_intent(&sentence) {
+                    self.server_job.lock().unwrap().status =
+                        Some(server_agent::NO_PLAYBOOK_TEXT.to_string());
+                } else {
+                    self.server_composer.clear();
+                    self.start_server_playbook_flow();
+                    return false;
+                }
+            }
+        }
+        ui.add_space(8.0);
+        modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm
+    }
+
+    fn start_server_playbook_flow(&mut self) {
+        match SshTarget::from_fields(&self.server_addr, &self.server_user, &self.server_password) {
+            Some(target) => {
+                self.server_target = Some(target);
+                self.modal = Some(Modal::ConfirmServerPlaybook);
+            }
+            None => {
+                self.server_job.lock().unwrap().status =
+                    Some("Fill in the server address and the username first.".to_string());
+            }
+        }
+    }
+
+    fn confirm_server_playbook_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) -> bool {
+        let Some(target) = self.server_target.clone() else {
+            self.modal = Some(Modal::ServerAgent);
+            return false;
+        };
+        Self::modal_title(ui, fonts, &format!("Run {}?", server_agent::PLAYBOOK_TITLE), None);
+        padded_paragraph(
+            ui,
+            fonts,
+            &format!(
+                "On {}. These are the exact commands, in order. Nothing else will run.",
+                target.label()
+            ),
+            TEXT_MUTED,
+            0.0,
+        );
+        ui.add_space(8.0);
+        let commands = server_agent::PLAYBOOK_COMMANDS.join("\n\n");
+        egui::Frame::new()
+            .fill(BG)
+            .corner_radius(CornerRadius::same(10))
+            .stroke(Stroke::new(1.0, HAIRLINE))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt("playbook-commands")
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(commands)
+                                    .font(egui::FontId::monospace(11.0))
+                                    .color(TEXT_STRONG),
+                            )
+                            .wrap(),
+                        );
+                    });
+            });
+        ui.add_space(8.0);
+        padded_paragraph(ui, fonts, server_agent::PLAYBOOK_DESCRIPTION, TEXT_MUTED, 0.0);
+        ui.add_space(12.0);
+        match modal_buttons(ui, fonts, "Execute on Server", true, Some("Cancel")) {
+            ModalChoice::Confirm => {
+                server_agent::start_playbook(self.server_job.clone(), target);
+                self.modal = Some(Modal::ServerAgent);
+                false
+            }
+            ModalChoice::Cancel => {
+                self.modal = Some(Modal::ServerAgent);
+                false
+            }
+            ModalChoice::None => false,
+        }
+    }
+
+    fn send_pick_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        fonts: &Fonts,
+        device_id: &str,
+        device_name: &str,
+    ) -> bool {
+        Self::modal_title(
+            ui,
+            fonts,
+            "Send file",
+            Some(&format!("Pick a file to send to {device_name}.")),
+        );
+        let folders = nexus::read_local_folders();
+        let mut chosen: Option<PathBuf> = None;
+        let mut any = false;
+        egui::ScrollArea::vertical()
+            .id_salt("send-pick-scroll")
+            .max_height(400.0)
+            .show(ui, |ui| {
+                for folder in &folders {
+                    if folder.entries.is_empty() {
+                        continue;
+                    }
+                    any = true;
+                    section_label(ui, fonts, &folder.label, false);
+                    for entry in &folder.entries {
+                        let subtitle = format!(
+                            "{} · {}",
+                            folder.label,
+                            nexus::local_file_size(entry.bytes)
+                        );
+                        if row_ui(
+                            ui,
+                            fonts,
+                            &entry.name,
+                            Some(&subtitle),
+                            Some(file_icon_for(&entry.name)),
+                            Trailing::Chevron,
+                            false,
+                            false,
+                            true,
+                        )
+                        .clicked
+                        {
+                            chosen = Some(entry.path.clone());
+                        }
+                    }
+                }
+                if !any {
+                    padded_paragraph(
+                        ui,
+                        fonts,
+                        "No files in Documents, Downloads or Received yet.",
+                        TEXT_MUTED,
+                        0.0,
+                    );
+                }
+            });
+        if let Some(path) = chosen {
+            match nexus::peer_transfer_target(device_id) {
+                Some(target) => match self.file_svc.start_send(path, target) {
+                    Ok(()) => {
+                        self.modal = Some(Modal::Transfer);
+                        return false;
+                    }
+                    Err(error) => {
+                        self.modal = Some(Modal::Notice {
+                            title: "Send file".to_string(),
+                            body: error,
+                        });
+                        return false;
+                    }
+                },
+                None => {
+                    self.modal = Some(Modal::Notice {
+                        title: "Send file".to_string(),
+                        body: format!("{device_name} is not paired over the mesh yet."),
+                    });
+                    return false;
+                }
+            }
+        }
+        ui.add_space(10.0);
+        modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm
+    }
+
+    fn transfer_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) -> bool {
+        let snapshot = self.file_svc.transfer_snapshot();
+        Self::modal_title(
+            ui,
+            fonts,
+            &format!("Sending {}", snapshot.file_name),
+            Some(&format!("To {}", snapshot.device_name)),
+        );
+        ui.add(egui::ProgressBar::new(snapshot.progress).show_percentage());
+        ui.add_space(6.0);
+        padded_paragraph(
+            ui,
+            fonts,
+            &format!(
+                "{} of {} ({:.0}%)",
+                nexus::local_file_size(snapshot.sent),
+                nexus::local_file_size(snapshot.total),
+                snapshot.progress * 100.0
+            ),
+            TEXT_MUTED,
+            0.0,
+        );
+        ui.add_space(12.0);
+        if modal_buttons(ui, fonts, "Cancel", false, None) == ModalChoice::Confirm {
+            self.file_svc.cancel_send();
+        }
+        false
+    }
+
+    /// Clipboard paste pill, shown over every tab when a peer pushes text.
+    pub fn show_clipboard_overlay(&mut self, ctx: &egui::Context, fonts: &Fonts) {
+        let Some(pending) = self.mesh.pending_clipboard() else {
+            return;
+        };
+        if pending.auto_accepted {
+            return;
+        }
+        let mut accept = false;
+        let mut dismiss = false;
+        let preview = truncate_chars(&pending.text.replace('\n', " "), 72);
+        egui::Area::new(egui::Id::new("nexus-clipboard-banner"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_TOP, [0.0, 86.0])
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .corner_radius(CornerRadius::same(14))
+                    .stroke(Stroke::new(1.0, HAIRLINE))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_max_width(460.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Clipboard from {}",
+                                pending.from_name
+                            ))
+                            .font(font(fonts, true, 13.0))
+                            .color(TEXT_STRONG),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(preview)
+                                    .font(font(fonts, false, 12.5))
+                                    .color(TEXT_MUTED),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Accept").clicked() {
+                                accept = true;
+                            }
+                            if ui.button("Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+            });
+        if accept {
+            if self.mesh.accept_pending_clipboard() {
+                self.toast("Clipboard accepted.");
+            } else {
+                self.toast("Could not write the clipboard.");
+            }
+        }
+        if dismiss {
+            self.mesh.dismiss_pending_clipboard();
         }
     }
 
@@ -1280,6 +3071,17 @@ impl Screens {
         };
         let mut replaced = false;
         let mut closed = false;
+        let modal_width = match &modal {
+            Modal::Automations
+            | Modal::NewAutomation
+            | Modal::ServerAgent
+            | Modal::ConfirmServerPlaybook
+            | Modal::Permissions
+            | Modal::PeerRequests
+            | Modal::Connections => 500.0,
+            Modal::SendPick { .. } | Modal::Transfer => 460.0,
+            _ => 400.0,
+        };
         let frame = egui::Frame::new()
             .fill(SURFACE)
             .corner_radius(CornerRadius::same(20))
@@ -1289,7 +3091,7 @@ impl Screens {
             .frame(frame)
             .backdrop_color(Color32::from_black_alpha(120))
             .show(ctx, |ui| {
-                ui.set_width(400.0);
+                ui.set_width(modal_width);
                 match &modal {
                     Modal::Pair => {
                         if self.pair_modal_ui(ui, fonts) {
@@ -1511,6 +3313,79 @@ impl Screens {
                             closed = true;
                         }
                     }
+                    Modal::Customization => {
+                        if self.customization_ui(ui, fonts) {
+                            closed = true;
+                        }
+                    }
+                    Modal::IconPicker => {
+                        if self.icon_picker_ui(ui, fonts) {
+                            closed = true;
+                        }
+                    }
+                    Modal::Privacy => {
+                        if self.privacy_ui(ui, fonts) {
+                            closed = true;
+                        }
+                    }
+                    Modal::Connections => {
+                        if self.connections_ui(ui, fonts) {
+                            closed = true;
+                        }
+                    }
+                    Modal::PeerRequests => {
+                        if self.peer_requests_ui(ui, fonts) {
+                            closed = true;
+                        }
+                    }
+                    Modal::Permissions => {
+                        if self.permissions_ui(ui, fonts) {
+                            closed = true;
+                        }
+                    }
+                    Modal::Automations => {
+                        if self.automations_ui(ui, fonts) {
+                            closed = true;
+                        }
+                    }
+                    Modal::NewAutomation => {
+                        if self.new_automation_ui(ui, fonts) {
+                            closed = true;
+                        }
+                    }
+                    Modal::ConfirmDeleteAgent { name } => {
+                        if self.confirm_delete_agent_ui(ui, fonts, name) {
+                            closed = true;
+                        }
+                    }
+                    Modal::ConfirmHaltAll => {
+                        if self.confirm_halt_ui(ui, fonts) {
+                            closed = true;
+                        }
+                    }
+                    Modal::ServerAgent => {
+                        if self.server_agent_ui(ui, fonts) {
+                            closed = true;
+                        }
+                    }
+                    Modal::ConfirmServerPlaybook => {
+                        if self.confirm_server_playbook_ui(ui, fonts) {
+                            closed = true;
+                        }
+                    }
+                    Modal::SendPick {
+                        device_id,
+                        device_name,
+                    } => {
+                        if self.send_pick_ui(ui, fonts, device_id, device_name) {
+                            closed = true;
+                        }
+                    }
+                    Modal::Transfer => {
+                        if self.transfer_ui(ui, fonts) {
+                            closed = true;
+                        }
+                    }
                 }
             });
         let is_pair = matches!(modal, Modal::Pair);
@@ -1519,7 +3394,7 @@ impl Screens {
                 self.close_pair_state();
             }
             self.modal = None;
-        } else if replaced {
+        } else if replaced || self.modal.is_some() {
             // A new modal was set inside the closure; keep it.
         } else if closed {
             if is_pair {
@@ -2640,11 +4515,18 @@ fn device_card(
                     Pos2::new(row_rect.left() + index as f32 * (button_w + gap), row_rect.top()),
                     egui::vec2(button_w, 44.0),
                 );
-                let enabled = online;
+                let can_link = device.in_mesh || device.from_mesh_only || !device.addresses.is_empty();
+                let enabled = if index <= 1 { can_link } else { false };
                 let id = ui.id().with(("device-action", device.id.as_str(), index));
                 let response = ui
                     .interact(rect, id, Sense::click())
-                    .on_hover_text(if enabled { "" } else { "Not available in this Rust build yet." });
+                    .on_hover_text(if enabled {
+                        ""
+                    } else if index <= 1 {
+                        "Pair this device first."
+                    } else {
+                        "Not available in this Rust build yet."
+                    });
                 painter.rect_filled(
                     rect,
                     CornerRadius::same(12),
@@ -3013,6 +4895,317 @@ fn theme_picker_row(ui: &mut egui::Ui, fonts: &Fonts, theme: &ThemeSpec, selecte
         );
     }
     response.clicked()
+}
+
+fn mode_label(mode: &str) -> &'static str {
+    match mode {
+        "light" => "Light",
+        "dark" => "Dark",
+        _ => "Auto",
+    }
+}
+
+fn policy_text(policy: &str) -> (&'static str, &'static str) {
+    match policy {
+        "auto" => (
+            "Auto-approve",
+            "Runs without asking when the other device is paired and the request is verified.",
+        ),
+        "deny" => ("Never", "Refused, and the other device is told why."),
+        _ => (
+            "Ask first",
+            "Shows the request on this screen and waits for you.",
+        ),
+    }
+}
+
+fn string_set(value: Option<&serde_json::Value>) -> Vec<String> {
+    value
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn permission_label(permission: &str, platform: &str) -> &'static str {
+    let phone = platform == "android" || platform == "ios";
+    let desktop = platform == "linux" || platform == "windows" || platform == "macos";
+    match permission {
+        "controlActions" if phone => "Control phone actions",
+        "controlActions" if desktop => "Control the PC",
+        "controlActions" => "Control this device",
+        "readScreen" => "Read the screen",
+        "readFiles" => "Read files",
+        "answerHere" => "Let Nexus answer here",
+        "shareAiModel" => "Share this device's AI model",
+        "syncChats" => "Sync chats",
+        "runSplitModels" => "Help run split AI models",
+        _ => "Permission",
+    }
+}
+
+fn permission_description(permission: &str, platform: &str) -> &'static str {
+    let phone = platform == "android" || platform == "ios";
+    let desktop = platform == "linux" || platform == "windows" || platform == "macos";
+    match permission {
+        "controlActions" if phone => {
+            "Open apps, use the flashlight, set timers and alarms, make calls, play music, and change volume or brightness."
+        }
+        "controlActions" if desktop => {
+            "Open apps, play or pause media, change the volume, lock the screen, and take screenshots."
+        }
+        "controlActions" => {
+            "Run actions like opening apps, setting timers, and changing device settings."
+        }
+        "readScreen" => "Take screenshots and read what is on this device’s screen.",
+        "readFiles" => "Browse, fetch, and manage files in this device’s shared folders.",
+        "answerHere" => {
+            "Let this device’s Nexus answer questions from a paired device, like searches, weather, notes and look-ups."
+        }
+        "shareAiModel" => {
+            "Let paired devices send questions to this device’s AI model and get the answer back."
+        }
+        "syncChats" => {
+            "See and update your normal chats on this device. Chats marked “Keep this chat on this device only” and incognito chats are never shared."
+        }
+        "runSplitModels" => {
+            "Let a paired device use this device as the last stage of a split model in the Model split lab. Normal chat never uses it."
+        }
+        _ => "",
+    }
+}
+
+fn status_label(status: &str) -> &'static str {
+    match status {
+        "running" => "Running",
+        "paused" => "Paused",
+        _ => "Stopped",
+    }
+}
+
+fn approval_label(policy: &str) -> &'static str {
+    APPROVAL_POLICIES
+        .iter()
+        .find(|(name, _)| *name == policy)
+        .map(|(_, label)| *label)
+        .unwrap_or("ask me before every change")
+}
+
+fn when_line(last: Option<&str>) -> String {
+    let Some(raw) = last.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "it has not run yet".to_string();
+    };
+    let Ok(at) = chrono::DateTime::parse_from_rfc3339(raw) else {
+        return "it has not run yet".to_string();
+    };
+    let local = at.with_timezone(&chrono::Local);
+    let ago = chrono::Local::now().signed_duration_since(local);
+    let minutes = ago.num_minutes();
+    if minutes < 1 {
+        "just now".to_string()
+    } else if minutes < 60 {
+        format!("{minutes} min ago")
+    } else if ago.num_hours() < 24 {
+        format!("{} h ago", ago.num_hours())
+    } else {
+        format!("on {}/{}/{}", local.day(), local.month(), local.year())
+    }
+}
+
+fn parse_hhmm(text: &str) -> Option<(u32, u32)> {
+    let (h, m) = text.trim().split_once(':')?;
+    if h.is_empty() || h.len() > 2 || m.len() != 2 {
+        return None;
+    }
+    let hour: u32 = h.parse().ok()?;
+    let minute: u32 = m.parse().ok()?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some((hour, minute))
+}
+
+fn schedule_valid(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_lowercase().replace('\u{2013}', "-");
+    let core = if let Some(rest) = lower.strip_suffix(" on weekdays") {
+        rest.trim()
+    } else if let Some(rest) = lower.strip_suffix(" on weekends") {
+        rest.trim()
+    } else {
+        lower.as_str()
+    };
+    let Some((start, end)) = core.split_once('-') else {
+        return false;
+    };
+    let (Some((sh, sm)), Some((eh, em))) = (parse_hhmm(start), parse_hhmm(end)) else {
+        return false;
+    };
+    (eh, em) > (sh, sm)
+}
+
+fn parse_gate(raw: &str) -> Option<Gate> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let promote = value.get("promote")?.as_bool()?;
+    let reason = value
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let split_total_ms = value
+        .get("splitTotalMs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let pc_only_ms = value.get("pcOnlyMs").and_then(|v| v.as_u64());
+    let failure_rate = value
+        .get("failureRate")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    Some(Gate {
+        promote,
+        reason,
+        split_total_ms,
+        pc_only_ms,
+        failure_rate,
+    })
+}
+
+fn agents_path() -> PathBuf {
+    nexus::agents_path()
+}
+
+fn load_agents() -> Vec<AgentDef> {
+    let Ok(raw) = fs::read_to_string(agents_path()) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    value
+        .get("agents")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| AgentDef {
+                    name: item
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    goal: item
+                        .get("goal")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    tools: item
+                        .get("tools")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|t| t.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    schedule: item
+                        .get("schedule")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    approval: item
+                        .get("approval")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("askEveryChange")
+                        .to_string(),
+                    status: item
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("stopped")
+                        .to_string(),
+                    last_run_at: item
+                        .get("lastRunAt")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    last_result: item
+                        .get("lastResult")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn save_agents(agents: &[AgentDef]) -> Result<(), String> {
+    let existing = fs::read_to_string(agents_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    let version = existing
+        .as_ref()
+        .and_then(|v| v.get("version"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1);
+    let opt_in = existing
+        .as_ref()
+        .and_then(|v| v.get("usageOptIn"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let usage = existing
+        .as_ref()
+        .and_then(|v| v.get("usage"))
+        .filter(|v| v.is_array())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!([]));
+    let items: Vec<serde_json::Value> = agents
+        .iter()
+        .map(|agent| {
+            serde_json::json!({
+                "name": agent.name,
+                "goal": agent.goal,
+                "tools": agent.tools,
+                "schedule": agent.schedule,
+                "approval": agent.approval,
+                "status": agent.status,
+                "lastRunAt": agent.last_run_at,
+                "lastResult": agent.last_result,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "version": version,
+        "usageOptIn": opt_in,
+        "usage": usage,
+        "agents": items,
+    });
+    let path = agents_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    fs::write(path, format!("{text}\n")).map_err(|e| e.to_string())
+}
+
+fn file_icon_for(name: &str) -> Icon {
+    let lower = name.to_lowercase();
+    if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        Icon::Image
+    } else if lower.ends_with(".pdf") || lower.ends_with(".txt") || lower.ends_with(".md") {
+        Icon::Doc
+    } else if lower.ends_with(".zip") || lower.ends_with(".tar") || lower.ends_with(".gz") {
+        Icon::Archive
+    } else if lower.ends_with(".mp3") || lower.ends_with(".wav") || lower.ends_with(".ogg") {
+        Icon::Audio
+    } else if lower.ends_with(".mp4") || lower.ends_with(".mov") || lower.ends_with(".mkv") {
+        Icon::Video
+    } else {
+        Icon::File
+    }
 }
 
 fn gallery_model_row(ui: &mut egui::Ui, fonts: &Fonts, model: &str, current: bool) -> bool {

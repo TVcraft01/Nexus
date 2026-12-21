@@ -18,8 +18,9 @@ Screens:
   Advanced (file manager), Connections, Devices, Chat sync, Automations,
   Server Agent, This PC (Pair Phone), AI (Ollama models, Model gallery),
   Model split lab, System prompt and About.
-- **Model split lab**: enable switch, paired-device picker, reference run and
-  Llama 3.2 1B sections.
+- **Model split lab**: enable switch, paired-device picker, reference split run
+  through `nexus-core bridge`, saved gate result, and the 771 MB Llama 3.2 1B
+  download with size, SHA-256 and GGUF check.
 
 Local wiring, same sources as the Flutter PC app:
 
@@ -42,6 +43,17 @@ Local wiring, same sources as the Flutter PC app:
   QR payload and 5-minute pairing code, inbound `pair-request` acceptance and
   outbound pair-by-code. Pairing secrets stay in `state.json` and memory and
   are never logged.
+- runs the same HTTP file service as the Flutter app on TCP 51820, then 51821
+  (or a free port): `/nexus/hello` and `/nexus/file` with the
+  `nexus/transfer/v1` HMAC token. Send file and Check connection use it for
+  real; a cancelled or broken upload removes its `.part` file.
+- shares the clipboard over the mesh when Clipboard sync is on: pending text
+  shows a banner with Accept and Dismiss, and OTP codes or links are accepted
+  automatically. No pairing secret is logged.
+- Customization, Privacy, Connections, Peer requests, Permissions, Automations,
+  Server Agent, Theme, Model gallery and About dialogs read and write the same
+  files as Flutter; Server Agent runs real `ssh` and cleans its temporary key
+  directory.
 
 ## Build and run
 
@@ -118,11 +130,18 @@ of 6.61 ms per frame.
   address and port filled in. This needs another Nexus device on the network
   to see a successful online peer or pair; a phone or real LAN peer was not
   available here.
-- Send file, Check connection, Remote control (file transfer on 51821 and the
-  control channel), Send clipboard, Connections, Peer requests, Permissions,
-  Automations, Server Agent, Check for Updates and split lab runs show an
-  honest notice; iroh and the file-transfer service are not in this build.
-  The split lab states that the direct iroh link is unavailable.
+- Real without another device: Send file, Check connection, Send clipboard,
+  Customization, Privacy, Connections, Peer requests, Permissions,
+  Automations (save, start, pause, halt, resume, delete), Server Agent (`ssh`
+  explore and playbook execute, which need a reachable server), and the split
+  lab reference run plus Llama download. File send, clipboard receive and mesh
+  presence were checked between two instances of this app on one PC, with
+  synthetic test data.
+- Still not in this Rust build: Remote control (needs the mesh control
+  channel), browsing another device's folders, Run now for automations (the
+  Flutter runner runs the local model and tools), Check for Updates, themes
+  other than Dusk, and the direct iroh link for a phone split. Phone-only
+  permission prompts are not shown here.
 - Unpair edits the local pairing records (`shared_preferences.json` and
   `state.json`); deleting and opening a local file use the filesystem and
   `xdg-open`. Sort with AI groups by file type (no model call).
