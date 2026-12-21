@@ -1,0 +1,18 @@
+[package]
+name = "nexus_rust_ui"
+version = "0.1.0"
+edition = "2021"
+description = "Benchmark chat screen for Nexus PC in native Rust (egui/eframe)"
+license = "LicenseRef-Nexus-Proprietary"
+publish = false
+
+[[bin]]
+name = "nexus-rust-ui"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11", "wayland", "default_fonts", "clipboard"] }
+serde_json = "1"
+
+[profile.release]
+strip = true
