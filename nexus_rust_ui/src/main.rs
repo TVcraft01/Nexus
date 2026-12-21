@@ -8,6 +8,7 @@
 //! Run `nexus-rust-ui` normally, or `nexus-rust-ui --bench` for the scripted
 //! scroll measurement that prints one `NEXUS_BENCH_JSON` line and exits.
 
+mod agent_runner;
 mod app;
 mod file_service;
 mod icons;
@@ -17,6 +18,7 @@ mod screens;
 mod server_agent;
 mod splitlab;
 mod theme;
+mod updater;
 
 use eframe::egui;
 

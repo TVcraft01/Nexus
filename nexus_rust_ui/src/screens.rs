@@ -16,9 +16,11 @@ use std::time::{Duration, Instant};
 use chrono::Datelike;
 use eframe::egui::{self, Align2, Color32, CornerRadius, Layout, Margin, Pos2, Rect, Sense, Stroke};
 
+use crate::agent_runner;
 use crate::file_service::FileService;
 use crate::icons::{draw_icon, Icon};
-use crate::mesh::{self, MeshService, NearbyDevice};
+use crate::mesh::{self, MeshService, NearbyDevice, PendingPermissionRequest, RemoteEntry};
+use crate::updater;
 use crate::nexus::{self, Device, LocalFileEntry, LocalFolder, MeshPeer};
 use crate::server_agent::{self, ServerJob, SshTarget};
 use crate::splitlab::{self, DownloadJob, Gate, RefJob, RefRun};
@@ -237,6 +239,34 @@ enum Modal {
         device_name: String,
     },
     Transfer,
+    RemoteFiles,
+    UpdateAvailable {
+        info: updater::UpdateInfo,
+    },
+}
+
+struct UpdateJob {
+    active: bool,
+    result: Option<Result<Option<updater::UpdateInfo>, String>>,
+}
+
+struct AgentJob {
+    active: Option<String>,
+    result: Option<(String, bool, String)>,
+}
+
+struct RemoteListJob {
+    active: bool,
+    result: Option<Result<Vec<RemoteEntry>, String>>,
+}
+
+struct RemoteTransferJob {
+    active: bool,
+    file_name: String,
+    save_path: Option<PathBuf>,
+    received: u64,
+    total: u64,
+    result: Option<Result<PathBuf, String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -259,42 +289,6 @@ enum Trailing<'a> {
     Text(&'a str),
     Meta(&'a str),
 }
-
-struct ThemeSpec {
-    name: &'static str,
-    background: Color32,
-    surface: Color32,
-    primary: Color32,
-    accent: Color32,
-    text: Color32,
-}
-
-const BUILT_IN_THEMES: [ThemeSpec; 3] = [
-    ThemeSpec {
-        name: "Dusk",
-        background: BG,
-        surface: SURFACE,
-        primary: ACCENT,
-        accent: HIGHLIGHT,
-        text: TEXT_STRONG,
-    },
-    ThemeSpec {
-        name: "Cyan",
-        background: Color32::from_rgb(0x0B, 0x0F, 0x14),
-        surface: Color32::from_rgb(0x12, 0x18, 0x21),
-        primary: Color32::from_rgb(0x0A, 0x84, 0xFF),
-        accent: Color32::from_rgb(0x22, 0xD3, 0xEE),
-        text: Color32::from_rgb(0xE8, 0xEC, 0xF2),
-    },
-    ThemeSpec {
-        name: "Daylight",
-        background: Color32::from_rgb(0xFA, 0xFA, 0xF8),
-        surface: Color32::WHITE,
-        primary: Color32::from_rgb(0x77, 0x3D, 0xDC),
-        accent: Color32::from_rgb(0xB8, 0x2E, 0x7A),
-        text: Color32::from_rgb(0x1A, 0x1A, 0x1A),
-    },
-];
 
 pub struct Screens {
     pub tab: Tab,
@@ -339,6 +333,16 @@ pub struct Screens {
     server_composer: String,
     server_job: Arc<Mutex<ServerJob>>,
     server_target: Option<SshTarget>,
+    update_job: Arc<Mutex<UpdateJob>>,
+    agent_job: Arc<Mutex<AgentJob>>,
+    permissions_synced: bool,
+    remote_peer: String,
+    remote_name: String,
+    remote_path: String,
+    remote_list: Arc<Mutex<RemoteListJob>>,
+    remote_transfer: Arc<Mutex<RemoteTransferJob>>,
+    remote_last_saved: Option<(String, PathBuf)>,
+    remote_home_abs: Option<String>,
 }
 
 impl Screens {
@@ -407,6 +411,32 @@ impl Screens {
             server_composer: String::new(),
             server_job: ServerJob::new(),
             server_target: None,
+            update_job: Arc::new(Mutex::new(UpdateJob {
+                active: false,
+                result: None,
+            })),
+            agent_job: Arc::new(Mutex::new(AgentJob {
+                active: None,
+                result: None,
+            })),
+            permissions_synced: false,
+            remote_peer: String::new(),
+            remote_name: String::new(),
+            remote_path: String::new(),
+            remote_list: Arc::new(Mutex::new(RemoteListJob {
+                active: false,
+                result: None,
+            })),
+            remote_transfer: Arc::new(Mutex::new(RemoteTransferJob {
+                active: false,
+                file_name: String::new(),
+                save_path: None,
+                received: 0,
+                total: 0,
+                result: None,
+            })),
+            remote_last_saved: None,
+            remote_home_abs: None,
         }
     }
 
@@ -440,7 +470,74 @@ impl Screens {
         self.folders = Some(nexus::read_local_folders());
         self.ai_groups = None;
     }
+
+    fn my_platform(&self) -> String {
+        self.devices
+            .iter()
+            .find(|d| d.is_this_device)
+            .map(|d| d.platform.clone())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "linux".to_string())
+    }
     pub fn poll_mesh(&mut self, ctx: &egui::Context) {
+        let update_done = {
+            let mut job = self.update_job.lock().unwrap();
+            if !job.active && job.result.is_some() {
+                job.result.take()
+            } else {
+                None
+            }
+        };
+        if let Some(result) = update_done {
+            match result {
+                Ok(Some(info)) => self.modal = Some(Modal::UpdateAvailable { info }),
+                Ok(None) => self.toast("Nexus is up to date!"),
+                Err(failure) => self.toast(format!("Could not check for updates — {failure}")),
+            }
+        }
+        let agent_done = {
+            let mut job = self.agent_job.lock().unwrap();
+            if job.result.is_some() {
+                let result = job.result.take();
+                job.active = None;
+                result
+            } else {
+                None
+            }
+        };
+        if let Some((name, _ok, said)) = agent_done {
+            if let Some(agent) = self.agents.iter_mut().find(|a| a.name == name) {
+                let now = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
+                agent.last_run_at = Some(now);
+                agent.last_result = said.clone();
+            }
+            let saved = save_agents(&self.agents);
+            match saved {
+                Ok(()) => self.toast(format!("{name} — {said}")),
+                Err(error) => self.toast(format!("{name} — {said} (not saved: {error})")),
+            }
+        }
+        let transfer_done = {
+            let mut job = self.remote_transfer.lock().unwrap();
+            if !job.active && job.result.is_some() {
+                let result = job.result.take();
+                let name = job.file_name.clone();
+                Some((name, result.unwrap_or(Err("unknown error".to_string()))))
+            } else {
+                None
+            }
+        };
+        if let Some((name, result)) = transfer_done {
+            match result {
+                Ok(path) => {
+                    self.remote_last_saved = Some((name.clone(), path.clone()));
+                    self.toast(format!("Saved {name} to {}", path.display()));
+                }
+                Err(error) => {
+                    self.toast(format!("Could not download {name}: {error}"));
+                }
+            }
+        }
         if self.pair_waiting && !self.mesh.pairing_in_flight() {
             if let Some(result) = self.mesh.take_pair_result() {
                 self.pair_waiting = false;
@@ -566,12 +663,19 @@ impl Screens {
             let job = self.server_job.lock().unwrap();
             job.active || job.exploring
         };
+        let update_busy = self.update_job.lock().unwrap().active;
+        let agent_busy = self.agent_job.lock().unwrap().active.is_some();
+        let remote_busy = self.remote_list.lock().unwrap().active
+            || self.remote_transfer.lock().unwrap().active;
         if self.pair_waiting
             || discovering
             || transfer_busy
             || split_busy
             || download_busy
             || server_busy
+            || update_busy
+            || agent_busy
+            || remote_busy
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else {
@@ -658,7 +762,7 @@ impl Screens {
         let ctx = ui.ctx().clone();
         self.poll_mesh(&ctx);
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG))
+            .frame(egui::Frame::new().fill(p_bg()))
             .show(ui, |ui| match self.tab {
                 Tab::Files => self.files_ui(ui, fonts),
                 Tab::Devices => self.devices_ui(ui, fonts),
@@ -673,6 +777,264 @@ impl Screens {
     // -----------------------------------------------------------------------
     // Files
     // -----------------------------------------------------------------------
+
+    fn open_remote_files(&mut self, peer_id: &str, peer_name: &str) {
+        self.remote_peer = peer_id.to_string();
+        self.remote_name = peer_name.to_string();
+        self.remote_path.clear();
+        self.remote_last_saved = None;
+        self.remote_home_abs = None;
+        {
+            let mut job = self.remote_transfer.lock().unwrap();
+            *job = RemoteTransferJob {
+                active: false,
+                file_name: String::new(),
+                save_path: None,
+                received: 0,
+                total: 0,
+                result: None,
+            };
+        }
+        self.start_remote_list();
+        self.modal = Some(Modal::RemoteFiles);
+    }
+
+    fn start_remote_list(&mut self) {
+        let peer = self.remote_peer.clone();
+        let path = self.remote_path.clone();
+        {
+            let mut job = self.remote_list.lock().unwrap();
+            *job = RemoteListJob {
+                active: true,
+                result: None,
+            };
+        }
+        let job = self.remote_list.clone();
+        let mesh = self.mesh.clone();
+        std::thread::spawn(move || {
+            let result = mesh.list_remote_files(&peer, &path);
+            let mut guard = job.lock().unwrap();
+            guard.active = false;
+            guard.result = Some(result);
+        });
+    }
+
+    fn start_remote_download(&mut self, entry: &RemoteEntry) {
+        if entry.dir || entry.name.trim().is_empty() {
+            return;
+        }
+        let save_path = remote_download_path(&entry.name);
+        if let Some(parent) = save_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        {
+            let mut job = self.remote_transfer.lock().unwrap();
+            *job = RemoteTransferJob {
+                active: true,
+                file_name: entry.name.clone(),
+                save_path: Some(save_path.clone()),
+                received: 0,
+                total: entry.size,
+                result: None,
+            };
+        }
+        let peer = self.remote_peer.clone();
+        let remote_path = entry.path.clone();
+        let name = entry.name.clone();
+        let mesh = self.mesh.clone();
+        let job = self.remote_transfer.clone();
+        std::thread::spawn(move || {
+            let progress_job = job.clone();
+            let progress_name = name.clone();
+            let result = mesh.pull_remote_file(&peer, &remote_path, &save_path, move |received, total| {
+                let mut guard = progress_job.lock().unwrap();
+                if guard.file_name == progress_name {
+                    guard.received = received;
+                    if total > 0 {
+                        guard.total = total;
+                    }
+                }
+            });
+            let mut guard = job.lock().unwrap();
+            if guard.file_name == name {
+                guard.active = false;
+                guard.result = Some(result.map(|_| save_path.clone()));
+            }
+        });
+    }
+
+    fn remote_files_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) -> bool {
+        Self::modal_title(ui, fonts, "Browse devices", None);
+        let (list_active, list_result) = {
+            let job = self.remote_list.lock().unwrap();
+            (job.active, job.result.clone())
+        };
+        if self.remote_path.is_empty() && self.remote_home_abs.is_none() {
+            if let Some(Ok(entries)) = &list_result {
+                if let Some(first) = entries.iter().find(|entry| !entry.path.is_empty()) {
+                    self.remote_home_abs = PathBuf::from(&first.path)
+                        .parent()
+                        .map(|parent| parent.to_string_lossy().to_string());
+                }
+            }
+        }
+        let home_abs = self.remote_home_abs.clone().unwrap_or_default();
+        let at_home = self.remote_path.is_empty()
+            || (!home_abs.is_empty() && self.remote_path == home_abs);
+        let crumb = if at_home {
+            format!("{} · Home", self.remote_name)
+        } else {
+            format!("{} · {}", self.remote_name, self.remote_path)
+        };
+        padded_paragraph(ui, fonts, &crumb, p_text_muted(), 2.0);
+        ui.add_space(6.0);
+        let mut navigate: Option<String> = None;
+        let mut download: Option<RemoteEntry> = None;
+        let mut retry = false;
+        let mut open_path: Option<PathBuf> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("remote-files-scroll")
+            .max_height(320.0)
+            .min_scrolled_height(320.0)
+            .show(ui, |ui| {
+                if !at_home {
+                    if outlined_button(ui, fonts, "Up one folder", Some(Icon::ArrowBack), true) {
+                        let parent = PathBuf::from(&self.remote_path)
+                            .parent()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let target = if parent == "/" || (!home_abs.is_empty() && parent == home_abs) {
+                            if home_abs.is_empty() { String::new() } else { home_abs.clone() }
+                        } else {
+                            parent
+                        };
+                        navigate = Some(target);
+                    }
+                    ui.add_space(4.0);
+                }
+                if list_active {
+                    ui.add(egui::ProgressBar::new(0.35).animate(true).show_percentage());
+                    padded_paragraph(ui, fonts, "Reading the folder…", p_text_muted(), 4.0);
+                } else {
+                    match list_result {
+                        Some(Ok(entries)) => {
+                            if entries.is_empty() {
+                                padded_paragraph(ui, fonts, "This folder is empty.", p_text_muted(), 6.0);
+                            }
+                            for entry in entries {
+                                let subtitle = if entry.dir {
+                                    "Folder".to_string()
+                                } else if entry.size > 0 {
+                                    format!(
+                                        "{} · {}",
+                                        nexus::local_file_size(entry.size),
+                                        entry.modified.get(0..10).unwrap_or("")
+                                    )
+                                } else {
+                                    "File".to_string()
+                                };
+                                let clicked = row_ui(
+                                    ui,
+                                    fonts,
+                                    &entry.name,
+                                    Some(&subtitle),
+                                    Some(if entry.dir { Icon::Folder } else { file_icon_for(&entry.name) }),
+                                    if entry.dir { Trailing::Chevron } else { Trailing::Text("Save") },
+                                    false,
+                                    false,
+                                    true,
+                                )
+                                .clicked;
+                                if clicked {
+                                    if entry.dir {
+                                        navigate = Some(entry.path.clone());
+                                    } else {
+                                        download = Some(entry.clone());
+                                    }
+                                }
+                            }
+                        }
+                        Some(Err(error)) => {
+                            padded_paragraph(ui, fonts, &error, p_danger(), 6.0);
+                            if outlined_button(ui, fonts, "Try again", Some(Icon::Refresh), true) {
+                                retry = true;
+                            }
+                        }
+                        None => {
+                            padded_paragraph(ui, fonts, "Reading the folder…", p_text_muted(), 4.0);
+                        }
+                    }
+                }
+            });
+        let transfer = {
+            let job = self.remote_transfer.lock().unwrap();
+            (
+                job.active,
+                job.file_name.clone(),
+                job.received,
+                job.total,
+            )
+        };
+        if transfer.0 {
+            ui.add_space(8.0);
+            let ratio = if transfer.3 > 0 {
+                (transfer.2 as f32 / transfer.3 as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            ui.add(egui::ProgressBar::new(ratio).show_percentage());
+            let line = if transfer.3 > 0 {
+                format!(
+                    "Downloading {} — {} of {} ({:.0}%)",
+                    transfer.1,
+                    nexus::local_file_size(transfer.2),
+                    nexus::local_file_size(transfer.3),
+                    ratio * 100.0
+                )
+            } else {
+                format!(
+                    "Downloading {} — {}",
+                    transfer.1,
+                    nexus::local_file_size(transfer.2)
+                )
+            };
+            padded_paragraph(ui, fonts, &line, p_text_muted(), 4.0);
+        }
+        if let Some((name, path)) = self.remote_last_saved.clone() {
+            ui.add_space(4.0);
+            padded_paragraph(
+                ui,
+                fonts,
+                &format!("Saved {name} to {}", path.display()),
+                p_text_muted(),
+                2.0,
+            );
+            if compact_button(ui, fonts, &format!("Open {name}"), false, 220.0, true) {
+                open_path = Some(path);
+            }
+        }
+        ui.add_space(8.0);
+        let close = modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm;
+        if let Some(path) = navigate {
+            self.remote_path = path;
+            self.remote_last_saved = None;
+            self.start_remote_list();
+            return false;
+        }
+        if retry {
+            self.start_remote_list();
+            return false;
+        }
+        if let Some(entry) = download {
+            self.start_remote_download(&entry);
+            return false;
+        }
+        if let Some(path) = open_path {
+            open_local_file(&path, self);
+            return false;
+        }
+        close
+    }
 
     fn files_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) {
         if self.folders.is_none() {
@@ -692,7 +1054,7 @@ impl Screens {
         }
         tab_body(ui, "nexus-files-scroll", |ui| {
             section_label(ui, fonts, "Paired devices", true);
-            let mut browse_notice = false;
+            let mut browse_device: Option<(String, String)> = None;
             let connected: Vec<Device> = self
                 .devices
                 .iter()
@@ -702,7 +1064,7 @@ impl Screens {
             for device in &connected {
                 let online = device.is_this_device || device.online;
                 if files_device_row(ui, fonts, device, online) && !device.is_this_device {
-                    browse_notice = true;
+                    browse_device = Some((device.id.clone(), device.name.clone()));
                 }
             }
             if connected.iter().all(|d| d.is_this_device) {
@@ -710,15 +1072,12 @@ impl Screens {
                     ui,
                     fonts,
                     "No other device is paired yet. Pair one in Devices to browse it here.",
-                    TEXT_MUTED,
+                    p_text_muted(),
                     4.0,
                 );
             }
-            if browse_notice {
-                self.notice(
-                    "Paired device",
-                    "Browsing another device's folders needs the file-transfer service, which is not in this Rust build yet.".to_string(),
-                );
+            if let Some((peer_id, peer_name)) = browse_device {
+                self.open_remote_files(&peer_id, &peer_name);
             }
 
             // Local Files heading with the sort button on its right.
@@ -770,13 +1129,13 @@ impl Screens {
                     };
                     folder_header(ui, fonts, &folder.label, Some(&count));
                     if let Some(error) = &folder.error {
-                        padded_paragraph(ui, fonts, error, TEXT_MUTED, 4.0);
+                        padded_paragraph(ui, fonts, error, p_text_muted(), 4.0);
                     } else if folder.entries.is_empty() {
                         padded_paragraph(
                             ui,
                             fonts,
                             &format!("Nothing in {} yet.", folder.label),
-                            TEXT_MUTED,
+                            p_text_muted(),
                             2.0,
                         );
                     } else {
@@ -798,7 +1157,7 @@ impl Screens {
                 ui,
                 fonts,
                 "These folders stay on this device. Nothing is uploaded, and a paired device sees a file only when you send it one.",
-                TEXT_MUTED,
+                p_text_muted(),
                 4.0,
             );
             ui.add_space(12.0);
@@ -851,8 +1210,70 @@ impl Screens {
         } else {
             Vec::new()
         };
+        let my_platform = self.my_platform();
+        let pending_request = self.mesh.pending_permission_request();
+        let mut allow_request: Option<PendingPermissionRequest> = None;
+        let mut deny_request: Option<PendingPermissionRequest> = None;
 
         tab_body(ui, "nexus-devices-scroll", |ui| {
+            if let Some(request) = &pending_request {
+                egui::Frame::new()
+                    .fill(p_surface())
+                    .corner_radius(CornerRadius::same(14))
+                    .stroke(Stroke::new(1.0, p_hairline()))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        let title = if request.permissions.len() == 1 {
+                            format!(
+                                "Allow {} to {}?",
+                                request.from_name,
+                                permission_phrase(&request.permissions[0], &my_platform)
+                            )
+                        } else {
+                            format!("{} is asking for permissions", request.from_name)
+                        };
+                        ui.label(
+                            egui::RichText::new(title)
+                                .font(font(fonts, true, 14.0))
+                                .color(p_text_strong()),
+                        );
+                        ui.add_space(4.0);
+                        for permission in &request.permissions {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "{} — {}",
+                                        permission_label(permission, &my_platform),
+                                        permission_description(permission, &my_platform)
+                                    ))
+                                    .font(font(fonts, false, 12.5))
+                                    .color(p_text_strong()),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if !request.reason.trim().is_empty() {
+                            padded_paragraph(
+                                ui,
+                                fonts,
+                                &format!("{} asked {}.", request.from_name, request.reason.trim()),
+                                p_text_muted(),
+                                4.0,
+                            );
+                        }
+                        padded_paragraph(ui, fonts, "Nothing happens until you allow it.", p_text_muted(), 4.0);
+                        ui.horizontal(|ui| {
+                            if compact_button(ui, fonts, "Allow", true, 120.0, true) {
+                                allow_request = Some(request.clone());
+                            }
+                            ui.add_space(6.0);
+                            if compact_button(ui, fonts, "Not now", false, 110.0, true) {
+                                deny_request = Some(request.clone());
+                            }
+                        });
+                    });
+                ui.add_space(10.0);
+            }
             section_label(ui, fonts, "Paired devices", true);
             for device in &devices {
                 let online = device.is_this_device || device.online;
@@ -957,7 +1378,7 @@ impl Screens {
                 discover_clicked = true;
             }
             ui.add_space(8.0);
-            padded_paragraph(ui, fonts, &discovery_status, TEXT_MUTED, 4.0);
+            padded_paragraph(ui, fonts, &discovery_status, p_text_muted(), 4.0);
             if !nearby.is_empty() {
                 section_label(ui, fonts, "Nearby", false);
                 for device in &nearby {
@@ -990,12 +1411,36 @@ impl Screens {
                 ui,
                 fonts,
                 "Nothing about these devices is uploaded anywhere. Access between them stops the moment they are out of range.",
-                TEXT_MUTED,
+                p_text_muted(),
                 4.0,
             );
             ui.add_space(12.0);
         });
 
+        if let Some(request) = allow_request {
+            let labels = request
+                .permissions
+                .iter()
+                .map(|p| permission_label(p, &my_platform))
+                .collect::<Vec<_>>()
+                .join(", ");
+            match self.mesh.answer_permission_request(&request, true) {
+                Ok(()) => self.toast(format!("{} — allowed {labels}", request.from_name)),
+                Err(error) => self.notice(
+                    "Permissions not saved",
+                    format!("Nexus could not write nexus/state.json ({error})."),
+                ),
+            }
+        }
+        if let Some(request) = deny_request {
+            match self.mesh.answer_permission_request(&request, false) {
+                Ok(()) => self.toast(format!("{} — not now", request.from_name)),
+                Err(error) => self.notice(
+                    "Permissions not saved",
+                    format!("Nexus could not write nexus/state.json ({error})."),
+                ),
+            }
+        }
         if discover_clicked {
             self.discover_started = true;
             self.discover_until = Some(Instant::now() + Duration::from_secs(7));
@@ -1074,10 +1519,17 @@ impl Screens {
         let chat_sync = self.settings.chat_sync_enabled;
         let split_on = self.settings.split_lab_enabled;
         let discovery_status = self.mesh.discovery_status_line();
+        let update_checking = self.update_job.lock().unwrap().active;
 
         tab_body(ui, "nexus-settings-scroll", |ui| {
             section_label(ui, fonts, "Theme", true);
-            if theme_row(ui, fonts, "Dusk", "built-in") {
+            let current_theme = active_theme();
+            let theme_kind = if BUILT_IN_THEMES.iter().any(|t| t.id == current_theme.id) {
+                "built-in"
+            } else {
+                "custom"
+            };
+            if theme_row(ui, fonts, current_theme, theme_kind) {
                 theme_open = true;
             }
             if row_ui(
@@ -1205,7 +1657,7 @@ impl Screens {
             }
 
             section_label(ui, fonts, "Devices", false);
-            padded_paragraph(ui, fonts, &discovery_status, TEXT_MUTED, 4.0);
+            padded_paragraph(ui, fonts, &discovery_status, p_text_muted(), 4.0);
             ui.add_space(4.0);
             if row_ui(
                 ui,
@@ -1262,7 +1714,7 @@ impl Screens {
                 ui,
                 fonts,
                 "Messages, answers, titles, pins and deletes sync. Photos and files stay on the device that has them. Incognito chats and chats set to “Keep this chat on this device only” never sync. Allow each device in Permissions.",
-                TEXT_MUTED,
+                p_text_muted(),
                 4.0,
             );
 
@@ -1317,7 +1769,7 @@ impl Screens {
 
             section_label(ui, fonts, "AI", false);
             if !models_loaded {
-                padded_paragraph(ui, fonts, "Checking this device’s model…", TEXT_MUTED, 8.0);
+                padded_paragraph(ui, fonts, "Checking this device’s model…", p_text_muted(), 8.0);
             } else {
                 let status = if let Some(error) = list_error {
                     if models.is_empty() {
@@ -1380,13 +1832,18 @@ impl Screens {
             ui.add_space(8.0);
 
             section_label(ui, fonts, "About", false);
+            let update_sub = if update_checking {
+                "Checking GitHub for the latest release…"
+            } else {
+                "Download the newest version from GitHub"
+            };
             if row_ui(
                 ui,
                 fonts,
                 "Check for Updates",
-                Some("Download the newest version from GitHub"),
+                Some(update_sub),
                 Some(Icon::Upload),
-                Trailing::None,
+                if update_checking { Trailing::Text("Checking…") } else { Trailing::None },
                 false,
                 false,
                 true,
@@ -1451,7 +1908,10 @@ impl Screens {
                     self.modal = Some(Modal::Connections);
                 }
                 "Peer requests" => self.modal = Some(Modal::PeerRequests),
-                "Permissions" => self.modal = Some(Modal::Permissions),
+                "Permissions" => {
+                    self.permissions_synced = false;
+                    self.modal = Some(Modal::Permissions);
+                }
                 "Automations" => {
                     self.reload_agents();
                     self.modal = Some(Modal::Automations);
@@ -1469,10 +1929,27 @@ impl Screens {
                         }
                     }
                 }
-                "Check for Updates" => self.notice(
-                    "Check for Updates",
-                    format!("This Rust build does not download updates. The Flutter app checks GitHub for the newest release.\n\nInstalled version: Nexus {NEXUS_VERSION}"),
-                ),
+                "Check for Updates" => {
+                    let start = {
+                        let mut job = self.update_job.lock().unwrap();
+                        if job.active {
+                            false
+                        } else {
+                            job.active = true;
+                            job.result = None;
+                            true
+                        }
+                    };
+                    if start {
+                        let job = self.update_job.clone();
+                        std::thread::spawn(move || {
+                            let result = updater::check_for_update(NEXUS_VERSION);
+                            let mut guard = job.lock().unwrap();
+                            guard.active = false;
+                            guard.result = Some(result);
+                        });
+                    }
+                }
                 "Pair Phone" => self.open_pair(false, None),
                 other => self.notice(other, format!("The {other} page is not in this Rust build yet.")),
             }
@@ -1534,11 +2011,11 @@ impl Screens {
             {
                 toggle = Some(!enabled);
             }
-            padded_paragraph(ui, fonts, &core_line, TEXT_MUTED, 8.0);
+            padded_paragraph(ui, fonts, &core_line, p_text_muted(), 8.0);
 
             section_label(ui, fonts, "Paired device (PC stage)", false);
             if peers.is_empty() {
-                padded_paragraph(ui, fonts, "No paired devices yet. Pair the PC first.", TEXT_MUTED, 8.0);
+                padded_paragraph(ui, fonts, "No paired devices yet. Pair the PC first.", p_text_muted(), 8.0);
             } else {
                 for peer in &peers {
                     let is_selected = selected.as_deref() == Some(peer.id.as_str());
@@ -1576,7 +2053,7 @@ impl Screens {
                 run_clicked = true;
             }
             if !enabled {
-                padded_paragraph(ui, fonts, "Turn on the lab above to run the reference split.", TEXT_MUTED, 8.0);
+                padded_paragraph(ui, fonts, "Turn on the lab above to run the reference split.", p_text_muted(), 8.0);
             }
 
             section_label(ui, fonts, "Local measurements", false);
@@ -1592,17 +2069,17 @@ impl Screens {
                         run.total_ms,
                         run.pc_ms
                     ),
-                    TEXT_MUTED,
+                    p_text_muted(),
                     4.0,
                 );
             }
             match &last_line {
-                Some(line) => padded_paragraph(ui, fonts, line, TEXT_STRONG, 4.0),
+                Some(line) => padded_paragraph(ui, fonts, line, p_text_strong(), 4.0),
                 None => padded_paragraph(
                     ui,
                     fonts,
                     "No local measurements yet — the reference split has not run on this PC.",
-                    TEXT_MUTED,
+                    p_text_muted(),
                     4.0,
                 ),
             }
@@ -1622,14 +2099,14 @@ impl Screens {
                             .unwrap_or_else(|| "not set".to_string()),
                         gate.failure_rate * 100.0
                     ),
-                    TEXT_MUTED,
+                    p_text_muted(),
                     4.0,
                 ),
                 None => padded_paragraph(
                     ui,
                     fonts,
                     "No gate result yet. Phase A stays the only chat path.",
-                    TEXT_MUTED,
+                    p_text_muted(),
                     4.0,
                 ),
             }
@@ -1639,7 +2116,7 @@ impl Screens {
                 ui,
                 fonts,
                 "Phone: embedding + layers 0–7 · PC: layers 8–15, output + sampling.",
-                TEXT_MUTED,
+                p_text_muted(),
                 4.0,
             );
             padded_paragraph(
@@ -1650,7 +2127,7 @@ impl Screens {
                 } else {
                     "Llama 3.2 1B Q4_K_M is not on this phone yet (771 MB)."
                 },
-                TEXT_MUTED,
+                p_text_muted(),
                 4.0,
             );
             if dl_active {
@@ -1659,16 +2136,16 @@ impl Screens {
                     ui,
                     fonts,
                     &format!("Downloading… {}%", (dl_progress * 100.0).floor()),
-                    TEXT_MUTED,
+                    p_text_muted(),
                     4.0,
                 );
             }
             if !present {
                 if let Some(Err(error)) = &download_result {
-                    padded_paragraph(ui, fonts, error, DANGER, 4.0);
+                    padded_paragraph(ui, fonts, error, p_danger(), 4.0);
                 }
                 if let Some(Ok(message)) = &download_result {
-                    padded_paragraph(ui, fonts, message, ONLINE, 4.0);
+                    padded_paragraph(ui, fonts, message, p_online(), 4.0);
                 }
                 ui.add_space(8.0);
                 if outlined_button(
@@ -1709,7 +2186,7 @@ impl Screens {
         ui.label(
             egui::RichText::new(title)
                 .font(font(fonts, true, 18.0))
-                .color(TEXT_STRONG),
+                .color(p_text_strong()),
         );
         if let Some(sub) = subtitle {
             ui.add_space(2.0);
@@ -1717,7 +2194,7 @@ impl Screens {
                 egui::Label::new(
                     egui::RichText::new(sub)
                         .font(font(fonts, false, 12.5))
-                        .color(TEXT_MUTED),
+                        .color(p_text_muted()),
                 )
                 .wrap(),
             );
@@ -1802,7 +2279,7 @@ impl Screens {
                 egui::Label::new(
                     egui::RichText::new(part)
                         .font(font(fonts, false, 13.0))
-                        .color(TEXT_STRONG),
+                        .color(p_text_strong()),
                 )
                 .wrap(),
             );
@@ -1818,7 +2295,7 @@ impl Screens {
             ui,
             fonts,
             "Nexus can reach three systems on this phone. Revoke one and every action it covers stops — the instant ones included.",
-            TEXT_MUTED,
+            p_text_muted(),
             0.0,
         );
         ui.add_space(8.0);
@@ -1832,7 +2309,7 @@ impl Screens {
                 for connector in &CONNECTORS {
                     let revoked = self.connections_revoked.iter().any(|id| id == connector.id);
                     let frame = egui::Frame::new()
-                        .fill(RAISED.gamma_multiply(0.35))
+                        .fill(p_raised().gamma_multiply(0.35))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(Margin::symmetric(10, 8));
                     frame.show(ui, |ui| {
@@ -1840,18 +2317,18 @@ impl Screens {
                         ui.label(
                             egui::RichText::new(connector.name)
                                 .font(font(fonts, true, 14.5))
-                                .color(TEXT_STRONG),
+                                .color(p_text_strong()),
                         );
                         ui.label(
                             egui::RichText::new(connector.summary)
                                 .font(font(fonts, false, 12.5))
-                                .color(TEXT_MUTED),
+                                .color(p_text_muted()),
                         );
                         for permission in connector.permissions {
                             ui.label(
                                 egui::RichText::new(format!("• {permission}"))
                                     .font(font(fonts, false, 12.0))
-                                    .color(if revoked { DANGER } else { TEXT_MUTED }),
+                                    .color(if revoked { p_danger() } else { p_text_muted() }),
                             );
                         }
                         ui.add_space(4.0);
@@ -1861,7 +2338,7 @@ impl Screens {
                             fonts,
                             label,
                             if revoked { Icon::Check } else { Icon::LinkOff },
-                            if revoked { ACCENT } else { DANGER },
+                            if revoked { p_accent() } else { p_danger() },
                         ) {
                             toggle = Some(connector.id);
                         }
@@ -1873,7 +2350,7 @@ impl Screens {
                     ui,
                     fonts,
                     "The last 10 things Nexus did to this phone, newest first. Kept in memory, gone when the app closes.",
-                    TEXT_MUTED,
+                    p_text_muted(),
                     0.0,
                 );
                 ui.add_space(8.0);
@@ -1948,13 +2425,13 @@ impl Screens {
                                 ui.label(
                                     egui::RichText::new(title)
                                         .font(font(fonts, true, 14.0))
-                                        .color(TEXT_STRONG),
+                                        .color(p_text_strong()),
                                 );
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(explain)
                                             .font(font(fonts, false, 11.5))
-                                            .color(TEXT_MUTED),
+                                            .color(p_text_muted()),
                                     )
                                     .wrap(),
                                 );
@@ -2001,16 +2478,24 @@ impl Screens {
             .filter(|d| !d.is_this_device)
             .map(|d| (d.id.clone(), d.name.clone(), d.platform.clone()))
             .collect();
+        if !self.permissions_synced {
+            for (id, _, _) in &peers {
+                self.mesh.request_permission_state(id);
+            }
+            self.permissions_synced = true;
+        }
+        let my_platform = self.my_platform();
         let device_map = nexus::read_state_setting_object("devicePermissions");
         let peer_map = nexus::read_state_setting_object("peerPermissions");
         let mut toggle: Option<(String, &str)> = None;
+        let mut ask: Option<(String, String, String)> = None;
         egui::ScrollArea::vertical()
             .id_salt("permissions-scroll")
             .max_height(480.0)
             .min_scrolled_height(480.0)
             .show(ui, |ui| {
                 if peers.is_empty() {
-                    padded_paragraph(ui, fonts, "No paired devices yet.", TEXT_MUTED, 0.0);
+                    padded_paragraph(ui, fonts, "No paired devices yet.", p_text_muted(), 0.0);
                 }
                 for (id, name, peer_platform) in &peers {
                     let granted = string_set(device_map.get(id));
@@ -2019,12 +2504,12 @@ impl Screens {
                     ui.label(
                         egui::RichText::new(name)
                             .font(font(fonts, true, 15.0))
-                            .color(TEXT_STRONG),
+                            .color(p_text_strong()),
                     );
                     ui.label(
                         egui::RichText::new(format!("What {name} may do on this device"))
                             .font(font(fonts, false, 12.0))
-                            .color(TEXT_MUTED),
+                            .color(p_text_muted()),
                     );
                     ui.add_space(4.0);
                     for permission in PERMISSIONS {
@@ -2032,8 +2517,8 @@ impl Screens {
                         if row_ui(
                             ui,
                             fonts,
-                            permission_label(permission, "linux"),
-                            Some(permission_description(permission, "linux")),
+                            permission_label(permission, &my_platform),
+                            Some(permission_description(permission, &my_platform)),
                             None,
                             Trailing::Switch(is_on),
                             false,
@@ -2050,7 +2535,7 @@ impl Screens {
                     ui.label(
                         egui::RichText::new(format!("What {name} allows you to do there"))
                             .font(font(fonts, true, 12.0))
-                            .color(TEXT_MUTED),
+                            .color(p_text_muted()),
                     );
                     let ordered: Vec<&str> = PERMISSIONS
                         .iter()
@@ -2061,7 +2546,7 @@ impl Screens {
                         ui.label(
                             egui::RichText::new("Nothing granted yet.")
                                 .font(font(fonts, false, 12.0))
-                                .color(TEXT_MUTED),
+                                .color(p_text_muted()),
                         );
                     } else {
                         for permission in ordered {
@@ -2071,8 +2556,20 @@ impl Screens {
                                     permission_label(permission, peer_platform)
                                 ))
                                 .font(font(fonts, false, 12.0))
-                                .color(ONLINE),
+                                .color(p_online()),
                             );
+                        }
+                    }
+                    ui.add_space(4.0);
+                    for permission in PERMISSIONS {
+                        if !peer_grants.iter().any(|g| g == permission) {
+                            let label = format!(
+                                "Ask for {}",
+                                permission_label(permission, peer_platform).to_lowercase()
+                            );
+                            if outlined_button(ui, fonts, &label, None, true) {
+                                ask = Some((id.clone(), permission.to_string(), name.clone()));
+                            }
                         }
                     }
                     ui.add_space(10.0);
@@ -2085,7 +2582,7 @@ impl Screens {
                 set.insert(permission.to_string());
             }
             let names: Vec<String> = set.into_iter().collect();
-            all.insert(peer_id, serde_json::json!(names));
+            all.insert(peer_id.clone(), serde_json::json!(names));
             if let Err(error) = nexus::set_state_value(
                 "devicePermissions",
                 serde_json::Value::Object(all),
@@ -2095,6 +2592,20 @@ impl Screens {
                     body: format!("Nexus could not write nexus/state.json ({error})."),
                 });
                 return false;
+            }
+            self.mesh.notify_permission_state(&peer_id);
+        }
+        if let Some((peer_id, permission, peer_name)) = ask {
+            let sent = self
+                .mesh
+                .request_permission(&peer_id, &permission, "you asked again from Permissions");
+            if sent {
+                self.toast(format!(
+                    "Asked {peer_name} to allow {}.",
+                    permission_label(&permission, &my_platform)
+                ));
+            } else {
+                self.toast(format!("Could not reach {peer_name} to ask."));
             }
         }
         ui.add_space(10.0);
@@ -2136,6 +2647,7 @@ impl Screens {
         let mut run_now: Option<String> = None;
         let agents = self.agents.clone();
         let halted = self.agents_halted;
+        let active_run = self.agent_job.lock().unwrap().active.clone();
         egui::ScrollArea::vertical()
             .id_salt("automations-scroll")
             .max_height(440.0)
@@ -2143,7 +2655,7 @@ impl Screens {
             .show(ui, |ui| {
                 if halted {
                     let frame = egui::Frame::new()
-                        .fill(RAISED.gamma_multiply(0.45))
+                        .fill(p_raised().gamma_multiply(0.45))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(Margin::symmetric(10, 8));
                     frame.show(ui, |ui| {
@@ -2151,7 +2663,7 @@ impl Screens {
                         ui.label(
                             egui::RichText::new("Everything is halted")
                                 .font(font(fonts, true, 14.5))
-                                .color(TEXT_STRONG),
+                                .color(p_text_strong()),
                         );
                         ui.add(
                             egui::Label::new(
@@ -2159,7 +2671,7 @@ impl Screens {
                                     "No automation will start, on a schedule or by hand, until you resume them.",
                                 )
                                 .font(font(fonts, false, 12.0))
-                                .color(TEXT_MUTED),
+                                .color(p_text_muted()),
                             )
                             .wrap(),
                         );
@@ -2175,13 +2687,13 @@ impl Screens {
                         ui,
                         fonts,
                         "No automations yet. Give one a job, the hours to run it, and the tools it may use.",
-                        TEXT_MUTED,
+                        p_text_muted(),
                         0.0,
                     );
                 }
                 for agent in &agents {
                     let frame = egui::Frame::new()
-                        .fill(RAISED.gamma_multiply(0.32))
+                        .fill(p_raised().gamma_multiply(0.32))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(Margin::symmetric(10, 8));
                     frame.show(ui, |ui| {
@@ -2189,13 +2701,13 @@ impl Screens {
                         ui.label(
                             egui::RichText::new(&agent.name)
                                 .font(font(fonts, true, 15.0))
-                                .color(TEXT_STRONG),
+                                .color(p_text_strong()),
                         );
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(&agent.goal)
                                     .font(font(fonts, false, 12.5))
-                                    .color(TEXT_MUTED),
+                                    .color(p_text_muted()),
                             )
                             .wrap(),
                         );
@@ -2206,7 +2718,7 @@ impl Screens {
                                 status_label(&agent.status)
                             ))
                             .font(font(fonts, false, 12.0))
-                            .color(TEXT_MUTED),
+                            .color(p_text_muted()),
                         );
                         ui.label(
                             egui::RichText::new(format!(
@@ -2217,7 +2729,7 @@ impl Screens {
                                 }
                             ))
                             .font(font(fonts, false, 12.0))
-                            .color(TEXT_MUTED),
+                            .color(p_text_muted()),
                         );
                         ui.label(
                             egui::RichText::new(format!(
@@ -2225,7 +2737,7 @@ impl Screens {
                                 approval_label(&agent.approval)
                             ))
                             .font(font(fonts, false, 12.0))
-                            .color(TEXT_MUTED),
+                            .color(p_text_muted()),
                         );
                         ui.label(
                             egui::RichText::new(format!(
@@ -2233,14 +2745,14 @@ impl Screens {
                                 when_line(agent.last_run_at.as_deref())
                             ))
                             .font(font(fonts, false, 12.0))
-                            .color(TEXT_MUTED),
+                            .color(p_text_muted()),
                         );
                         if !agent.last_result.trim().is_empty() {
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(&agent.last_result)
                                         .font(font(fonts, false, 12.0))
-                                        .color(TEXT_MUTED),
+                                        .color(p_text_muted()),
                                 )
                                 .wrap(),
                             );
@@ -2251,12 +2763,28 @@ impl Screens {
                                     "Everything is halted, so nothing will run until you resume.",
                                 )
                                 .font(font(fonts, false, 12.0))
-                                .color(DANGER),
+                                .color(p_danger()),
                             );
                         }
                         ui.add_space(6.0);
                         let running_now = agent.status == "running";
-                        if filled_button(ui, fonts, "Run now", Some(Icon::Play), 38.0, !halted) {
+                        if active_run.as_deref() == Some(agent.name.as_str()) {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().size(16.0));
+                                ui.label(
+                                    egui::RichText::new("Running…")
+                                        .font(font(fonts, true, 13.0))
+                                        .color(p_text_muted()),
+                                );
+                            });
+                        } else if filled_button(
+                            ui,
+                            fonts,
+                            "Run now",
+                            Some(Icon::Play),
+                            38.0,
+                            !halted && active_run.is_none(),
+                        ) {
                             run_now = Some(agent.name.clone());
                         }
                         ui.add_space(4.0);
@@ -2274,7 +2802,7 @@ impl Screens {
                             fonts,
                             "Delete automation",
                             Icon::LinkOff,
-                            DANGER,
+                            p_danger(),
                         ) {
                             delete_agent = Some(agent.name.clone());
                         }
@@ -2287,7 +2815,7 @@ impl Screens {
                 }
                 if !halted {
                     ui.add_space(6.0);
-                    if modal_action_row(ui, fonts, "Halt all", Icon::Lock, DANGER) {
+                    if modal_action_row(ui, fonts, "Halt all", Icon::Lock, p_danger()) {
                         halt_clicked = true;
                     }
                 }
@@ -2304,11 +2832,27 @@ impl Screens {
             self.modal = Some(Modal::ConfirmHaltAll);
             return false;
         }
-        if let Some(_name) = run_now {
-            self.notice(
-                "Run now",
-                "The automations runner is not in this Rust build yet. The Flutter app runs it with the local model and the tools you ticked.",
-            );
+        if let Some(name) = run_now {
+            if let Some(agent) = self.agents.iter().find(|a| a.name == name).cloned() {
+                let start = {
+                    let mut job = self.agent_job.lock().unwrap();
+                    if job.active.is_some() {
+                        false
+                    } else {
+                        job.active = Some(name.clone());
+                        job.result = None;
+                        true
+                    }
+                };
+                if start {
+                    let job = self.agent_job.clone();
+                    std::thread::spawn(move || {
+                        let outcome = agent_runner::run_agent(&agent.goal, &agent.tools, &agent.approval);
+                        let mut guard = job.lock().unwrap();
+                        guard.result = Some((name, outcome.ok, outcome.said));
+                    });
+                }
+            }
             return false;
         }
         if let Some(name) = toggle_status {
@@ -2354,19 +2898,19 @@ impl Screens {
                 ui.label(
                     egui::RichText::new("What should it do?")
                         .font(font(fonts, true, 12.0))
-                        .color(TEXT_MUTED),
+                        .color(p_text_muted()),
                 );
                 egui::Frame::new()
-                    .fill(RAISED.gamma_multiply(0.45))
+                    .fill(p_raised().gamma_multiply(0.45))
                     .corner_radius(CornerRadius::same(10))
-                    .stroke(Stroke::new(1.0, HAIRLINE))
+                    .stroke(Stroke::new(1.0, p_hairline()))
                     .inner_margin(Margin::symmetric(10, 7))
                     .show(ui, |ui| {
                         ui.add(
                             egui::TextEdit::multiline(&mut self.agent_form.goal)
                                 .hint_text("Check my Wi-Fi signal and speed")
                                 .font(font(fonts, false, 13.0))
-                                .text_color(TEXT_STRONG)
+                                .text_color(p_text_strong())
                                 .frame(egui::Frame::NONE)
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(2),
@@ -2427,7 +2971,7 @@ impl Screens {
                 egui::Label::new(
                     egui::RichText::new(error)
                         .font(font(fonts, false, 12.5))
-                        .color(DANGER),
+                        .color(p_danger()),
                 )
                 .wrap(),
             );
@@ -2504,7 +3048,7 @@ impl Screens {
             ui,
             fonts,
             "Its definition and schedule are removed from this PC. Its log lines stay.",
-            TEXT_MUTED,
+            p_text_muted(),
             0.0,
         );
         ui.add_space(10.0);
@@ -2535,7 +3079,7 @@ impl Screens {
             ui,
             fonts,
             "Nothing new will start, and a run already working stops before its next step. Nothing already done is undone.",
-            TEXT_MUTED,
+            p_text_muted(),
             0.0,
         );
         ui.add_space(10.0);
@@ -2597,12 +3141,12 @@ impl Screens {
                 ui.label(
                     egui::RichText::new("Password")
                         .font(font(fonts, true, 12.0))
-                        .color(TEXT_MUTED),
+                        .color(p_text_muted()),
                 );
                 egui::Frame::new()
-                    .fill(RAISED.gamma_multiply(0.45))
+                    .fill(p_raised().gamma_multiply(0.45))
                     .corner_radius(CornerRadius::same(10))
-                    .stroke(Stroke::new(1.0, HAIRLINE))
+                    .stroke(Stroke::new(1.0, p_hairline()))
                     .inner_margin(Margin::symmetric(10, 7))
                     .show(ui, |ui| {
                         ui.add(
@@ -2610,7 +3154,7 @@ impl Screens {
                                 .password(true)
                                 .hint_text("Kept in memory only")
                                 .font(font(fonts, false, 14.0))
-                                .text_color(TEXT_STRONG)
+                                .text_color(p_text_strong())
                                 .frame(egui::Frame::NONE)
                                 .desired_width(f32::INFINITY),
                         );
@@ -2629,7 +3173,7 @@ impl Screens {
                     ui,
                     fonts,
                     "Explore is read-only: it asks the server about its CPU, memory, disks, USB, Docker and GPU, and changes nothing.",
-                    TEXT_MUTED,
+                    p_text_muted(),
                     4.0,
                 );
                 section_label(ui, fonts, "Playbooks", false);
@@ -2662,7 +3206,7 @@ impl Screens {
                     let frame = egui::Frame::new()
                         .fill(Color32::BLACK)
                         .corner_radius(CornerRadius::same(10))
-                        .stroke(Stroke::new(1.0, HAIRLINE))
+                        .stroke(Stroke::new(1.0, p_hairline()))
                         .inner_margin(Margin::same(8));
                     frame.show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -2687,9 +3231,9 @@ impl Screens {
                     });
                 } else {
                     let frame = egui::Frame::new()
-                        .fill(RAISED.gamma_multiply(0.3))
+                        .fill(p_raised().gamma_multiply(0.3))
                         .corner_radius(CornerRadius::same(10))
-                        .stroke(Stroke::new(1.0, HAIRLINE))
+                        .stroke(Stroke::new(1.0, p_hairline()))
                         .inner_margin(Margin::same(8));
                     frame.show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -2699,7 +3243,7 @@ impl Screens {
                                 None => "Not explored yet",
                             })
                             .font(font(fonts, true, 11.0))
-                            .color(TEXT_MUTED),
+                            .color(p_text_muted()),
                         );
                         if exploring {
                             ui.label(
@@ -2707,14 +3251,14 @@ impl Screens {
                                     "Reading the server, then asking the local model to describe it…",
                                 )
                                 .font(font(fonts, false, 12.0))
-                                .color(TEXT_MUTED),
+                                .color(p_text_muted()),
                             );
                         } else if let Some((_, Some(summary), _)) = &report {
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(summary)
                                         .font(font(fonts, false, 12.5))
-                                        .color(TEXT_STRONG),
+                                        .color(p_text_strong()),
                                 )
                                 .wrap(),
                             );
@@ -2723,7 +3267,7 @@ impl Screens {
                                 egui::Label::new(
                                     egui::RichText::new(error)
                                         .font(font(fonts, false, 12.0))
-                                        .color(TEXT_MUTED),
+                                        .color(p_text_muted()),
                                 )
                                 .wrap(),
                             );
@@ -2734,7 +3278,7 @@ impl Screens {
                                         "Explore reads the server's hardware, disks and tools without changing anything, and writes a short summary the assistant will remember.",
                                     )
                                     .font(font(fonts, false, 12.0))
-                                    .color(TEXT_MUTED),
+                                    .color(p_text_muted()),
                                 )
                                 .wrap(),
                             );
@@ -2748,7 +3292,7 @@ impl Screens {
                 egui::Label::new(
                     egui::RichText::new(status)
                         .font(font(fonts, false, 12.0))
-                        .color(TEXT_MUTED),
+                        .color(p_text_muted()),
                 )
                 .wrap(),
             );
@@ -2761,7 +3305,7 @@ impl Screens {
                 egui::TextEdit::singleline(&mut self.server_composer)
                     .hint_text("What do you want to build?")
                     .font(font(fonts, false, 13.5))
-                    .text_color(TEXT_STRONG),
+                    .text_color(p_text_strong()),
             );
             if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 submit_composer = true;
@@ -2833,15 +3377,15 @@ impl Screens {
                 "On {}. These are the exact commands, in order. Nothing else will run.",
                 target.label()
             ),
-            TEXT_MUTED,
+            p_text_muted(),
             0.0,
         );
         ui.add_space(8.0);
         let commands = server_agent::PLAYBOOK_COMMANDS.join("\n\n");
         egui::Frame::new()
-            .fill(BG)
+            .fill(p_bg())
             .corner_radius(CornerRadius::same(10))
-            .stroke(Stroke::new(1.0, HAIRLINE))
+            .stroke(Stroke::new(1.0, p_hairline()))
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2853,14 +3397,14 @@ impl Screens {
                             egui::Label::new(
                                 egui::RichText::new(commands)
                                     .font(egui::FontId::monospace(11.0))
-                                    .color(TEXT_STRONG),
+                                    .color(p_text_strong()),
                             )
                             .wrap(),
                         );
                     });
             });
         ui.add_space(8.0);
-        padded_paragraph(ui, fonts, server_agent::PLAYBOOK_DESCRIPTION, TEXT_MUTED, 0.0);
+        padded_paragraph(ui, fonts, server_agent::PLAYBOOK_DESCRIPTION, p_text_muted(), 0.0);
         ui.add_space(12.0);
         match modal_buttons(ui, fonts, "Execute on Server", true, Some("Cancel")) {
             ModalChoice::Confirm => {
@@ -2930,7 +3474,7 @@ impl Screens {
                         ui,
                         fonts,
                         "No files in Documents, Downloads or Received yet.",
-                        TEXT_MUTED,
+                        p_text_muted(),
                         0.0,
                     );
                 }
@@ -2982,7 +3526,7 @@ impl Screens {
                 nexus::local_file_size(snapshot.total),
                 snapshot.progress * 100.0
             ),
-            TEXT_MUTED,
+            p_text_muted(),
             0.0,
         );
         ui.add_space(12.0);
@@ -3008,9 +3552,9 @@ impl Screens {
             .anchor(Align2::CENTER_TOP, [0.0, 86.0])
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(SURFACE)
+                    .fill(p_surface())
                     .corner_radius(CornerRadius::same(14))
-                    .stroke(Stroke::new(1.0, HAIRLINE))
+                    .stroke(Stroke::new(1.0, p_hairline()))
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         ui.set_max_width(460.0);
@@ -3020,13 +3564,13 @@ impl Screens {
                                 pending.from_name
                             ))
                             .font(font(fonts, true, 13.0))
-                            .color(TEXT_STRONG),
+                            .color(p_text_strong()),
                         );
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(preview)
                                     .font(font(fonts, false, 12.5))
-                                    .color(TEXT_MUTED),
+                                    .color(p_text_muted()),
                             )
                             .wrap(),
                         );
@@ -3079,13 +3623,14 @@ impl Screens {
             | Modal::Permissions
             | Modal::PeerRequests
             | Modal::Connections => 500.0,
+            Modal::RemoteFiles => 560.0,
             Modal::SendPick { .. } | Modal::Transfer => 460.0,
             _ => 400.0,
         };
         let frame = egui::Frame::new()
-            .fill(SURFACE)
+            .fill(p_surface())
             .corner_radius(CornerRadius::same(20))
-            .stroke(Stroke::new(1.0, HAIRLINE))
+            .stroke(Stroke::new(1.0, p_hairline()))
             .inner_margin(Margin::symmetric(22, 18));
         let modal_response = egui::Modal::new(egui::Id::new("nexus-modal"))
             .frame(frame)
@@ -3102,7 +3647,7 @@ impl Screens {
                         ui.label(
                             egui::RichText::new(title)
                                 .font(font(fonts, true, 18.0))
-                                .color(TEXT_STRONG),
+                                .color(p_text_strong()),
                         );
                         ui.add_space(8.0);
                         for part in body.split("\n\n") {
@@ -3110,7 +3655,7 @@ impl Screens {
                                 egui::Label::new(
                                     egui::RichText::new(part)
                                         .font(font(fonts, false, 13.0))
-                                        .color(TEXT_MUTED),
+                                        .color(p_text_muted()),
                                 )
                                 .wrap(),
                             );
@@ -3125,7 +3670,7 @@ impl Screens {
                         ui.label(
                             egui::RichText::new("Unpair this device?")
                                 .font(font(fonts, true, 18.0))
-                                .color(TEXT_STRONG),
+                                .color(p_text_strong()),
                         );
                         ui.add_space(8.0);
                         ui.add(
@@ -3134,7 +3679,7 @@ impl Screens {
                                     "{name} will have to pair with this device again before it can send or receive anything."
                                 ))
                                 .font(font(fonts, false, 13.0))
-                                .color(TEXT_MUTED),
+                                .color(p_text_muted()),
                             )
                             .wrap(),
                         );
@@ -3167,20 +3712,20 @@ impl Screens {
                         ui.label(
                             egui::RichText::new(name.as_str())
                                 .font(font(fonts, true, 17.0))
-                                .color(TEXT_STRONG),
+                                .color(p_text_strong()),
                         );
                         ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new("File actions")
                                 .font(font(fonts, false, 12.5))
-                                .color(TEXT_MUTED),
+                                .color(p_text_muted()),
                         );
                         ui.add_space(12.0);
-                        if modal_action_row(ui, fonts, "Open", Icon::Upload, TEXT_STRONG) {
+                        if modal_action_row(ui, fonts, "Open", Icon::Upload, p_text_strong()) {
                             open_local_file(path, self);
                             closed = true;
                         }
-                        if modal_action_row(ui, fonts, "Delete", Icon::LinkOff, DANGER) {
+                        if modal_action_row(ui, fonts, "Delete", Icon::LinkOff, p_danger()) {
                             self.modal = Some(Modal::ConfirmDelete {
                                 path: path.clone(),
                                 name: name.clone(),
@@ -3197,7 +3742,7 @@ impl Screens {
                         ui.label(
                             egui::RichText::new(format!("Delete {name}?"))
                                 .font(font(fonts, true, 18.0))
-                                .color(TEXT_STRONG),
+                                .color(p_text_strong()),
                         );
                         ui.add_space(8.0);
                         ui.add(
@@ -3206,7 +3751,7 @@ impl Screens {
                                     "This removes the file from this device. It is not sent anywhere, and it cannot be recovered.",
                                 )
                                 .font(font(fonts, false, 13.0))
-                                .color(TEXT_MUTED),
+                                .color(p_text_muted()),
                             )
                             .wrap(),
                         );
@@ -3238,26 +3783,28 @@ impl Screens {
                         ui.label(
                             egui::RichText::new("Theme")
                                 .font(font(fonts, true, 18.0))
-                                .color(TEXT_STRONG),
+                                .color(p_text_strong()),
                         );
                         ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new("Choose theme")
                                 .font(font(fonts, false, 12.5))
-                                .color(TEXT_MUTED),
+                                .color(p_text_muted()),
                         );
                         ui.add_space(10.0);
-                        for (index, theme) in BUILT_IN_THEMES.iter().enumerate() {
-                            if theme_picker_row(ui, fonts, theme, index == 0) {
-                                if index == 0 {
-                                    closed = true;
-                                } else {
-                                    self.modal = Some(Modal::Notice {
-                                        title: "Theme".to_string(),
-                                        body: "Only the Dusk theme is built into this Rust build. The theme was not changed.".to_string(),
-                                    });
-                                    replaced = true;
-                                    closed = true;
+                        let current_id = active_theme().id;
+                        for theme in BUILT_IN_THEMES.iter() {
+                            if theme_picker_row(ui, fonts, theme, theme.id == current_id) {
+                                match crate::theme::set_active_theme(theme.id) {
+                                    Ok(_) => closed = true,
+                                    Err(error) => {
+                                        self.modal = Some(Modal::Notice {
+                                            title: "Setting not saved".to_string(),
+                                            body: format!("Nexus could not write shared_preferences.json ({error})."),
+                                        });
+                                        replaced = true;
+                                        closed = true;
+                                    }
                                 }
                             }
                         }
@@ -3270,14 +3817,14 @@ impl Screens {
                         ui.label(
                             egui::RichText::new("Model gallery")
                                 .font(font(fonts, true, 18.0))
-                                .color(TEXT_STRONG),
+                                .color(p_text_strong()),
                         );
                         ui.add_space(4.0);
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(GALLERY_NOTE)
                                     .font(font(fonts, false, 12.0))
-                                    .color(TEXT_MUTED),
+                                    .color(p_text_muted()),
                             )
                             .wrap(),
                         );
@@ -3286,7 +3833,7 @@ impl Screens {
                             ui.label(
                                 egui::RichText::new("Checking…")
                                     .font(font(fonts, false, 13.0))
-                                    .color(TEXT_MUTED),
+                                    .color(p_text_muted()),
                             );
                         } else if models.is_empty() {
                             let message = list_error.unwrap_or("No models from Ollama on this PC.");
@@ -3294,7 +3841,7 @@ impl Screens {
                                 egui::Label::new(
                                     egui::RichText::new(message)
                                         .font(font(fonts, false, 13.0))
-                                        .color(TEXT_MUTED),
+                                        .color(p_text_muted()),
                                 )
                                 .wrap(),
                             );
@@ -3373,6 +3920,60 @@ impl Screens {
                             closed = true;
                         }
                     }
+                    Modal::RemoteFiles => {
+                        if self.remote_files_ui(ui, fonts) {
+                            closed = true;
+                        }
+                    }
+                    Modal::UpdateAvailable { info } => {
+                        ui.label(
+                            egui::RichText::new(format!("Update Available (v{})", info.version))
+                                .font(font(fonts, true, 18.0))
+                                .color(p_text_strong()),
+                        );
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("Install now?")
+                                    .font(font(fonts, false, 13.5))
+                                    .color(p_text_strong()),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(14.0);
+                        let mut install = false;
+                        let mut not_now = false;
+                        ui.horizontal(|ui| {
+                            if compact_button(ui, fonts, "Not now", false, 110.0, true) {
+                                not_now = true;
+                            }
+                            ui.add_space(8.0);
+                            if compact_button(ui, fonts, "Install now", true, 150.0, true) {
+                                install = true;
+                            }
+                        });
+                        if not_now {
+                            closed = true;
+                        }
+                        if install {
+                            let url = info
+                                .download_url
+                                .clone()
+                                .or_else(|| info.release_url.clone())
+                                .unwrap_or_default();
+                            if !url.is_empty() && updater::open_url(&url) {
+                                closed = true;
+                            } else {
+                                self.modal = Some(Modal::Notice {
+                                    title: "Could not open the download".to_string(),
+                                    body: "Nexus could not start a browser for the release download."
+                                        .to_string(),
+                                });
+                                replaced = true;
+                                closed = true;
+                            }
+                        }
+                    }
                     Modal::SendPick {
                         device_id,
                         device_name,
@@ -3413,13 +4014,13 @@ impl Screens {
         ui.label(
             egui::RichText::new("Pair a device")
                 .font(font(fonts, true, 18.0))
-                .color(TEXT_STRONG),
+                .color(p_text_strong()),
         );
         ui.add_space(2.0);
         ui.label(
             egui::RichText::new("Two devices, one code. Nothing leaves the room.")
                 .font(font(fonts, false, 12.5))
-                .color(TEXT_MUTED),
+                .color(p_text_muted()),
         );
         ui.add_space(10.0);
         let show_selected = self.pair_view == PairView::Show;
@@ -3458,7 +4059,7 @@ impl Screens {
                             "Mesh pairing is off. No device can pair with this one until you turn it on.",
                         )
                         .font(font(fonts, false, 13.0))
-                        .color(TEXT_MUTED),
+                        .color(p_text_muted()),
                     )
                     .wrap(),
                 );
@@ -3514,7 +4115,7 @@ impl Screens {
                         ui,
                         fonts,
                         "QR code is not available here (qrencode is missing). Use the code below.",
-                        TEXT_MUTED,
+                        p_text_muted(),
                         0.0,
                     );
                 }
@@ -3526,13 +4127,13 @@ impl Screens {
                     Align2::CENTER_CENTER,
                     self.pair_code.clone(),
                     font(fonts, true, 28.0),
-                    TEXT_STRONG,
+                    p_text_strong(),
                 );
                 ui.add_space(2.0);
                 ui.label(
                     egui::RichText::new("This code pairs this device for five minutes.")
                         .font(font(fonts, false, 12.0))
-                        .color(TEXT_MUTED),
+                        .color(p_text_muted()),
                 );
                 ui.add_space(6.0);
                 let ips = self.mesh.local_addresses();
@@ -3545,7 +4146,7 @@ impl Screens {
                 ui.label(
                     egui::RichText::new(reachable)
                         .font(font(fonts, false, 12.0))
-                        .color(TEXT_MUTED),
+                        .color(p_text_muted()),
                 );
                 ui.add_space(8.0);
                 ui.add(
@@ -3554,7 +4155,7 @@ impl Screens {
                             "On the other device, open Nexus → Devices → Pair a device and scan this code. Without a camera, choose Enter a code there and type this code.",
                         )
                         .font(font(fonts, false, 12.0))
-                        .color(TEXT_MUTED),
+                        .color(p_text_muted()),
                     )
                     .wrap(),
                 );
@@ -3566,7 +4167,7 @@ impl Screens {
                         "Type the code shown on the other device, with its address and port.",
                     )
                     .font(font(fonts, false, 12.5))
-                    .color(TEXT_MUTED),
+                    .color(p_text_muted()),
                 )
                 .wrap(),
             );
@@ -3579,7 +4180,7 @@ impl Screens {
                     egui::Label::new(
                         egui::RichText::new(error.as_str())
                             .font(font(fonts, false, 12.5))
-                            .color(DANGER),
+                            .color(p_danger()),
                     )
                     .wrap(),
                 );
@@ -3628,7 +4229,7 @@ impl Screens {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(200));
-        let galley = ctx.fonts_mut(|f| f.layout_no_wrap(text.clone(), font(fonts, false, 13.0), TEXT_STRONG));
+        let galley = ctx.fonts_mut(|f| f.layout_no_wrap(text.clone(), font(fonts, false, 13.0), p_text_strong()));
         let width = galley.size().x + 32.0;
         egui::Area::new(egui::Id::new("nexus-toast"))
             .order(egui::Order::Foreground)
@@ -3636,17 +4237,17 @@ impl Screens {
             .interactable(false)
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 38.0), Sense::hover());
-                ui.painter().rect_filled(rect, CornerRadius::same(19), RAISED);
+                ui.painter().rect_filled(rect, CornerRadius::same(19), p_raised());
                 ui.painter().rect_stroke(
                     rect,
                     CornerRadius::same(19),
-                    Stroke::new(1.0, HAIRLINE),
+                    Stroke::new(1.0, p_hairline()),
                     egui::StrokeKind::Inside,
                 );
                 ui.painter().galley(
                     Pos2::new(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
                     galley.clone(),
-                    TEXT_STRONG,
+                    p_text_strong(),
                 );
             });
     }
@@ -3673,7 +4274,7 @@ fn tab_header(
         Align2::LEFT_TOP,
         title,
         font(fonts, true, 22.0),
-        TEXT_STRONG,
+        p_text_strong(),
     );
     if let Some(sub) = subtitle {
         painter.text(
@@ -3681,7 +4282,7 @@ fn tab_header(
             Align2::LEFT_TOP,
             sub,
             font(fonts, false, 12.5),
-            TEXT_MUTED,
+            p_text_muted(),
         );
     }
     let mut clicked = false;
@@ -3692,13 +4293,13 @@ fn tab_header(
         );
         let response = ui.interact(button, ui.id().with(salt), Sense::click());
         if response.hovered() {
-            painter.circle_filled(button.center(), 20.0, RAISED.gamma_multiply(0.6));
+            painter.circle_filled(button.center(), 20.0, p_raised().gamma_multiply(0.6));
         }
         draw_icon(
             &painter,
             Rect::from_center_size(button.center(), egui::vec2(20.0, 20.0)),
             icon,
-            ACCENT,
+            p_accent(),
         );
         clicked = response.clicked();
     }
@@ -3712,20 +4313,20 @@ fn back_header(ui: &mut egui::Ui, fonts: &Fonts, title: &str, salt: &str) -> boo
     let button = Rect::from_min_size(Pos2::new(rect.left() + 12.0, rect.top() + 12.0), egui::vec2(40.0, 40.0));
     let response = ui.interact(button, ui.id().with(salt), Sense::click());
     if response.hovered() {
-        painter.circle_filled(button.center(), 20.0, RAISED.gamma_multiply(0.6));
+        painter.circle_filled(button.center(), 20.0, p_raised().gamma_multiply(0.6));
     }
     draw_icon(
         &painter,
         Rect::from_center_size(button.center(), egui::vec2(20.0, 20.0)),
         Icon::ArrowBack,
-        TEXT_MUTED,
+        p_text_muted(),
     );
     painter.text(
         Pos2::new(rect.left() + 60.0, rect.top() + 18.0),
         Align2::LEFT_TOP,
         title,
         font(fonts, true, 22.0),
-        TEXT_STRONG,
+        p_text_strong(),
     );
     response.clicked()
 }
@@ -3764,7 +4365,7 @@ fn section_label(ui: &mut egui::Ui, fonts: &Fonts, text: &str, first: bool) {
         Align2::LEFT_CENTER,
         text.to_uppercase(),
         font(fonts, true, 11.5),
-        TEXT_MUTED,
+        p_text_muted(),
     );
     ui.add_space(2.0);
 }
@@ -3785,40 +4386,40 @@ fn paint_switch(painter: &egui::Painter, rect: Rect, on: bool) {
     painter.rect_filled(
         track,
         CornerRadius::same(12),
-        if on { ACCENT } else { HAIRLINE },
+        if on { p_accent() } else { p_hairline() },
     );
     let knob_x = if on { track.right() - 12.0 } else { track.left() + 12.0 };
     painter.circle_filled(
         Pos2::new(knob_x, track.center().y),
         9.0,
-        if on { ON_ACCENT } else { TEXT_MUTED },
+        if on { p_on_accent() } else { p_text_muted() },
     );
 }
 
 fn paint_status_dot(painter: &egui::Painter, center: Pos2, online: bool) {
-    painter.circle_filled(center, 4.0, if online { ONLINE } else { OFFLINE });
+    painter.circle_filled(center, 4.0, if online { p_online() } else { p_offline() });
 }
 
 fn paint_tile(painter: &egui::Painter, rect: Rect, icon: Icon, size: f32) {
-    painter.rect_filled(rect, CornerRadius::same(12), RAISED);
+    painter.rect_filled(rect, CornerRadius::same(12), p_raised());
     draw_icon(
         painter,
         Rect::from_center_size(rect.center(), egui::vec2(size, size)),
         icon,
-        TEXT_MUTED,
+        p_text_muted(),
     );
 }
 
 fn fit_text(painter: &egui::Painter, fonts: &Fonts, text: &str, size: f32, max_width: f32) -> String {
     let font_id = font(fonts, true, size);
-    if painter.layout_no_wrap(text.to_string(), font_id.clone(), TEXT_STRONG).size().x <= max_width {
+    if painter.layout_no_wrap(text.to_string(), font_id.clone(), p_text_strong()).size().x <= max_width {
         return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
     let mut keep = chars.len().saturating_sub(1);
     while keep > 1 {
         let candidate: String = format!("{}…", chars[..keep].iter().collect::<String>());
-        if painter.layout_no_wrap(candidate, font_id.clone(), TEXT_STRONG).size().x <= max_width {
+        if painter.layout_no_wrap(candidate, font_id.clone(), p_text_strong()).size().x <= max_width {
             return format!("{}…", chars[..keep].iter().collect::<String>());
         }
         keep -= 1;
@@ -3853,15 +4454,15 @@ fn row_ui(
     let width = ui.available_width().max(40.0);
     let painter = ui.painter().clone();
     let title_color = if danger {
-        DANGER
+        p_danger()
     } else if accent {
-        if enabled { ACCENT } else { TEXT_MUTED }
+        if enabled { p_accent() } else { p_text_muted() }
     } else if enabled {
-        TEXT_STRONG
+        p_text_strong()
     } else {
-        TEXT_MUTED
+        p_text_muted()
     };
-    let meta_color = TEXT_MUTED;
+    let meta_color = p_text_muted();
     let right_pad = 4.0;
     let left_pad = 4.0;
     let tile_span = if leading.is_some() { 40.0 + 12.0 } else { 0.0 };
@@ -3871,14 +4472,14 @@ fn row_ui(
         Trailing::Switch(_) => 54.0,
         Trailing::Text(text) => {
             painter
-                .layout_no_wrap((*text).to_string(), font(fonts, true, 14.0), TEXT_STRONG)
+                .layout_no_wrap((*text).to_string(), font(fonts, true, 14.0), p_text_strong())
                 .size()
                 .x
                 + 12.0
         }
         Trailing::Meta(text) => {
             painter
-                .layout_no_wrap((*text).to_string(), font(fonts, false, 12.5), TEXT_MUTED)
+                .layout_no_wrap((*text).to_string(), font(fonts, false, 12.5), p_text_muted())
                 .size()
                 .x
                 + 12.0
@@ -3907,7 +4508,7 @@ fn row_ui(
         painter.rect_filled(
             rect.shrink2(egui::vec2(0.0, 1.0)),
             CornerRadius::same(12),
-            RAISED.gamma_multiply(0.35),
+            p_raised().gamma_multiply(0.35),
         );
     }
     let content_left = rect.left() + left_pad;
@@ -3938,7 +4539,7 @@ fn row_ui(
                 Pos2::new(right - 10.0, rect.center().y),
                 egui::vec2(20.0, 20.0),
             );
-            draw_icon(&painter, icon_rect, Icon::ChevronRight, TEXT_MUTED);
+            draw_icon(&painter, icon_rect, Icon::ChevronRight, p_text_muted());
         }
         Trailing::Switch(on) => {
             let switch_rect = Rect::from_center_size(
@@ -3951,26 +4552,26 @@ fn row_ui(
             let galley = painter.layout_no_wrap(
                 text.to_string(),
                 font(fonts, true, 14.0),
-                if enabled { TEXT_STRONG } else { TEXT_MUTED },
+                if enabled { p_text_strong() } else { p_text_muted() },
             );
             let w = galley.size().x;
             painter.galley(
                 Pos2::new(right - 8.0 - w, rect.center().y - galley.size().y / 2.0),
                 galley,
-                TEXT_STRONG,
+                p_text_strong(),
             );
         }
         Trailing::Meta(text) => {
             let galley = painter.layout_no_wrap(
                 text.to_string(),
                 font(fonts, false, 12.5),
-                TEXT_MUTED,
+                p_text_muted(),
             );
             let w = galley.size().x;
             painter.galley(
                 Pos2::new(right - 8.0 - w, rect.center().y - galley.size().y / 2.0),
                 galley,
-                TEXT_MUTED,
+                p_text_muted(),
             );
         }
     }
@@ -3990,15 +4591,15 @@ fn filled_button(
     let width = ui.available_width().max(40.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     let fill = if !enabled {
-        RAISED
+        p_raised()
     } else if response.hovered() {
-        ACCENT.gamma_multiply(0.9)
+        p_accent().gamma_multiply(0.9)
     } else {
-        ACCENT
+        p_accent()
     };
     let painter = ui.painter().clone();
     painter.rect_filled(rect, CornerRadius::same((height / 2.0) as u8), fill);
-    let ink = if enabled { ON_ACCENT } else { TEXT_MUTED.gamma_multiply(0.55) };
+    let ink = if enabled { p_on_accent() } else { p_text_muted().gamma_multiply(0.55) };
     let size = if height > 48.0 { 17.0 } else { 14.5 };
     let text_galley = painter.layout_no_wrap(label.to_string(), font(fonts, true, size), ink);
     let text_w = text_galley.size().x;
@@ -4021,6 +4622,53 @@ fn filled_button(
     response.clicked() && enabled
 }
 
+fn compact_button(
+    ui: &mut egui::Ui,
+    fonts: &Fonts,
+    label: &str,
+    filled: bool,
+    width: f32,
+    enabled: bool,
+) -> bool {
+    let height = 36.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
+    let painter = ui.painter().clone();
+    if filled {
+        let fill = if !enabled {
+            p_raised()
+        } else if response.hovered() {
+            p_accent().gamma_multiply(0.9)
+        } else {
+            p_accent()
+        };
+        painter.rect_filled(rect, CornerRadius::same(18), fill);
+    } else {
+        if enabled && response.hovered() {
+            painter.rect_filled(rect, CornerRadius::same(18), p_raised().gamma_multiply(0.45));
+        }
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(18),
+            Stroke::new(1.0, p_hairline()),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let ink = if !enabled {
+        p_text_muted().gamma_multiply(0.55)
+    } else if filled {
+        p_on_accent()
+    } else {
+        p_text_strong()
+    };
+    let galley = painter.layout_no_wrap(label.to_string(), font(fonts, true, 14.0), ink);
+    painter.galley(
+        Pos2::new(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        ink,
+    );
+    response.clicked() && enabled
+}
+
 fn outlined_button(
     ui: &mut egui::Ui,
     fonts: &Fonts,
@@ -4033,15 +4681,15 @@ fn outlined_button(
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     let painter = ui.painter().clone();
     if enabled && response.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(22), RAISED.gamma_multiply(0.45));
+        painter.rect_filled(rect, CornerRadius::same(22), p_raised().gamma_multiply(0.45));
     }
     painter.rect_stroke(
         rect,
         CornerRadius::same(22),
-        Stroke::new(1.0, if enabled { HAIRLINE } else { HAIRLINE.gamma_multiply(0.6) }),
+        Stroke::new(1.0, if enabled { p_hairline() } else { p_hairline().gamma_multiply(0.6) }),
         egui::StrokeKind::Inside,
     );
-    let ink = if enabled { TEXT_STRONG } else { TEXT_MUTED.gamma_multiply(0.55) };
+    let ink = if enabled { p_text_strong() } else { p_text_muted().gamma_multiply(0.55) };
     let text_galley = painter.layout_no_wrap(label.to_string(), font(fonts, true, 14.5), ink);
     let text_w = text_galley.size().x;
     let total = text_w + if icon.is_some() { 28.0 } else { 0.0 };
@@ -4093,20 +4741,20 @@ fn files_device_row(ui: &mut egui::Ui, fonts: &Fonts, device: &Device, online: b
     } else {
         "Offline"
     };
-    let status_galley = painter.layout_no_wrap(status_word.to_string(), font(fonts, false, 12.5), TEXT_MUTED);
+    let status_galley = painter.layout_no_wrap(status_word.to_string(), font(fonts, false, 12.5), p_text_muted());
     let status_w = status_galley.size().x + 6.0 + 8.0;
     let text_x = 4.0 + 52.0;
     let text_w = (width - text_x - status_w - 12.0).max(40.0);
     let name_galley = painter.layout(
         truncate_chars(&device.name, 48),
         font(fonts, true, 15.0),
-        TEXT_STRONG,
+        p_text_strong(),
         text_w,
     );
     let meta_galley = painter.layout(
         parts.join(" · "),
         font(fonts, false, 12.5),
-        TEXT_MUTED,
+        p_text_muted(),
         text_w,
     );
     let total_h = name_galley.size().y + 3.0 + meta_galley.size().y;
@@ -4117,18 +4765,18 @@ fn files_device_row(ui: &mut egui::Ui, fonts: &Fonts, device: &Device, online: b
     paint_tile(&painter, tile, icon, 20.0);
     let top = rect.center().y - total_h / 2.0;
     let name_h = name_galley.size().y;
-    painter.galley(Pos2::new(rect.left() + text_x, top), name_galley, TEXT_STRONG);
+    painter.galley(Pos2::new(rect.left() + text_x, top), name_galley, p_text_strong());
     painter.galley(
         Pos2::new(rect.left() + text_x, top + name_h + 3.0),
         meta_galley,
-        TEXT_MUTED,
+        p_text_muted(),
     );
     let dot_center = Pos2::new(rect.right() - 4.0 - status_galley.size().x - 6.0 - 4.0, top + 9.0);
     paint_status_dot(&painter, dot_center, device.is_this_device || online);
     painter.galley(
         Pos2::new(rect.right() - 4.0 - status_galley.size().x, top + 9.0 - status_galley.size().y / 2.0),
         status_galley,
-        TEXT_MUTED,
+        p_text_muted(),
     );
     response.clicked() && !device.is_this_device
 }
@@ -4145,10 +4793,10 @@ fn files_sort_header(ui: &mut egui::Ui, fonts: &Fonts, newest_first: bool) -> bo
         Align2::LEFT_CENTER,
         "LOCAL FILES",
         font(fonts, true, 11.5),
-        TEXT_MUTED,
+        p_text_muted(),
     );
     let label = if newest_first { "Sort with AI" } else { "Newest first" };
-    let label_galley = painter.layout_no_wrap(label.to_string(), font(fonts, true, 12.0), ACCENT);
+    let label_galley = painter.layout_no_wrap(label.to_string(), font(fonts, true, 12.0), p_accent());
     let label_w = label_galley.size().x;
     let button_w = label_w + 15.0 + 6.0 + 16.0;
     let button = Rect::from_min_size(
@@ -4159,18 +4807,18 @@ fn files_sort_header(ui: &mut egui::Ui, fonts: &Fonts, newest_first: bool) -> bo
         .interact(button, ui.id().with("files-sort-ai"), Sense::click())
         .on_hover_text("Groups by file type on this Rust build.");
     if response.hovered() {
-        painter.rect_filled(button, CornerRadius::same(10), ACCENT.gamma_multiply(0.10));
+        painter.rect_filled(button, CornerRadius::same(10), p_accent().gamma_multiply(0.10));
     }
     draw_icon(
         &painter,
         Rect::from_center_size(Pos2::new(button.left() + 8.0 + 7.5, button.center().y), egui::vec2(15.0, 15.0)),
         Icon::Science,
-        ACCENT,
+        p_accent(),
     );
     painter.galley(
         Pos2::new(button.left() + 8.0 + 15.0 + 6.0, button.center().y - label_galley.size().y / 2.0),
         label_galley,
-        ACCENT,
+        p_accent(),
     );
     response.clicked()
 }
@@ -4185,7 +4833,7 @@ fn folder_header(ui: &mut egui::Ui, fonts: &Fonts, label: &str, trailing: Option
         Align2::LEFT_CENTER,
         label.to_uppercase(),
         font(fonts, true, 11.5),
-        TEXT_MUTED,
+        p_text_muted(),
     );
     if let Some(text) = trailing {
         painter.text(
@@ -4193,7 +4841,7 @@ fn folder_header(ui: &mut egui::Ui, fonts: &Fonts, label: &str, trailing: Option
             Align2::RIGHT_CENTER,
             text,
             font(fonts, false, 12.5),
-            TEXT_MUTED,
+            p_text_muted(),
         );
     }
     ui.add_space(2.0);
@@ -4217,10 +4865,10 @@ fn file_row_with(ui: &mut egui::Ui, fonts: &Fonts, entry: &LocalFileEntry) -> Op
     let name_galley = painter.layout(
         entry.name.clone(),
         font(fonts, true, 15.0),
-        TEXT_STRONG,
+        p_text_strong(),
         text_w,
     );
-    let meta_galley = painter.layout(meta.join(" · "), font(fonts, false, 12.5), TEXT_MUTED, text_w);
+    let meta_galley = painter.layout(meta.join(" · "), font(fonts, false, 12.5), p_text_muted(), text_w);
     let total_h = name_galley.size().y + 3.0 + meta_galley.size().y;
     let height = (total_h + 18.0).max(58.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
@@ -4234,7 +4882,7 @@ fn file_row_with(ui: &mut egui::Ui, fonts: &Fonts, entry: &LocalFileEntry) -> Op
         Sense::click(),
     );
     if response.hovered() || more_response.hovered() {
-        painter.rect_filled(rect.shrink2(egui::vec2(0.0, 1.0)), CornerRadius::same(12), RAISED.gamma_multiply(0.3));
+        painter.rect_filled(rect.shrink2(egui::vec2(0.0, 1.0)), CornerRadius::same(12), p_raised().gamma_multiply(0.3));
     }
     let ext = entry.extension();
     let icon = if entry.is_image() {
@@ -4253,18 +4901,18 @@ fn file_row_with(ui: &mut egui::Ui, fonts: &Fonts, entry: &LocalFileEntry) -> Op
     let tile = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.center().y - 19.0), egui::vec2(38.0, 38.0));
     paint_tile(&painter, tile, icon, 20.0);
     if more_response.hovered() {
-        painter.circle_filled(more.center(), 16.0, RAISED.gamma_multiply(0.5));
+        painter.circle_filled(more.center(), 16.0, p_raised().gamma_multiply(0.5));
     }
     for dx in [-5.0_f32, 0.0, 5.0] {
-        painter.circle_filled(Pos2::new(more.center().x + dx, more.center().y), 1.6, TEXT_MUTED);
+        painter.circle_filled(Pos2::new(more.center().x + dx, more.center().y), 1.6, p_text_muted());
     }
     let text_x = rect.left() + text_x_off;
     let top = rect.center().y - total_h / 2.0;
-    painter.galley(Pos2::new(text_x, top), name_galley.clone(), TEXT_STRONG);
+    painter.galley(Pos2::new(text_x, top), name_galley.clone(), p_text_strong());
     painter.galley(
         Pos2::new(text_x, top + name_galley.size().y + 3.0),
         meta_galley,
-        TEXT_MUTED,
+        p_text_muted(),
     );
     if more_response.clicked() {
         return Some(FileRowAction::Menu);
@@ -4326,9 +4974,9 @@ fn device_card(
         || device.id == "example-pc"
         || device.id == "example-mac";
     let frame = egui::Frame::new()
-        .fill(SURFACE)
+        .fill(p_surface())
         .corner_radius(CornerRadius::same(16))
-        .stroke(Stroke::new(1.0, HAIRLINE))
+        .stroke(Stroke::new(1.0, p_hairline()))
         .inner_margin(Margin {
             left: 16,
             right: 12,
@@ -4352,7 +5000,7 @@ fn device_card(
         let status_galley = painter.layout_no_wrap(
             if online { "Online".to_string() } else { "Offline".to_string() },
             font(fonts, false, 11.5),
-            TEXT_MUTED,
+            p_text_muted(),
         );
         let right_col_w = if self_device {
             status_galley.size().x + 6.0 + 8.0
@@ -4365,9 +5013,9 @@ fn device_card(
         let name_galley = painter.layout_no_wrap(
             truncate_chars(&device.name, 42),
             font(fonts, true, 16.5),
-            TEXT_STRONG,
+            p_text_strong(),
         );
-        let meta_galley = painter.layout(detail.clone(), font(fonts, false, 12.0), TEXT_MUTED, text_w);
+        let meta_galley = painter.layout(detail.clone(), font(fonts, false, 12.0), p_text_muted(), text_w);
         let meta_h = meta_galley.size().y;
         let addr_galley = if self_device {
             None
@@ -4376,9 +5024,9 @@ fn device_card(
                 address.clone(),
                 font(fonts, false, 11.5),
                 if device.addresses.is_empty() {
-                    TEXT_MUTED.gamma_multiply(0.7)
+                    p_text_muted().gamma_multiply(0.7)
                 } else {
-                    TEXT_MUTED
+                    p_text_muted()
                 },
                 text_w,
             ))
@@ -4394,7 +5042,7 @@ fn device_card(
         painter.rect_filled(
             tile,
             CornerRadius::same(14),
-            if online { ONLINE.gamma_multiply(0.12) } else { RAISED },
+            if online { p_online().gamma_multiply(0.12) } else { p_raised() },
         );
         let icon = if self_device {
             Icon::Phone
@@ -4409,15 +5057,15 @@ fn device_card(
             &painter,
             Rect::from_center_size(tile.center(), egui::vec2(24.0, 24.0)),
             icon,
-            if online { ONLINE } else { TEXT_MUTED },
+            if online { p_online() } else { p_text_muted() },
         );
         let tx = top.left() + text_x;
-        painter.galley(Pos2::new(tx, top.top()), name_galley, TEXT_STRONG);
+        painter.galley(Pos2::new(tx, top.top()), name_galley, p_text_strong());
         let meta_top = top.top() + 24.0;
-        painter.galley(Pos2::new(tx, meta_top), meta_galley, TEXT_MUTED);
+        painter.galley(Pos2::new(tx, meta_top), meta_galley, p_text_muted());
         if let Some(galley) = addr_galley {
             let addr_top = meta_top + meta_h + 2.0;
-            painter.galley(Pos2::new(tx, addr_top), galley, TEXT_MUTED);
+            painter.galley(Pos2::new(tx, addr_top), galley, p_text_muted());
         }
         let status_x = top.right() - status_galley.size().x;
         let dot_center = Pos2::new(status_x - 6.0 - 4.0, top.top() + 9.0);
@@ -4425,7 +5073,7 @@ fn device_card(
         painter.galley(
             Pos2::new(status_x, top.top() + 9.0 - status_galley.size().y / 2.0),
             status_galley,
-            TEXT_MUTED,
+            p_text_muted(),
         );
         if !self_device {
             let button = Rect::from_min_size(
@@ -4434,20 +5082,20 @@ fn device_card(
             );
             let response = ui.interact(button, ui.id().with(("unpair", device.id.as_str())), Sense::click());
             if response.hovered() {
-                painter.rect_filled(button, CornerRadius::same(8), DANGER.gamma_multiply(0.12));
+                painter.rect_filled(button, CornerRadius::same(8), p_danger().gamma_multiply(0.12));
             }
             draw_icon(
                 &painter,
                 Rect::from_center_size(Pos2::new(button.left() + 8.0 + 8.0, button.center().y), egui::vec2(16.0, 16.0)),
                 Icon::LinkOff,
-                DANGER,
+                p_danger(),
             );
             painter.text(
                 Pos2::new(button.left() + 8.0 + 16.0 + 4.0, button.center().y),
                 Align2::LEFT_CENTER,
                 "Unpair",
                 font(fonts, false, 12.5),
-                DANGER,
+                p_danger(),
             );
             if response.clicked() {
                 event = CardEvent::Unpair;
@@ -4460,20 +5108,20 @@ fn device_card(
                 let (line, response) = ui.allocate_exact_size(egui::vec2(width, 20.0), Sense::click());
                 let painter = ui.painter().clone();
                 if response.hovered() {
-                    painter.rect_filled(line, CornerRadius::same(8), RAISED.gamma_multiply(0.3));
+                    painter.rect_filled(line, CornerRadius::same(8), p_raised().gamma_multiply(0.3));
                 }
                 draw_icon(
                     &painter,
                     Rect::from_center_size(Pos2::new(line.left() + 7.0, line.center().y), egui::vec2(14.0, 14.0)),
                     Icon::LinkOff,
-                    ACCENT,
+                    p_accent(),
                 );
                 painter.text(
                     Pos2::new(line.left() + 6.0 + 14.0, line.center().y),
                     Align2::LEFT_CENTER,
                     "Not connected · pair again",
                     font(fonts, true, 11.5),
-                    ACCENT,
+                    p_accent(),
                 );
                 if response.clicked() {
                     event = CardEvent::PairAgain;
@@ -4490,7 +5138,7 @@ fn device_card(
                     Align2::LEFT_CENTER,
                     caps_text,
                     font(fonts, false, 11.5),
-                    TEXT_MUTED,
+                    p_text_muted(),
                 );
             }
             ui.add_space(8.0);
@@ -4531,15 +5179,15 @@ fn device_card(
                     rect,
                     CornerRadius::same(12),
                     if enabled && response.hovered() {
-                        HAIRLINE
+                        p_hairline()
                     } else {
-                        RAISED
+                        p_raised()
                     },
                 );
                 let ink = if enabled {
-                    TEXT_STRONG
+                    p_text_strong()
                 } else {
-                    TEXT_MUTED.gamma_multiply(0.45)
+                    p_text_muted().gamma_multiply(0.45)
                 };
                 let max_label_w = (button_w - 26.0 - 16.0).max(24.0);
                 let fitted = fit_text(&painter, fonts, label, 11.5, max_label_w);
@@ -4590,35 +5238,36 @@ fn paint_theme_swatch(painter: &egui::Painter, rect: Rect, theme: &ThemeSpec) {
     painter.rect_filled(bar, CornerRadius::same(2), theme.primary);
 }
 
-fn theme_row(ui: &mut egui::Ui, fonts: &Fonts, name: &str, kind: &str) -> bool {
+fn theme_row(ui: &mut egui::Ui, fonts: &Fonts, theme: &ThemeSpec, kind: &str) -> bool {
+    let name = theme.name;
     let width = ui.available_width().max(40.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 64.0), Sense::click());
     let painter = ui.painter().clone();
     if response.hovered() {
-        painter.rect_filled(rect.shrink2(egui::vec2(0.0, 1.0)), CornerRadius::same(12), RAISED.gamma_multiply(0.35));
+        painter.rect_filled(rect.shrink2(egui::vec2(0.0, 1.0)), CornerRadius::same(12), p_raised().gamma_multiply(0.35));
     }
     let swatch = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.center().y - 20.0), egui::vec2(40.0, 40.0));
-    paint_theme_swatch(&painter, swatch, &BUILT_IN_THEMES[0]);
+    paint_theme_swatch(&painter, swatch, theme);
     let text_x = swatch.right() + 12.0;
     painter.text(
         Pos2::new(text_x, rect.center().y - 11.0),
         Align2::LEFT_CENTER,
         "Theme",
         font(fonts, true, 15.0),
-        TEXT_STRONG,
+        p_text_strong(),
     );
     painter.text(
         Pos2::new(text_x, rect.center().y + 10.0),
         Align2::LEFT_CENTER,
         format!("{name} · {kind} · choose theme"),
         font(fonts, false, 12.5),
-        TEXT_MUTED,
+        p_text_muted(),
     );
     draw_icon(
         &painter,
         Rect::from_center_size(Pos2::new(rect.right() - 14.0, rect.center().y), egui::vec2(20.0, 20.0)),
         Icon::ChevronRight,
-        TEXT_MUTED,
+        p_text_muted(),
     );
     response.clicked()
 }
@@ -4633,13 +5282,13 @@ fn ai_status_row(ui: &mut egui::Ui, fonts: &Fonts, status: &str) {
     let galley = painter.layout(
         status.to_string(),
         font(fonts, true, 17.0),
-        TEXT_STRONG,
+        p_text_strong(),
         (rect.right() - text_x).max(40.0),
     );
     painter.galley(
         Pos2::new(text_x, rect.center().y - galley.size().y / 2.0),
         galley,
-        TEXT_STRONG,
+        p_text_strong(),
     );
 }
 
@@ -4655,23 +5304,23 @@ fn system_prompt_block(
     let tile = Rect::from_min_size(Pos2::new(header.left() + 4.0, header.center().y - 20.0), egui::vec2(40.0, 40.0));
     paint_tile(&painter, tile, Icon::Doc, 20.0);
     let text_x = tile.right() + 12.0;
-    let title_galley = painter.layout_no_wrap("System prompt".to_string(), font(fonts, true, 15.0), TEXT_STRONG);
+    let title_galley = painter.layout_no_wrap("System prompt".to_string(), font(fonts, true, 15.0), p_text_strong());
     let title_h = title_galley.size().y;
     let desc = painter.layout(
         "Applies to every chat. Example: “The user’s name is TVCraft. Always answer in French.”".to_string(),
         font(fonts, false, 12.5),
-        TEXT_MUTED,
+        p_text_muted(),
         (width - 4.0 - 52.0).max(40.0),
     );
     let total_h = title_h + 3.0 + desc.size().y;
     let top = header.center().y - total_h / 2.0;
-    painter.galley(Pos2::new(text_x, top), title_galley, TEXT_STRONG);
-    painter.galley(Pos2::new(text_x, top + title_h + 3.0), desc, TEXT_MUTED);
+    painter.galley(Pos2::new(text_x, top), title_galley, p_text_strong());
+    painter.galley(Pos2::new(text_x, top + title_h + 3.0), desc, p_text_muted());
     ui.add_space(4.0);
     let frame = egui::Frame::new()
-        .fill(SURFACE)
+        .fill(p_surface())
         .corner_radius(CornerRadius::same(12))
-        .stroke(Stroke::new(1.0, HAIRLINE))
+        .stroke(Stroke::new(1.0, p_hairline()))
         .inner_margin(Margin::symmetric(10, 8));
     let mut changed = false;
     frame.show(ui, |ui| {
@@ -4679,7 +5328,7 @@ fn system_prompt_block(
             egui::TextEdit::multiline(prompt)
                 .hint_text("Custom instructions for Nexus")
                 .font(font(fonts, false, 14.0))
-                .text_color(TEXT_STRONG)
+                .text_color(p_text_strong())
                 .frame(egui::Frame::NONE)
                 .desired_width(f32::INFINITY)
                 .desired_rows(2)
@@ -4705,7 +5354,7 @@ fn system_prompt_block(
         ui,
         fonts,
         "Note: Small on-device models may ignore complex instructions. For best results, keep it brief (e.g., 'My name is TVCraft').",
-        TEXT_MUTED,
+        p_text_muted(),
         4.0,
     );
 }
@@ -4740,12 +5389,12 @@ fn modal_buttons(
             cancel_clicked = true;
         }
         if response.hovered() {
-            painter.rect_filled(cancel_rect, CornerRadius::same(22), RAISED.gamma_multiply(0.45));
+            painter.rect_filled(cancel_rect, CornerRadius::same(22), p_raised().gamma_multiply(0.45));
         }
         painter.rect_stroke(
             cancel_rect,
             CornerRadius::same(22),
-            Stroke::new(1.0, HAIRLINE),
+            Stroke::new(1.0, p_hairline()),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -4753,18 +5402,18 @@ fn modal_buttons(
             Align2::CENTER_CENTER,
             cancel,
             font(fonts, true, 14.5),
-            TEXT_STRONG,
+            p_text_strong(),
         );
         x += button_w + gap;
     }
     let confirm_rect = Rect::from_min_size(Pos2::new(x, rect.top()), egui::vec2(if count > 1.0 { button_w } else { width }, 44.0));
     let response = ui.interact(confirm_rect, ui.id().with("modal-confirm"), Sense::click());
     let fill = if danger {
-        if response.hovered() { DANGER.gamma_multiply(0.9) } else { DANGER }
+        if response.hovered() { p_danger().gamma_multiply(0.9) } else { p_danger() }
     } else if response.hovered() {
-        ACCENT.gamma_multiply(0.9)
+        p_accent().gamma_multiply(0.9)
     } else {
-        ACCENT
+        p_accent()
     };
     painter.rect_filled(confirm_rect, CornerRadius::same(22), fill);
     painter.text(
@@ -4772,7 +5421,7 @@ fn modal_buttons(
         Align2::CENTER_CENTER,
         confirm_label,
         font(fonts, true, 14.5),
-        ON_ACCENT,
+        p_on_accent(),
     );
     if response.clicked() {
         return ModalChoice::Confirm;
@@ -4792,16 +5441,16 @@ fn pair_tab(ui: &mut egui::Ui, fonts: &Fonts, label: &str, selected: bool) -> bo
         rect,
         CornerRadius::same(10),
         if selected {
-            ACCENT.gamma_multiply(0.22)
+            p_accent().gamma_multiply(0.22)
         } else {
-            RAISED.gamma_multiply(0.35)
+            p_raised().gamma_multiply(0.35)
         },
     );
     if selected {
         painter.rect_stroke(
             rect,
             CornerRadius::same(10),
-            Stroke::new(1.0, ACCENT.gamma_multiply(0.6)),
+            Stroke::new(1.0, p_accent().gamma_multiply(0.6)),
             egui::StrokeKind::Inside,
         );
     }
@@ -4810,7 +5459,7 @@ fn pair_tab(ui: &mut egui::Ui, fonts: &Fonts, label: &str, selected: bool) -> bo
         Align2::CENTER_CENTER,
         label,
         font(fonts, true, 13.0),
-        if selected { ACCENT } else { TEXT_MUTED },
+        if selected { p_accent() } else { p_text_muted() },
     );
     response.clicked()
 }
@@ -4820,19 +5469,19 @@ fn pair_field(ui: &mut egui::Ui, fonts: &Fonts, label: &str, hint: &str, value: 
     ui.label(
         egui::RichText::new(label)
             .font(font(fonts, true, 12.0))
-            .color(TEXT_MUTED),
+            .color(p_text_muted()),
     );
     egui::Frame::new()
-        .fill(RAISED.gamma_multiply(0.45))
+        .fill(p_raised().gamma_multiply(0.45))
         .corner_radius(CornerRadius::same(10))
-        .stroke(Stroke::new(1.0, HAIRLINE))
+        .stroke(Stroke::new(1.0, p_hairline()))
         .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.add(
                 egui::TextEdit::singleline(value)
                     .hint_text(hint)
                     .font(font(fonts, false, 14.0))
-                    .text_color(TEXT_STRONG)
+                    .text_color(p_text_strong())
                     .frame(egui::Frame::NONE)
                     .desired_width(f32::INFINITY),
             );
@@ -4845,7 +5494,7 @@ fn modal_action_row(ui: &mut egui::Ui, fonts: &Fonts, label: &str, icon: Icon, c
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 44.0), Sense::click());
     let painter = ui.painter().clone();
     if response.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(12), RAISED.gamma_multiply(0.4));
+        painter.rect_filled(rect, CornerRadius::same(12), p_raised().gamma_multiply(0.4));
     }
     draw_icon(
         &painter,
@@ -4868,7 +5517,7 @@ fn theme_picker_row(ui: &mut egui::Ui, fonts: &Fonts, theme: &ThemeSpec, selecte
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 58.0), Sense::click());
     let painter = ui.painter().clone();
     if response.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(12), RAISED.gamma_multiply(0.4));
+        painter.rect_filled(rect, CornerRadius::same(12), p_raised().gamma_multiply(0.4));
     }
     let swatch = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.center().y - 20.0), egui::vec2(40.0, 40.0));
     paint_theme_swatch(&painter, swatch, theme);
@@ -4877,21 +5526,21 @@ fn theme_picker_row(ui: &mut egui::Ui, fonts: &Fonts, theme: &ThemeSpec, selecte
         Align2::LEFT_CENTER,
         theme.name,
         font(fonts, true, 15.0),
-        TEXT_STRONG,
+        p_text_strong(),
     );
     painter.text(
         Pos2::new(swatch.right() + 12.0, rect.center().y + 10.0),
         Align2::LEFT_CENTER,
         "Built-in",
         font(fonts, false, 12.0),
-        TEXT_MUTED,
+        p_text_muted(),
     );
     if selected {
         draw_icon(
             &painter,
             Rect::from_center_size(Pos2::new(rect.right() - 16.0, rect.center().y), egui::vec2(20.0, 20.0)),
             Icon::Check,
-            ACCENT,
+            p_accent(),
         );
     }
     response.clicked()
@@ -4928,6 +5577,52 @@ fn string_set(value: Option<&serde_json::Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn permission_phrase(permission: &str, platform: &str) -> &'static str {
+    let phone = platform == "android" || platform == "ios";
+    match permission {
+        "controlActions" if phone => "control phone actions",
+        "controlActions" => "control the PC",
+        "readScreen" => "read the screen",
+        "readFiles" => "read files on this device",
+        "answerHere" => "let Nexus answer here",
+        "shareAiModel" => "share this device's AI model",
+        "syncChats" => "sync chats",
+        "runSplitModels" => "help run split AI models",
+        _ => "use this device",
+    }
+}
+
+fn remote_download_path(name: &str) -> PathBuf {
+    let dir = nexus::download_dir();
+    let clean = std::path::Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download");
+    let first = dir.join(clean);
+    if !first.exists() {
+        return first;
+    }
+    let stem = std::path::Path::new(clean)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(clean);
+    let ext = std::path::Path::new(clean)
+        .extension()
+        .and_then(|s| s.to_str());
+    for index in 1..10_000u32 {
+        let file = match ext {
+            Some(ext) if !ext.is_empty() => format!("{stem} ({index}).{ext}"),
+            _ => format!("{stem} ({index})"),
+        };
+        let candidate = dir.join(file);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{clean}.{}", chrono::Local::now().timestamp()))
 }
 
 fn permission_label(permission: &str, platform: &str) -> &'static str {
@@ -5213,7 +5908,7 @@ fn gallery_model_row(ui: &mut egui::Ui, fonts: &Fonts, model: &str, current: boo
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 52.0), Sense::click());
     let painter = ui.painter().clone();
     if response.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(12), RAISED.gamma_multiply(0.4));
+        painter.rect_filled(rect, CornerRadius::same(12), p_raised().gamma_multiply(0.4));
     }
     let tile = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.center().y - 18.0), egui::vec2(36.0, 36.0));
     paint_tile(&painter, tile, Icon::Robot, 20.0);
@@ -5222,14 +5917,14 @@ fn gallery_model_row(ui: &mut egui::Ui, fonts: &Fonts, model: &str, current: boo
         Align2::LEFT_CENTER,
         truncate_chars(model, 36),
         font(fonts, true, 14.5),
-        if current { ACCENT } else { TEXT_STRONG },
+        if current { p_accent() } else { p_text_strong() },
     );
     if current {
         draw_icon(
             &painter,
             Rect::from_center_size(Pos2::new(rect.right() - 16.0, rect.center().y), egui::vec2(20.0, 20.0)),
             Icon::Check,
-            ACCENT,
+            p_accent(),
         );
     }
     response.clicked()

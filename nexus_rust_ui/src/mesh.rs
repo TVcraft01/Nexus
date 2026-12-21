@@ -80,6 +80,34 @@ pub struct PairingSession {
 }
 
 #[derive(Clone, Debug)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+    pub dir: bool,
+    pub modified: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingPermissionRequest {
+    pub id: String,
+    pub from_id: String,
+    pub from_name: String,
+    pub permissions: Vec<String>,
+    pub reason: String,
+}
+
+const KNOWN_PERMISSIONS: [&str; 7] = [
+    "controlActions",
+    "readScreen",
+    "readFiles",
+    "answerHere",
+    "shareAiModel",
+    "syncChats",
+    "runSplitModels",
+];
+
+#[derive(Clone, Debug)]
 pub struct PendingClipboard {
     pub text: String,
     pub from_name: String,
@@ -119,8 +147,10 @@ struct Inner {
     clipboard_busy: bool,
     clipboard_result: Option<Result<(usize, usize), String>>,
     clipboard_handle: Option<arboard::Clipboard>,
+    pending_permission_requests: Vec<PendingPermissionRequest>,
 }
 
+#[derive(Clone)]
 pub struct MeshService {
     shared: Arc<Mutex<Inner>>,
     stop: Arc<AtomicBool>,
@@ -241,6 +271,7 @@ impl MeshService {
             clipboard_busy: false,
             clipboard_result: None,
             clipboard_handle: None,
+            pending_permission_requests: Vec::new(),
         };
         let shared = Arc::new(Mutex::new(inner));
         let stop = Arc::new(AtomicBool::new(false));
@@ -778,6 +809,401 @@ impl MeshService {
             inner.clipboard_result = Some(Ok((sent, total)));
         });
     }
+
+    // ------------------------------------------------------------------
+    // Permissions over the mesh channel
+    // ------------------------------------------------------------------
+
+    pub fn pending_permission_request(&self) -> Option<PendingPermissionRequest> {
+        self.shared
+            .lock()
+            .unwrap()
+            .pending_permission_requests
+            .first()
+            .cloned()
+    }
+
+    pub fn request_permission(&self, peer_id: &str, permission: &str, reason: &str) -> bool {
+        let Some(peer) = self.shared.lock().unwrap().peers.get(peer_id).cloned() else {
+            return false;
+        };
+        if peer.secret.is_empty() {
+            return false;
+        }
+        let self_id = self.shared.lock().unwrap().id.clone();
+        let key = session_key(&peer.secret, &self_id, &peer.id);
+        let request_id = format!(
+            "perm-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_micros())
+                .unwrap_or(0)
+        );
+        let mut payload = json!({
+            "requestId": request_id,
+            "permissions": [permission],
+        });
+        if !reason.is_empty() {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("reason".to_string(), Value::String(reason.to_string()));
+            }
+        }
+        let msg = json!({
+            "type": "permission.request",
+            "from": self_id,
+            "to": peer.id,
+            "payload": payload,
+            "id": random_id(),
+            "ts": now_ms(),
+        });
+        send_plain_encrypted_once(&peer, &msg, &key)
+    }
+
+    pub fn answer_permission_request(
+        &self,
+        request: &PendingPermissionRequest,
+        allow: bool,
+    ) -> Result<(), String> {
+        if allow {
+            let mut current: Vec<String> = state_grants("devicePermissions", &request.from_id);
+            for permission in &request.permissions {
+                if KNOWN_PERMISSIONS.contains(&permission.as_str()) && !current.contains(permission) {
+                    current.push(permission.clone());
+                }
+            }
+            current.sort();
+            set_state_grants("devicePermissions", &request.from_id, &current)?;
+        }
+        let granted = state_grants("devicePermissions", &request.from_id);
+        let peer = self.shared.lock().unwrap().peers.get(&request.from_id).cloned();
+        {
+            let mut inner = self.shared.lock().unwrap();
+            inner
+                .pending_permission_requests
+                .retain(|item| item.id != request.id);
+        }
+        if let Some(peer) = peer {
+            if peer.secret.is_empty() {
+                return Ok(());
+            }
+            let self_id = self.shared.lock().unwrap().id.clone();
+            let key = session_key(&peer.secret, &self_id, &peer.id);
+            let answer = json!({
+                "type": "permission.answer",
+                "from": self_id,
+                "to": peer.id,
+                "payload": {
+                    "requestId": request.id,
+                    "answer": if allow { "allowed" } else { "notNow" },
+                    "granted": granted,
+                },
+                "id": random_id(),
+                "ts": now_ms(),
+            });
+            let self_id_state = self.shared.lock().unwrap().id.clone();
+            let state = json!({
+                "type": "permission.state",
+                "from": self_id_state,
+                "to": peer.id,
+                "payload": { "granted": state_grants("devicePermissions", &request.from_id) },
+                "id": random_id(),
+                "ts": now_ms(),
+            });
+            thread::spawn(move || {
+                let _ = send_plain_encrypted_once(&peer, &answer, &key);
+                if allow {
+                    let _ = send_plain_encrypted_once(&peer, &state, &key);
+                }
+            });
+        }
+        Ok(())
+    }
+
+    pub fn notify_permission_state(&self, peer_id: &str) {
+        let Some(peer) = self.shared.lock().unwrap().peers.get(peer_id).cloned() else {
+            return;
+        };
+        if peer.secret.is_empty() {
+            return;
+        }
+        let self_id = self.shared.lock().unwrap().id.clone();
+        let key = session_key(&peer.secret, &self_id, &peer.id);
+        let msg = json!({
+            "type": "permission.state",
+            "from": self_id,
+            "to": peer.id,
+            "payload": { "granted": state_grants("devicePermissions", &peer.id) },
+            "id": random_id(),
+            "ts": now_ms(),
+        });
+        thread::spawn(move || {
+            let _ = send_plain_encrypted_once(&peer, &msg, &key);
+        });
+    }
+
+    pub fn request_permission_state(&self, peer_id: &str) {
+        let Some(peer) = self.shared.lock().unwrap().peers.get(peer_id).cloned() else {
+            return;
+        };
+        if peer.secret.is_empty() {
+            return;
+        }
+        let self_id = self.shared.lock().unwrap().id.clone();
+        let key = session_key(&peer.secret, &self_id, &peer.id);
+        let msg = json!({
+            "type": "permission.state",
+            "from": self_id,
+            "to": peer.id,
+            "payload": {
+                "granted": state_grants("devicePermissions", &peer.id),
+                "request": true,
+            },
+            "id": random_id(),
+            "ts": now_ms(),
+        });
+        thread::spawn(move || {
+            let _ = request_and_collect_state(&peer, &msg, &key);
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Remote files over the mesh channel
+    // ------------------------------------------------------------------
+
+    pub fn list_remote_files(&self, peer_id: &str, path: &str) -> Result<Vec<RemoteEntry>, String> {
+        let Some(peer) = self.shared.lock().unwrap().peers.get(peer_id).cloned() else {
+            return Err("Could not reach that device.".to_string());
+        };
+        if peer.secret.is_empty() {
+            return Err(format!("Could not reach {}.", peer.name));
+        }
+        let self_id = self.shared.lock().unwrap().id.clone();
+        let key = session_key(&peer.secret, &self_id, &peer.id);
+        let req = random_id();
+        let msg = json!({
+            "type": "file.list",
+            "from": self_id,
+            "to": peer.id,
+            "payload": { "req": req, "path": path },
+            "id": random_id(),
+            "ts": now_ms(),
+        });
+        let targets = peer_targets(&peer);
+        if targets.is_empty() {
+            return Err(format!("Could not reach {}.", peer.name));
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut connected = false;
+        for (address, port) in &targets {
+            let Ok(socket_addr) = format!("{address}:{port}").parse::<SocketAddr>() else {
+                continue;
+            };
+            let Ok(mut stream) = TcpStream::connect_timeout(&socket_addr, Duration::from_secs(2)) else {
+                continue;
+            };
+            connected = true;
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+            if !send_encrypted(&mut stream, &msg, &key) {
+                continue;
+            }
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(format!(
+                        "Timed out reading {}.",
+                        if path.is_empty() { "home" } else { path }
+                    ));
+                }
+                let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
+                match read_frame(&mut stream) {
+                    Ok(Some(bytes)) => {
+                        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { continue };
+                        let Some(enc) = value.get("enc").and_then(|v| v.as_str()) else { continue };
+                        let Ok(raw) = STANDARD.decode(enc) else { continue };
+                        let Some(clear) = decrypt_bytes(&raw, &key) else { continue };
+                        let Ok(reply) = serde_json::from_slice::<Value>(&clear) else { continue };
+                        let typ = reply.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        let payload = reply.get("payload").cloned().unwrap_or(Value::Null);
+                        if payload.get("req").and_then(|v| v.as_str()) != Some(req.as_str()) {
+                            continue;
+                        }
+                        if typ == "file.error" {
+                            return Err(payload
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Could not read that folder.")
+                                .to_string());
+                        }
+                        if typ == "file.list.result" {
+                            let mut entries = Vec::new();
+                            for item in payload
+                                .get("entries")
+                                .and_then(|v| v.as_array())
+                                .into_iter()
+                                .flatten()
+                            {
+                                entries.push(RemoteEntry {
+                                    name: item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                    path: item.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                    size: item.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                                    dir: item.get("dir").and_then(|v| v.as_bool()).unwrap_or(false),
+                                    modified: item.get("modified").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                });
+                            }
+                            return Ok(entries);
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            || error.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        return Err(format!(
+                            "Timed out reading {}.",
+                            if path.is_empty() { "home" } else { path }
+                        ));
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        if connected {
+            Err(format!("Timed out reading {}.", if path.is_empty() { "home" } else { path }))
+        } else {
+            Err(format!("Could not reach {}.", peer.name))
+        }
+    }
+
+    pub fn pull_remote_file<F: FnMut(u64, u64)>(
+        &self,
+        peer_id: &str,
+        remote_path: &str,
+        save_path: &std::path::Path,
+        mut on_progress: F,
+    ) -> Result<u64, String> {
+        let Some(peer) = self.shared.lock().unwrap().peers.get(peer_id).cloned() else {
+            return Err("Could not reach that device.".to_string());
+        };
+        if peer.secret.is_empty() {
+            return Err(format!("Could not reach {}.", peer.name));
+        }
+        let self_id = self.shared.lock().unwrap().id.clone();
+        let key = session_key(&peer.secret, &self_id, &peer.id);
+        let req = random_id();
+        let msg = json!({
+            "type": "file.get",
+            "from": self_id,
+            "to": peer.id,
+            "payload": { "req": req, "path": remote_path },
+            "id": random_id(),
+            "ts": now_ms(),
+        });
+        let targets = peer_targets(&peer);
+        if targets.is_empty() {
+            return Err(format!("Could not reach {}.", peer.name));
+        }
+        let temp_path = save_path.with_extension(format!(
+            "{}",
+            save_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|ext| format!("{ext}.part"))
+                .unwrap_or_else(|| "part".to_string())
+        ));
+        let result = (|| -> Result<u64, String> {
+            let mut stream: Option<TcpStream> = None;
+            for (address, port) in &targets {
+                let Ok(socket_addr) = format!("{address}:{port}").parse::<SocketAddr>() else {
+                    continue;
+                };
+                let Ok(mut candidate) = TcpStream::connect_timeout(&socket_addr, Duration::from_secs(2)) else {
+                    continue;
+                };
+                let _ = candidate.set_write_timeout(Some(Duration::from_secs(3)));
+                if send_encrypted(&mut candidate, &msg, &key) {
+                    stream = Some(candidate);
+                    break;
+                }
+            }
+            let Some(mut stream) = stream else {
+                return Err(format!("Could not reach {}.", peer.name));
+            };
+            let mut file = std::fs::File::create(&temp_path)
+                .map_err(|error| format!("Could not save the file: {error}."))?;
+            let started = Instant::now();
+            let mut received: u64 = 0;
+            loop {
+                let now = Instant::now();
+                if started.elapsed() > Duration::from_secs(120) {
+                    return Err(format!("The transfer stalled — the connection to {} was lost.", peer.name));
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                match read_frame(&mut stream) {
+                    Ok(Some(bytes)) => {
+                        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { continue };
+                        let Some(enc) = value.get("enc").and_then(|v| v.as_str()) else { continue };
+                        let Ok(raw) = STANDARD.decode(enc) else { continue };
+                        let Some(clear) = decrypt_bytes(&raw, &key) else { continue };
+                        let Ok(reply) = serde_json::from_slice::<Value>(&clear) else { continue };
+                        let typ = reply.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        let payload = reply.get("payload").cloned().unwrap_or(Value::Null);
+                        if payload.get("req").and_then(|v| v.as_str()) != Some(req.as_str()) {
+                            continue;
+                        }
+                        if typ == "file.error" {
+                            return Err(payload
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unknown error")
+                                .to_string());
+                        }
+                        if typ != "file.chunk" {
+                            continue;
+                        }
+                        let data = payload
+                            .get("data")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| STANDARD.decode(s).ok())
+                            .unwrap_or_default();
+                        if !data.is_empty() {
+                            file.write_all(&data)
+                                .map_err(|error| format!("Could not save the file: {error}."))?;
+                            received += data.len() as u64;
+                        }
+                        let total = payload.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+                        on_progress(received, total);
+                        if payload.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            file.flush().ok();
+                            drop(file);
+                            std::fs::rename(&temp_path, save_path)
+                                .map_err(|error| format!("Could not save the file: {error}."))?;
+                            return Ok(received);
+                        }
+                    }
+                    Ok(None) => {
+                        return Err(format!("The transfer stalled — the connection to {} was lost.", peer.name));
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            || error.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        return Err(if received == 0 {
+                            format!("Timed out waiting for {}.", peer.name)
+                        } else {
+                            format!("The transfer stalled — the connection to {} was lost.", peer.name)
+                        });
+                    }
+                    Err(_) => {
+                        return Err(format!("The transfer stalled — the connection to {} was lost.", peer.name));
+                    }
+                }
+            }
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp_path);
+        }
+        result
+    }
 }
 
 fn write_local_clipboard(text: &str) -> bool {
@@ -982,7 +1408,8 @@ fn handle_encrypted(stream: &mut TcpStream, enc: &str, shared: &Arc<Mutex<Inner>
         if peer.secret.is_empty() {
             continue;
         }
-        if let Some(clear) = decrypt_bytes(&raw, &session_key(&peer.secret, &self_id, &peer.id)) {
+        let key = session_key(&peer.secret, &self_id, &peer.id);
+        if let Some(clear) = decrypt_bytes(&raw, &key) {
             let Ok(msg) = serde_json::from_slice::<Value>(&clear) else { continue };
             let typ = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
             let from = msg.get("from").and_then(|v| v.as_str()).unwrap_or("");
@@ -1014,6 +1441,16 @@ fn handle_encrypted(stream: &mut TcpStream, enc: &str, shared: &Arc<Mutex<Inner>
                 }
             } else if typ == "clipboard" {
                 handle_incoming_clipboard(stream, peer, &msg, &self_id, shared);
+            } else if typ == "permission.request" {
+                handle_permission_request(stream, peer, &msg, &self_id, &key, shared);
+            } else if typ == "permission.answer" {
+                handle_permission_grants(peer, &msg);
+            } else if typ == "permission.state" {
+                handle_permission_state(stream, peer, &msg, &self_id, &key);
+            } else if typ == "file.list" {
+                handle_file_list(stream, peer, &msg, &self_id, &key, shared);
+            } else if typ == "file.get" {
+                handle_file_get(stream, peer, &msg, &self_id, &key, shared);
             }
             return true;
         }
@@ -1060,6 +1497,595 @@ fn handle_encrypted(stream: &mut TcpStream, enc: &str, shared: &Arc<Mutex<Inner>
         }
     }
     false
+}
+
+fn known_grants(values: &[Value]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in values {
+        if let Some(name) = item.as_str() {
+            if KNOWN_PERMISSIONS.contains(&name) && !out.iter().any(|v| v == name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn state_grants(key: &str, peer_id: &str) -> Vec<String> {
+    let map = nexus::read_state_setting_object(key);
+    let values = map
+        .get(peer_id)
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    known_grants(&values)
+}
+
+fn set_state_grants(key: &str, peer_id: &str, grants: &[String]) -> Result<(), String> {
+    let mut map = nexus::read_state_setting_object(key);
+    map.insert(peer_id.to_string(), json!(grants));
+    nexus::set_state_value(key, Value::Object(map))
+}
+
+fn peer_targets(peer: &Contact) -> Vec<(String, u16)> {
+    let mut targets: Vec<(String, u16)> = Vec::new();
+    for address in &peer.addresses {
+        if !address.trim().is_empty() {
+            targets.push((address.trim().to_string(), peer.port));
+        }
+    }
+    if !peer.address.trim().is_empty() && !targets.iter().any(|(a, _)| a == peer.address.trim()) {
+        targets.insert(0, (peer.address.trim().to_string(), peer.port));
+    }
+    if targets.is_empty() && peer.port != 0 {
+        targets.push(("127.0.0.1".to_string(), peer.port));
+    }
+    targets
+}
+
+fn send_plain_encrypted_once(peer: &Contact, msg: &Value, key: &[u8; 32]) -> bool {
+    for (address, port) in peer_targets(peer) {
+        let Ok(socket_addr) = format!("{address}:{port}").parse::<SocketAddr>() else {
+            continue;
+        };
+        let Ok(mut stream) = TcpStream::connect_timeout(&socket_addr, Duration::from_secs(2)) else {
+            continue;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        if send_encrypted(&mut stream, msg, key) {
+            return true;
+        }
+    }
+    false
+}
+
+fn request_and_collect_state(peer: &Contact, msg: &Value, key: &[u8; 32]) -> bool {
+    for (address, port) in peer_targets(peer) {
+        let Ok(socket_addr) = format!("{address}:{port}").parse::<SocketAddr>() else {
+            continue;
+        };
+        let Ok(mut stream) = TcpStream::connect_timeout(&socket_addr, Duration::from_secs(2)) else {
+            continue;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        if !send_encrypted(&mut stream, msg, key) {
+            continue;
+        }
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        let mut got_state = false;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
+            match read_frame(&mut stream) {
+                Ok(Some(bytes)) => {
+                    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { continue };
+                    let Some(enc) = value.get("enc").and_then(|v| v.as_str()) else { continue };
+                    let Ok(raw) = STANDARD.decode(enc) else { continue };
+                    let Some(clear) = decrypt_bytes(&raw, key) else { continue };
+                    let Ok(reply) = serde_json::from_slice::<Value>(&clear) else { continue };
+                    let typ = reply.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if typ == "permission.state" || typ == "permission.answer" {
+                        if let Some(granted) = reply
+                            .get("payload")
+                            .and_then(|p| p.get("granted"))
+                            .and_then(|g| g.as_array())
+                        {
+                            let names = known_grants(granted);
+                            let _ = set_state_grants("peerPermissions", &peer.id, &names);
+                            got_state = true;
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        if got_state {
+            return true;
+        }
+    }
+    false
+}
+
+fn self_platform(shared: &Arc<Mutex<Inner>>) -> String {
+    let inner = shared.lock().unwrap();
+    if inner.platform.is_empty() {
+        "linux".to_string()
+    } else {
+        inner.platform.clone()
+    }
+}
+
+fn not_allowed_yet(shared: &Arc<Mutex<Inner>>, permission: &str) -> String {
+    let name = shared.lock().unwrap().name.clone();
+    let platform = self_platform(shared);
+    let phrase = if permission == "readFiles" {
+        "read files on this device".to_string()
+    } else if permission == "controlActions" && platform != "android" && platform != "ios" {
+        "control the PC".to_string()
+    } else {
+        match permission {
+            "readScreen" => "read the screen".to_string(),
+            "answerHere" => "let Nexus answer here".to_string(),
+            "shareAiModel" => "share this device's AI model".to_string(),
+            "syncChats" => "sync chats".to_string(),
+            "runSplitModels" => "help run split AI models".to_string(),
+            _ => "control this device".to_string(),
+        }
+    };
+    format!(
+        "Not allowed yet — {name} has not allowed Nexus to {phrase}. Ask {name} in Settings → Permissions, then try again."
+    )
+}
+
+fn queue_permission_request(
+    shared: &Arc<Mutex<Inner>>,
+    id: String,
+    from_id: &str,
+    from_name: &str,
+    permissions: Vec<String>,
+    reason: &str,
+) {
+    if permissions.is_empty() {
+        return;
+    }
+    let mut inner = shared.lock().unwrap();
+    if let Some(existing) = inner
+        .pending_permission_requests
+        .iter_mut()
+        .find(|item| item.from_id == from_id)
+    {
+        for permission in permissions {
+            if !existing.permissions.contains(&permission) {
+                existing.permissions.push(permission);
+            }
+        }
+        if !reason.is_empty() && existing.reason.is_empty() {
+            existing.reason = reason.to_string();
+        }
+        return;
+    }
+    inner.pending_permission_requests.push(PendingPermissionRequest {
+        id,
+        from_id: from_id.to_string(),
+        from_name: from_name.to_string(),
+        permissions,
+        reason: reason.to_string(),
+    });
+}
+
+fn handle_permission_request(
+    stream: &mut TcpStream,
+    peer: &Contact,
+    msg: &Value,
+    self_id: &str,
+    key: &[u8; 32],
+    shared: &Arc<Mutex<Inner>>,
+) {
+    let payload = msg.get("payload").cloned().unwrap_or(Value::Null);
+    let request_id = payload
+        .get("requestId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let reason = payload.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let raw = payload
+        .get("permissions")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let requested = known_grants(&raw);
+    if requested.is_empty() {
+        return;
+    }
+    let local = state_grants("devicePermissions", &peer.id);
+    let missing: Vec<String> = requested
+        .iter()
+        .filter(|p| !local.contains(p))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        let answer = json!({
+            "type": "permission.answer",
+            "from": self_id,
+            "to": peer.id,
+            "payload": {
+                "requestId": request_id,
+                "answer": "allowed",
+                "granted": local,
+            },
+            "id": random_id(),
+            "ts": now_ms(),
+        });
+        let _ = send_encrypted(stream, &answer, key);
+        let state = json!({
+            "type": "permission.state",
+            "from": self_id,
+            "to": peer.id,
+            "payload": { "granted": local },
+            "id": random_id(),
+            "ts": now_ms(),
+        });
+        let _ = send_encrypted(stream, &state, key);
+        return;
+    }
+    let id = if request_id.is_empty() {
+        format!(
+            "perm-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_micros())
+                .unwrap_or(0)
+        )
+    } else {
+        request_id
+    };
+    queue_permission_request(shared, id, &peer.id, &peer.name, missing, &reason);
+}
+
+fn handle_permission_grants(peer: &Contact, msg: &Value) {
+    let Some(granted) = msg
+        .get("payload")
+        .and_then(|p| p.get("granted"))
+        .and_then(|g| g.as_array())
+    else {
+        return;
+    };
+    let names = known_grants(granted);
+    let _ = set_state_grants("peerPermissions", &peer.id, &names);
+}
+
+fn handle_permission_state(
+    stream: &mut TcpStream,
+    peer: &Contact,
+    msg: &Value,
+    self_id: &str,
+    key: &[u8; 32],
+) {
+    let payload = msg.get("payload").cloned().unwrap_or(Value::Null);
+    let wants_state = payload.get("request").and_then(|v| v.as_bool()).unwrap_or(false);
+    if let Some(granted) = payload.get("granted").and_then(|g| g.as_array()) {
+        let names = known_grants(granted);
+        let _ = set_state_grants("peerPermissions", &peer.id, &names);
+    }
+    if wants_state {
+        let reply = json!({
+            "type": "permission.state",
+            "from": self_id,
+            "to": peer.id,
+            "payload": { "granted": state_grants("devicePermissions", &peer.id) },
+            "id": random_id(),
+            "ts": now_ms(),
+        });
+        let _ = send_encrypted(stream, &reply, key);
+    }
+}
+
+fn send_file_error(
+    stream: &mut TcpStream,
+    key: &[u8; 32],
+    self_id: &str,
+    peer_id: &str,
+    req: &str,
+    message: &str,
+) {
+    let reply = json!({
+        "type": "file.error",
+        "from": self_id,
+        "to": peer_id,
+        "payload": { "req": req, "message": message },
+        "id": random_id(),
+        "ts": now_ms(),
+    });
+    let _ = send_encrypted(stream, &reply, key);
+}
+
+fn served_root() -> std::path::PathBuf {
+    if let Ok(raw) = std::env::var("NEXUS_SERVED_ROOT") {
+        if !raw.trim().is_empty() {
+            return std::path::PathBuf::from(raw.trim());
+        }
+    }
+    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_string()))
+}
+
+fn lexical_join(root: &std::path::Path, requested: &str) -> std::path::PathBuf {
+    use std::path::Component;
+    let normalized = requested.replace('\\', "/");
+    let mut out: Vec<std::ffi::OsString> = Vec::new();
+    let base = if normalized.starts_with('/') {
+        Vec::new()
+    } else {
+        root.components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => Some(part.to_os_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    out.extend(base);
+    let rel = normalized.trim_start_matches('/');
+    for part in rel.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            out.pop();
+        } else {
+            out.push(std::ffi::OsString::from(part));
+        }
+    }
+    let mut path = std::path::PathBuf::new();
+    path.push("/");
+    for part in out {
+        path.push(part);
+    }
+    path
+}
+
+fn resolve_served_path(root: &std::path::Path, requested: &str) -> Result<std::path::PathBuf, String> {
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let candidate = lexical_join(&canonical_root, requested);
+    if !candidate.starts_with(&canonical_root) {
+        return Err("outside".to_string());
+    }
+    if candidate.exists() {
+        if let Ok(real) = std::fs::canonicalize(&candidate) {
+            if !real.starts_with(&canonical_root) {
+                return Err("outside".to_string());
+            }
+            return Ok(real);
+        }
+    }
+    Ok(candidate)
+}
+
+fn handle_file_list(
+    stream: &mut TcpStream,
+    peer: &Contact,
+    msg: &Value,
+    self_id: &str,
+    key: &[u8; 32],
+    shared: &Arc<Mutex<Inner>>,
+) {
+    let payload = msg.get("payload").cloned().unwrap_or(Value::Null);
+    let req = payload.get("req").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let path = payload.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    if !nexus::load_settings().file_share {
+        send_file_error(stream, key, self_id, &peer.id, &req, "File sharing is off on this device.");
+        return;
+    }
+    let local = state_grants("devicePermissions", &peer.id);
+    if !local.iter().any(|p| p == "readFiles") {
+        queue_permission_request(
+            shared,
+            format!("perm-{}", now_ms()),
+            &peer.id,
+            &peer.name,
+            vec!["readFiles".to_string()],
+            "to read files on this device",
+        );
+        let message = not_allowed_yet(shared, "readFiles");
+        send_file_error(stream, key, self_id, &peer.id, &req, &message);
+        return;
+    }
+    let root = served_root();
+    let dir = match resolve_served_path(&root, path) {
+        Ok(dir) => dir,
+        Err(_) => {
+            send_file_error(
+                stream,
+                key,
+                self_id,
+                &peer.id,
+                &req,
+                "Access denied — that folder is outside your home directory.",
+            );
+            return;
+        }
+    };
+    if !dir.is_dir() {
+        send_file_error(stream, key, self_id, &peer.id, &req, "That folder does not exist on this device.");
+        return;
+    }
+    let Ok(iter) = std::fs::read_dir(&dir) else {
+        send_file_error(stream, key, self_id, &peer.id, &req, "Could not read that folder.");
+        return;
+    };
+    let mut entries: Vec<(bool, String, String, u64, String)> = Vec::new();
+    for item in iter.flatten() {
+        let file_name = item.file_name().to_string_lossy().to_string();
+        let full = item.path();
+        let Ok(meta) = std::fs::metadata(&full) else { continue };
+        let is_dir = meta.is_dir();
+        let modified = meta
+            .modified()
+            .ok()
+            .map(|at| {
+                let dt: chrono::DateTime<chrono::Utc> = at.into();
+                dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            })
+            .unwrap_or_default();
+        entries.push((
+            is_dir,
+            file_name,
+            full.to_string_lossy().to_string(),
+            if is_dir { 0 } else { meta.len() },
+            modified,
+        ));
+    }
+    entries.sort_by(|a, b| match (a.0, b.0) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.1.to_lowercase().cmp(&b.1.to_lowercase()),
+    });
+    let list: Vec<Value> = entries
+        .into_iter()
+        .map(|(dir, name, full, size, modified)| {
+            json!({
+                "name": name,
+                "path": full,
+                "size": size,
+                "dir": dir,
+                "modified": modified,
+            })
+        })
+        .collect();
+    let reply = json!({
+        "type": "file.list.result",
+        "from": self_id,
+        "to": peer.id,
+        "payload": { "req": req, "entries": list },
+        "id": random_id(),
+        "ts": now_ms(),
+    });
+    let _ = send_encrypted(stream, &reply, key);
+}
+
+fn handle_file_get(
+    stream: &mut TcpStream,
+    peer: &Contact,
+    msg: &Value,
+    self_id: &str,
+    key: &[u8; 32],
+    shared: &Arc<Mutex<Inner>>,
+) {
+    use std::io::Read;
+    let payload = msg.get("payload").cloned().unwrap_or(Value::Null);
+    let req = payload.get("req").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let path = payload.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    if !nexus::load_settings().file_share {
+        send_file_error(stream, key, self_id, &peer.id, &req, "File sharing is off on this device.");
+        return;
+    }
+    let local = state_grants("devicePermissions", &peer.id);
+    if !local.iter().any(|p| p == "readFiles") {
+        queue_permission_request(
+            shared,
+            format!("perm-{}", now_ms()),
+            &peer.id,
+            &peer.name,
+            vec!["readFiles".to_string()],
+            "to read files on this device",
+        );
+        let message = not_allowed_yet(shared, "readFiles");
+        send_file_error(stream, key, self_id, &peer.id, &req, &message);
+        return;
+    }
+    let root = served_root();
+    let file_path = match resolve_served_path(&root, path) {
+        Ok(file) => file,
+        Err(_) => {
+            send_file_error(
+                stream,
+                key,
+                self_id,
+                &peer.id,
+                &req,
+                "Access denied — that file is outside your home directory.",
+            );
+            return;
+        }
+    };
+    let Ok(mut file) = std::fs::File::open(&file_path) else {
+        send_file_error(stream, key, self_id, &peer.id, &req, "Could not open that file.");
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        send_file_error(stream, key, self_id, &peer.id, &req, "Could not open that file.");
+        return;
+    };
+    if meta.is_dir() {
+        send_file_error(stream, key, self_id, &peer.id, &req, "Could not open that file.");
+        return;
+    }
+    let total = meta.len();
+    let offset_req = payload.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+    let length_req = payload.get("length").and_then(|v| v.as_u64()).unwrap_or(0);
+    let send_total = if length_req > 0 {
+        length_req.min(total.saturating_sub(offset_req))
+    } else {
+        total.saturating_sub(offset_req)
+    };
+    if offset_req > 0 {
+        use std::io::Seek;
+        if file.seek(std::io::SeekFrom::Start(offset_req)).is_err() {
+            send_file_error(stream, key, self_id, &peer.id, &req, "Could not open that file.");
+            return;
+        }
+    }
+    let mut sent: u64 = 0;
+    loop {
+        let remaining = send_total.saturating_sub(sent);
+        let want = remaining.min(256 * 1024) as usize;
+        let mut buffer = vec![0u8; want];
+        let read = if want == 0 {
+            0
+        } else {
+            match file.read(&mut buffer) {
+                Ok(n) => n,
+                Err(_) => {
+                    send_file_error(
+                        stream,
+                        key,
+                        self_id,
+                        &peer.id,
+                        &req,
+                        "The file changed while reading it.",
+                    );
+                    return;
+                }
+            }
+        };
+        buffer.truncate(read);
+        sent += read as u64;
+        let done = sent >= send_total || read == 0;
+        let reply = json!({
+            "type": "file.chunk",
+            "from": self_id,
+            "to": peer.id,
+            "payload": {
+                "req": req,
+                "offset": offset_req + sent - read as u64,
+                "data": STANDARD.encode(&buffer),
+                "total": send_total,
+                "done": done,
+            },
+            "id": random_id(),
+            "ts": now_ms(),
+        });
+        if !send_encrypted(stream, &reply, key) {
+            return;
+        }
+        if done {
+            break;
+        }
+    }
 }
 
 fn handle_incoming_clipboard(

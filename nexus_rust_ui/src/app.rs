@@ -68,6 +68,7 @@ pub struct NexusApp {
 
 impl NexusApp {
     pub fn new(cc: &eframe::CreationContext<'_>, bench: bool) -> Self {
+        load_saved_theme();
         let fonts = install_fonts(&cc.egui_ctx);
         apply_style(&cc.egui_ctx);
 
@@ -354,7 +355,7 @@ impl NexusApp {
             .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(BG)
+                    .fill(p_bg())
                     .inner_margin(Margin::same(0)),
             )
             .show(ui, |ui| {
@@ -363,7 +364,7 @@ impl NexusApp {
                 painter.vline(
                     line_x,
                     ui.max_rect().y_range(),
-                    Stroke::new(1.0, HAIRLINE),
+                    Stroke::new(1.0, p_hairline()),
                 );
 
                 ui.allocate_ui_with_layout(
@@ -376,13 +377,13 @@ impl NexusApp {
                             ui.add_space(20.0);
                             let (rect, _) =
                                 ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-                            ui.painter().rect_filled(rect, CornerRadius::same(8), ACCENT);
+                            ui.painter().rect_filled(rect, CornerRadius::same(8), p_accent());
                             ui.painter().text(
                                 rect.center(),
                                 egui::Align2::CENTER_CENTER,
                                 "N",
                                 FontId::new(16.0, FontFamily::Name(self.fonts.semibold.clone().into())),
-                                ON_ACCENT,
+                                p_on_accent(),
                             );
                             ui.add_space(10.0);
                             ui.label(
@@ -391,7 +392,7 @@ impl NexusApp {
                                         16.0,
                                         FontFamily::Name(self.fonts.semibold.clone().into()),
                                     ))
-                                    .color(TEXT_STRONG),
+                                    .color(p_text_strong()),
                             );
                         });
                         ui.add_space(14.0);
@@ -407,16 +408,16 @@ impl NexusApp {
                                 ui.painter().rect_filled(
                                     row_rect,
                                     CornerRadius::same(12),
-                                    ACCENT.gamma_multiply(0.13),
+                                    p_accent().gamma_multiply(0.13),
                                 );
                             } else if response.hovered() {
                                 ui.painter().rect_filled(
                                     row_rect,
                                     CornerRadius::same(12),
-                                    RAISED.gamma_multiply(0.5),
+                                    p_raised().gamma_multiply(0.5),
                                 );
                             }
-                            let ink = if selected { ACCENT } else { TEXT_MUTED };
+                            let ink = if selected { p_accent() } else { p_text_muted() };
                             let icon_rect = egui::Rect::from_min_size(
                                 egui::pos2(row_rect.left() + 12.0, row_rect.center().y - 10.0),
                                 egui::vec2(20.0, 20.0),
@@ -434,7 +435,7 @@ impl NexusApp {
                                         self.fonts.regular.clone().into()
                                     }),
                                 ),
-                                if selected { TEXT_STRONG } else { TEXT_MUTED },
+                                if selected { p_text_strong() } else { p_text_muted() },
                             );
                             if response.clicked() && !selected {
                                 self.screens.tab = tab;
@@ -445,7 +446,7 @@ impl NexusApp {
                             egui::vec2(SIDEBAR_WIDTH, 1.0),
                             egui::Sense::hover(),
                         );
-                        ui.painter().hline(sep.x_range(), sep.center().y, Stroke::new(1.0, HAIRLINE));
+                        ui.painter().hline(sep.x_range(), sep.center().y, Stroke::new(1.0, p_hairline()));
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.add_space(20.0);
@@ -455,7 +456,7 @@ impl NexusApp {
                                         11.5,
                                         FontFamily::Name(self.fonts.semibold.clone().into()),
                                     ))
-                                    .color(TEXT_MUTED),
+                                    .color(p_text_muted()),
                             );
                         });
                         ui.add_space(6.0);
@@ -479,16 +480,16 @@ impl NexusApp {
                                 ui.painter().rect_filled(
                                     row_rect,
                                     CornerRadius::same(12),
-                                    ACCENT.gamma_multiply(0.13),
+                                    p_accent().gamma_multiply(0.13),
                                 );
                             } else if response.hovered() {
                                 ui.painter().rect_filled(
                                     row_rect,
                                     CornerRadius::same(12),
-                                    RAISED.gamma_multiply(0.5),
+                                    p_raised().gamma_multiply(0.5),
                                 );
                             }
-                            let ink = if active { ACCENT } else { TEXT_STRONG };
+                            let ink = if active { p_accent() } else { p_text_strong() };
                             ui.painter().text(
                                 egui::pos2(row_rect.left() + 12.0, row_rect.center().y),
                                 egui::Align2::LEFT_CENTER,
@@ -525,7 +526,7 @@ impl NexusApp {
                                 ui.label(
                                     RichText::new("Chats stay here unless synced.")
                                         .font(FontId::new(11.0, FontFamily::Name(self.fonts.regular.clone().into())))
-                                        .color(TEXT_MUTED),
+                                        .color(p_text_muted()),
                                 );
                             });
                             ui.add_space(4.0);
@@ -539,7 +540,7 @@ impl NexusApp {
                                 ui.label(
                                     RichText::new(core_label)
                                         .font(FontId::new(10.5, FontFamily::Name(self.fonts.regular.clone().into())))
-                                        .color(TEXT_MUTED),
+                                        .color(p_text_muted()),
                                 )
                                 .on_hover_text(self.bridge_note.as_str());
                             });
@@ -555,7 +556,7 @@ impl NexusApp {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(BG)
+                    .fill(p_bg())
                     .inner_margin(Margin::symmetric(12, 0)),
             )
             .show(ui, |ui| {
@@ -568,7 +569,7 @@ impl NexusApp {
                                 16.0,
                                 FontFamily::Name(self.fonts.semibold.clone().into()),
                             ))
-                            .color(TEXT_STRONG),
+                            .color(p_text_strong()),
                     );
                     ui.add_space(8.0);
                     let chip_text = if !self.models_loaded {
@@ -582,13 +583,13 @@ impl NexusApp {
                     };
                     let chip = egui::Frame::new()
                         .fill(if self.selected_model.is_some() {
-                            ACCENT.gamma_multiply(0.12)
+                            p_accent().gamma_multiply(0.12)
                         } else {
-                            RAISED
+                            p_raised()
                         })
                         .corner_radius(CornerRadius::same(20))
                         .stroke(if self.selected_model.is_some() {
-                            Stroke::new(1.0, ACCENT.gamma_multiply(0.30))
+                            Stroke::new(1.0, p_accent().gamma_multiply(0.30))
                         } else {
                             Stroke::NONE
                         })
@@ -606,23 +607,23 @@ impl NexusApp {
                                         }),
                                     ))
                                     .color(if self.selected_model.is_some() {
-                                        ACCENT
+                                        p_accent()
                                     } else {
-                                        TEXT_MUTED
+                                        p_text_muted()
                                     }),
                             );
                             let picker_ui = ui.scope(|ui| {
                                 ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
                                 ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
                                 ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-                                ui.visuals_mut().widgets.hovered.bg_fill = RAISED;
-                                ui.visuals_mut().widgets.hovered.weak_bg_fill = RAISED;
-                                ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::new(1.0, HAIRLINE);
+                                ui.visuals_mut().widgets.hovered.bg_fill = p_raised();
+                                ui.visuals_mut().widgets.hovered.weak_bg_fill = p_raised();
+                                ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::new(1.0, p_hairline());
                                 egui::ComboBox::from_id_salt("model-picker")
                                     .selected_text(
                                         RichText::new(if self.models.is_empty() { "Model" } else { "▾" })
                                             .size(12.0)
-                                            .color(TEXT_MUTED),
+                                            .color(p_text_muted()),
                                     )
                                     .width(220.0)
                                     .show_ui(ui, |ui| {
@@ -634,7 +635,7 @@ impl NexusApp {
                                                         .unwrap_or("No models from Ollama"),
                                                 )
                                                 .size(12.5)
-                                                .color(TEXT_MUTED),
+                                                .color(p_text_muted()),
                                             );
                                         }
                                         for model in &self.models {
@@ -657,7 +658,7 @@ impl NexusApp {
                         ui.label(
                             RichText::new(error)
                                 .font(FontId::new(11.5, FontFamily::Name(self.fonts.regular.clone().into())))
-                                .color(DANGER),
+                                .color(p_danger()),
                         );
                     }
                 });
@@ -671,7 +672,7 @@ impl NexusApp {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(BG)
+                    .fill(p_bg())
                     .inner_margin(Margin::symmetric(16, 12)),
             )
             .show(ui, |ui| {
@@ -680,9 +681,9 @@ impl NexusApp {
                 ui.horizontal(|ui| {
                     ui.add_space(gap);
                     let pill = egui::Frame::new()
-                        .fill(SURFACE)
+                        .fill(p_surface())
                         .corner_radius(CornerRadius::same(26))
-                        .stroke(Stroke::new(1.0, HAIRLINE))
+                        .stroke(Stroke::new(1.0, p_hairline()))
                         .inner_margin(Margin {
                             left: 14,
                             right: 6,
@@ -702,7 +703,7 @@ impl NexusApp {
                                 egui::Align2::CENTER_CENTER,
                                 "+",
                                 FontId::new(20.0, FontFamily::Name(self.fonts.regular.clone().into())),
-                                if plus_response.hovered() { TEXT_STRONG } else { TEXT_MUTED },
+                                if plus_response.hovered() { p_text_strong() } else { p_text_muted() },
                             );
                             ui.add_space(8.0);
                             let send_width = 44.0;
@@ -716,7 +717,7 @@ impl NexusApp {
                                         15.0,
                                         FontFamily::Name(self.fonts.regular.clone().into()),
                                     ))
-                                    .text_color(TEXT_STRONG)
+                                    .text_color(p_text_strong())
                                     .lock_focus(true),
                             );
                             let submitted = field.lost_focus()
@@ -730,11 +731,11 @@ impl NexusApp {
                                 egui::Sense::click(),
                             );
                             let fill = if button_response.hovered() {
-                                ACCENT
+                                p_accent()
                             } else if self.input.trim().is_empty() {
-                                HIGHLIGHT.gamma_multiply(0.55)
+                                p_highlight().gamma_multiply(0.55)
                             } else {
-                                HIGHLIGHT
+                                p_highlight()
                             };
                             ui.painter().circle_filled(button_rect.center(), 22.0, fill);
                             ui.painter().text(
@@ -742,7 +743,7 @@ impl NexusApp {
                                 egui::Align2::CENTER_CENTER,
                                 "↑",
                                 FontId::new(20.0, FontFamily::Name(self.fonts.semibold.clone().into())),
-                                ON_ACCENT,
+                                p_on_accent(),
                             );
                             if button_response.clicked() {
                                 self.send(ui.ctx());
@@ -755,7 +756,7 @@ impl NexusApp {
 
     fn thread_panel(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG))
+            .frame(egui::Frame::new().fill(p_bg()))
             .show(ui, |ui| {
                 let mut scroll = egui::ScrollArea::vertical()
                     .id_salt("nexus-thread")
@@ -785,7 +786,7 @@ impl NexusApp {
                                         ui,
                                         "Nexus is thinking…",
                                         &self.fonts,
-                                        HIGHLIGHT,
+                                        p_highlight(),
                                         true,
                                     );
                                     ui.add_space(10.0);
@@ -799,7 +800,7 @@ impl NexusApp {
                                                     27.0,
                                                     FontFamily::Name(self.fonts.semibold.clone().into()),
                                                 ))
-                                                .color(TEXT_STRONG),
+                                                .color(p_text_strong()),
                                         );
                                         ui.add_space(8.0);
                                         ui.label(
@@ -810,7 +811,7 @@ impl NexusApp {
                                                 14.5,
                                                 FontFamily::Name(self.fonts.regular.clone().into()),
                                             ))
-                                            .color(TEXT_MUTED),
+                                            .color(p_text_muted()),
                                         );
                                     });
                                 }
@@ -827,6 +828,7 @@ impl NexusApp {
 impl eframe::App for NexusApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        apply_egui_visuals(&ctx);
         let now = Instant::now();
         self.poll_backend(&ctx);
         self.bench_frame(&ctx, now);
@@ -869,7 +871,7 @@ fn draw_message(ui: &mut egui::Ui, message: &ChatMessage, fonts: &Fonts) {
     if message.system {
         ui.vertical_centered(|ui| {
             egui::Frame::new()
-                .fill(SURFACE)
+                .fill(p_surface())
                 .corner_radius(CornerRadius::same(18))
                 .inner_margin(Margin::symmetric(14, 8))
                 .show(ui, |ui| {
@@ -877,7 +879,7 @@ fn draw_message(ui: &mut egui::Ui, message: &ChatMessage, fonts: &Fonts) {
                     ui.label(
                         RichText::new(strip_control_tags(&message.text))
                             .font(FontId::new(12.5, FontFamily::Name(fonts.regular.clone().into())))
-                            .color(if message.failed { DANGER } else { TEXT_MUTED }),
+                            .color(if message.failed { p_danger() } else { p_text_muted() }),
                     );
                 });
         });
@@ -886,7 +888,7 @@ fn draw_message(ui: &mut egui::Ui, message: &ChatMessage, fonts: &Fonts) {
     if message.mine {
         ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
             egui::Frame::new()
-                .fill(BUBBLE_MINE)
+                .fill(p_bubble_mine())
                 .corner_radius(CornerRadius::same(22))
                 .inner_margin(Margin::symmetric(16, 11))
                 .show(ui, |ui| {
@@ -895,7 +897,7 @@ fn draw_message(ui: &mut egui::Ui, message: &ChatMessage, fonts: &Fonts) {
                         egui::Label::new(
                             RichText::new(&message.text)
                                 .font(FontId::new(14.5, FontFamily::Name(fonts.regular.clone().into())))
-                                .color(TEXT_STRONG),
+                                .color(p_text_strong()),
                         )
                         .wrap(),
                     );
@@ -907,7 +909,7 @@ fn draw_message(ui: &mut egui::Ui, message: &ChatMessage, fonts: &Fonts) {
         ui,
         &strip_control_tags(&message.text),
         fonts,
-        if message.failed { DANGER } else { TEXT_STRONG },
+        if message.failed { p_danger() } else { p_text_strong() },
         false,
     );
 }
@@ -915,7 +917,7 @@ fn draw_message(ui: &mut egui::Ui, message: &ChatMessage, fonts: &Fonts) {
 fn draw_assistant(ui: &mut egui::Ui, text: &str, fonts: &Fonts, color: Color32, italic: bool) {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
-        ui.painter().circle_filled(rect.center(), 12.0, RAISED);
+        ui.painter().circle_filled(rect.center(), 12.0, p_raised());
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -924,7 +926,7 @@ fn draw_assistant(ui: &mut egui::Ui, text: &str, fonts: &Fonts, color: Color32, 
                 11.5,
                 FontFamily::Name(fonts.semibold.clone().into()),
             ),
-            ACCENT,
+            p_accent(),
         );
         ui.add_space(10.0);
         ui.allocate_ui_with_layout(
@@ -1059,28 +1061,7 @@ fn find_font(dir: &PathBuf, prefix: &str) -> Option<PathBuf> {
 }
 
 fn apply_style(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG;
-    visuals.window_fill = SURFACE;
-    visuals.extreme_bg_color = SURFACE;
-    visuals.faint_bg_color = RAISED;
-    visuals.override_text_color = Some(TEXT_STRONG);
-    visuals.widgets.inactive.bg_fill = RAISED;
-    visuals.widgets.inactive.weak_bg_fill = RAISED;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, HAIRLINE);
-    visuals.widgets.hovered.bg_fill = HAIRLINE;
-    visuals.widgets.hovered.weak_bg_fill = HAIRLINE;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT.gamma_multiply(0.5));
-    visuals.widgets.active.bg_fill = ACCENT.gamma_multiply(0.25);
-    visuals.widgets.active.weak_bg_fill = ACCENT.gamma_multiply(0.25);
-    visuals.widgets.open.bg_fill = SURFACE;
-    visuals.widgets.open.weak_bg_fill = SURFACE;
-    visuals.selection.bg_fill = ACCENT.gamma_multiply(0.35);
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
-    visuals.window_stroke = Stroke::new(1.0, HAIRLINE);
-    visuals.window_corner_radius = CornerRadius::same(12);
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.set_visuals(visuals);
+    apply_egui_visuals(ctx);
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(10.0, 6.0);
