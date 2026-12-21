@@ -288,7 +288,7 @@ class MainActivity : FlutterActivity() {
     private val REQUEST_MICROPHONE_PERMISSION = 42612
     private var pendingMicrophoneResult: MethodChannel.Result? = null
 
-    // Wake word: "Hey Jarvis" arms the assistant hands-free. RECORD_AUDIO
+    // Wake word: "Nexus" arms the assistant hands-free. RECORD_AUDIO
     // is requested on enable with the MethodChannel result held across the
     // dialog, like the speech flow; a refusal answers false and the toggle
     // stays off. The PCM sink below is the Dart engine's microphone — the

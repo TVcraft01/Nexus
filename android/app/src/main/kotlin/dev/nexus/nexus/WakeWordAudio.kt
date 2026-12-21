@@ -207,7 +207,7 @@ object WakeWordAudio {
         )
         val note = NotificationCompat.Builder(app, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("Nexus is listening for “Hey Jarvis”")
+            .setContentTitle("Nexus is listening for “Nexus”")
             .setContentText("Audio stays on this phone. Tap Stop to silence.")
             .setContentIntent(openApp)
             .addAction(
