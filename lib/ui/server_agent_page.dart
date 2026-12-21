@@ -293,6 +293,7 @@ class _ServerAgentPageState extends State<ServerAgentPage> {
       context: context,
       builder: (BuildContext dialogContext) {
         return Dialog(
+          insetPadding: nexusDialogInsetPadding(dialogContext),
           backgroundColor: c.surfaceElevated,
           shape: const RoundedRectangleBorder(borderRadius: NexusRadius.card),
           child: ConstrainedBox(

@@ -1329,9 +1329,9 @@ class _CustomizationPageState extends State<CustomizationPage> {
         // ends at a fixed 28 leaves its last row under that bar on every phone
         // with no navigation buttons — which is now most of them.
         padding: EdgeInsets.fromLTRB(
-          NexusLayout.gutter,
+          NexusLayout.gutter + MediaQuery.paddingOf(context).left,
           8,
-          NexusLayout.gutter,
+          NexusLayout.gutter + MediaQuery.paddingOf(context).right,
           28 + MediaQuery.paddingOf(context).bottom,
         ),
         children: <Widget>[
@@ -1478,9 +1478,9 @@ class _VoiceSettingsPageState extends State<_VoiceSettingsPage> {
         // Same rule as Customization: the list clears the gesture bar rather
         // than ending where the buttons used to be.
         padding: EdgeInsets.fromLTRB(
-          NexusLayout.gutter,
+          NexusLayout.gutter + MediaQuery.paddingOf(context).left,
           8,
-          NexusLayout.gutter,
+          NexusLayout.gutter + MediaQuery.paddingOf(context).right,
           28 + MediaQuery.paddingOf(context).bottom,
         ),
         children: <Widget>[
@@ -1551,6 +1551,7 @@ class _LanguageRowState extends State<_LanguageRow> {
       context: context,
       backgroundColor: context.ui.surface,
       isScrollControlled: true,
+      useSafeArea: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
@@ -1734,6 +1735,7 @@ class _NexusMemoryVaultPageState extends State<NexusMemoryVaultPage> {
       builder: (BuildContext dialogContext) {
         final NexusUiColors c = dialogContext.ui;
         return AlertDialog(
+          insetPadding: nexusDialogInsetPadding(dialogContext),
           backgroundColor: c.surface,
           title: Text('Add a fact', style: NexusType.rowTitle(c)),
           content: Column(
@@ -1929,9 +1931,9 @@ class PrivacyPolicyPage extends StatelessWidget {
         // The last paragraph is the point of the page, so it must not be the
         // line the gesture bar covers.
         padding: EdgeInsets.fromLTRB(
-          20,
+          20 + MediaQuery.paddingOf(context).left,
           16,
-          20,
+          20 + MediaQuery.paddingOf(context).right,
           28 + MediaQuery.paddingOf(context).bottom,
         ),
         children: <Widget>[

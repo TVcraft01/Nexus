@@ -270,13 +270,13 @@ class _SplitLabPageState extends State<SplitLabPage> {
               enabled && !lab.busy && !_running && _peerId != null;
           // The system navigation bar is part of the screen: the last button
           // must clear it, or it sits under the phone's own keys.
-          final double bottomInset = MediaQuery.paddingOf(context).bottom;
+          final EdgeInsets bars = MediaQuery.paddingOf(context);
           return ListView(
             padding: EdgeInsets.fromLTRB(
-              NexusLayout.gutter,
+              NexusLayout.gutter + bars.left,
               8,
-              NexusLayout.gutter,
-              28 + bottomInset,
+              NexusLayout.gutter + bars.right,
+              28 + bars.bottom,
             ),
             children: <Widget>[
               NexusRow(

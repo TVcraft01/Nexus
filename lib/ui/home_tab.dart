@@ -1506,6 +1506,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
+      useSafeArea: true,
       // Material's own sheet transition, only faster and on an ease-out: the
       // default 250ms is right, the default curve is not. Nothing custom is
       // layered on top — the framework still owns the route, the barrier and
@@ -4164,6 +4165,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         await showDialog<void>(
           context: context,
           builder: (dialogContext) => AlertDialog(
+            insetPadding: nexusDialogInsetPadding(dialogContext),
             backgroundColor: c.surface,
             title: Text('Select text', style: NexusType.rowTitle(c)),
             content: SingleChildScrollView(

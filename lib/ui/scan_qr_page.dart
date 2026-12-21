@@ -119,40 +119,44 @@ class _ScanQrPageState extends State<ScanQrPage> {
             onDetect: _onDetect,
             errorBuilder: (context, error) {
               debugPrint('NEXUS scan: camera error $error');
-              return Center(
-              child: Padding(
-                padding: const EdgeInsets.all(NexusSpace.xxl),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    const Icon(
-                      Icons.no_photography_outlined,
-                      size: 44,
-                      color: Colors.white54,
+              return SafeArea(
+                child: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(NexusSpace.xxl),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Icon(
+                          Icons.no_photography_outlined,
+                          size: 44,
+                          color: Colors.white54,
+                        ),
+                        const SizedBox(height: NexusSpace.lg),
+                        Text(
+                          'The camera could not start.',
+                          style: NexusType.rowTitle.copyWith(
+                            color: Colors.white,
+                          ),
+                        ),
+                        const SizedBox(height: NexusSpace.sm),
+                        Text(
+                          'Allow the camera permission for Nexus in your phone’s '
+                          'settings, then come back here.',
+                          textAlign: TextAlign.center,
+                          style: NexusType.body.copyWith(
+                            color: Colors.white.withValues(alpha: 0.7),
+                          ),
+                        ),
+                        const SizedBox(height: NexusSpace.xl),
+                        CupertinoButton(
+                          color: NexusColors.accent,
+                          onPressed: () => Navigator.pop(context),
+                          child: const Text('Back'),
+                        ),
+                      ],
                     ),
-                    const SizedBox(height: NexusSpace.lg),
-                    Text(
-                      'The camera could not start.',
-                      style: NexusType.rowTitle.copyWith(color: Colors.white),
-                    ),
-                    const SizedBox(height: NexusSpace.sm),
-                    Text(
-                      'Allow the camera permission for Nexus in your phone’s '
-                      'settings, then come back here.',
-                      textAlign: TextAlign.center,
-                      style: NexusType.body.copyWith(
-                        color: Colors.white.withValues(alpha: 0.7),
-                      ),
-                    ),
-                    const SizedBox(height: NexusSpace.xl),
-                    CupertinoButton(
-                      color: NexusColors.accent,
-                      onPressed: () => Navigator.pop(context),
-                      child: const Text('Back'),
-                    ),
-                  ],
+                  ),
                 ),
-              ),
               );
             },
           ),

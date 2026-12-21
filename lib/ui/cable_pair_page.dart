@@ -174,9 +174,9 @@ class _CablePairPageState extends State<CablePairPage> {
         // page ends in the button that finishes pairing, so the bar covering
         // it is the difference between a finished setup and a stuck one.
         padding: EdgeInsets.fromLTRB(
+          20 + MediaQuery.paddingOf(context).left,
           20,
-          20,
-          20,
+          20 + MediaQuery.paddingOf(context).right,
           20 + MediaQuery.paddingOf(context).bottom,
         ),
         children: [

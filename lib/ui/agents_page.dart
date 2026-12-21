@@ -104,6 +104,7 @@ class _AgentsPageState extends State<AgentsPage> {
     final bool? yes = await showDialog<bool>(
       context: context,
       builder: (BuildContext dialog) => AlertDialog(
+        insetPadding: nexusDialogInsetPadding(dialog),
         backgroundColor: context.ui.surface,
         title: Text('Halt all automations?', style: NexusType.rowTitle(context.ui)),
         content: Text(
@@ -141,6 +142,7 @@ class _AgentsPageState extends State<AgentsPage> {
       context: context,
       backgroundColor: context.ui.background,
       isScrollControlled: true,
+      useSafeArea: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
@@ -163,6 +165,7 @@ class _AgentsPageState extends State<AgentsPage> {
       context: context,
       backgroundColor: context.ui.background,
       isScrollControlled: true,
+      useSafeArea: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
@@ -496,6 +499,7 @@ class _AgentSheetState extends State<_AgentSheet> {
     final bool? yes = await showDialog<bool>(
       context: context,
       builder: (BuildContext dialog) => AlertDialog(
+        insetPadding: nexusDialogInsetPadding(dialog),
         backgroundColor: c.surface,
         title: Text('Delete ${agent.name}?', style: NexusType.rowTitle(c)),
         content: Text(

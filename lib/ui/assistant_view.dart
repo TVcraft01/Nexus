@@ -370,6 +370,7 @@ class AssistantViewState extends State<AssistantView> {
     final openSettings = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        insetPadding: nexusDialogInsetPadding(context),
         title: const Text('Save to Downloads?'),
         content: const Text(
           'Nexus needs file access to save downloads to your Downloads folder.',
@@ -3916,6 +3917,7 @@ class _TeachPhraseDialogState extends State<_TeachPhraseDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
+      insetPadding: nexusDialogInsetPadding(context),
       backgroundColor: NexusColors.surface,
       title: Text(
         'Teach "${widget.phrase}"',

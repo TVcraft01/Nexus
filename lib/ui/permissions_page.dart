@@ -55,6 +55,7 @@ class _PermissionsPageState extends State<PermissionsPage> {
   Widget build(BuildContext context) {
     final NexusUiColors c = context.ui;
     final String myPlatform = widget.mesh.identity.platform;
+    final EdgeInsets bars = MediaQuery.paddingOf(context);
     return Scaffold(
       backgroundColor: c.background,
       appBar: AppBar(
@@ -67,7 +68,12 @@ class _PermissionsPageState extends State<PermissionsPage> {
           final peers = widget.mesh.pairedDevices;
           if (peers.isEmpty) {
             return Padding(
-              padding: const EdgeInsets.all(NexusLayout.gutter),
+              padding: EdgeInsets.fromLTRB(
+                NexusLayout.gutter + bars.left,
+                NexusLayout.gutter,
+                NexusLayout.gutter + bars.right,
+                NexusLayout.gutter + bars.bottom,
+              ),
               child: Text(
                 'No paired devices yet. Pair a device, then choose what it is '
                 'allowed to do here.',
@@ -76,11 +82,11 @@ class _PermissionsPageState extends State<PermissionsPage> {
             );
           }
           return ListView(
-            padding: const EdgeInsets.fromLTRB(
-              NexusLayout.gutter,
+            padding: EdgeInsets.fromLTRB(
+              NexusLayout.gutter + bars.left,
               8,
-              NexusLayout.gutter,
-              28,
+              NexusLayout.gutter + bars.right,
+              28 + bars.bottom,
             ),
             children: <Widget>[
               for (final peer in peers) ...<Widget>[

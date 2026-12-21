@@ -19,6 +19,21 @@ import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import '../nexus_core.dart';
 import '../theme.dart';
 
+/// Inset padding for a Material dialog that clears the real system bars.
+///
+/// Android 16 draws every app edge to edge, so the framework's own margin can
+/// sit over the gesture bar or a landscape navigation bar. This keeps that
+/// margin and adds the insets the device reports, so it fits any phone.
+EdgeInsets nexusDialogInsetPadding(BuildContext context) {
+  final EdgeInsets bars = MediaQuery.paddingOf(context);
+  return EdgeInsets.fromLTRB(
+    40 + bars.left,
+    24 + bars.top,
+    40 + bars.right,
+    24 + bars.bottom,
+  );
+}
+
 /// The glyph for a platform. One owner, so the device list, the pairing sheet
 /// and the file destinations all name a platform the same way.
 IconData platformIcon(String platform) {

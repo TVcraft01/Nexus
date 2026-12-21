@@ -198,14 +198,15 @@ class _OfflinePairPageState extends State<OfflinePairPage> {
 
   @override
   Widget build(BuildContext context) {
+    final EdgeInsets bars = MediaQuery.paddingOf(context);
     return Scaffold(
       appBar: AppBar(title: const Text('Pair without a network')),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(
-          NexusSpace.page,
+        padding: EdgeInsets.fromLTRB(
+          NexusSpace.page + bars.left,
           NexusSpace.md,
-          NexusSpace.page,
-          NexusSpace.huge,
+          NexusSpace.page + bars.right,
+          NexusSpace.huge + bars.bottom,
         ),
         children: [
           Text(

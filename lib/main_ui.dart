@@ -203,6 +203,7 @@ export 'core/thought.dart' show NexusThoughtSplit, splitNexusThought;
 import 'mesh/nearby.dart' show NearbyDevices;
 import 'core/version.dart';
 import 'ui/artifact_page.dart';
+import 'ui/components/nexus_ui.dart' show nexusDialogInsetPadding;
 import 'ui/device_executor.dart' show DeviceExecutor;
 import 'ui/image_viewer_page.dart';
 import 'ui/local_files.dart' show openLocalFile;
@@ -3614,8 +3615,9 @@ class NexusTabBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
+    // The bottom inset stays on: the shell removes it when the tab bar is
+    // there, and keeps it when a wide window has no tab bar under the page.
     return SafeArea(
-      bottom: false,
       child: LayoutBuilder(
         builder: (context, box) {
           final width = box.maxWidth > NexusLayout.content
@@ -3859,6 +3861,7 @@ Future<bool> showNexusPermissionDialog(
   final bool? open = await showDialog<bool>(
     context: context,
     builder: (dialogContext) => AlertDialog(
+      insetPadding: nexusDialogInsetPadding(dialogContext),
       backgroundColor: c.surface,
       title: Text(title, style: NexusType.rowTitle(dialogContext.ui)),
       content: Text(
@@ -3900,6 +3903,7 @@ Future<void> showNexusUpdateDialog(
       await showDialog<bool>(
         context: context,
         builder: (dialogContext) => AlertDialog(
+          insetPadding: nexusDialogInsetPadding(dialogContext),
           backgroundColor: c.surface,
           title: Text(
             'Update Available (v${info.version})',
@@ -3985,6 +3989,7 @@ Future<bool> showNexusFeatureLocked(
     context: context,
     builder: (dialogContext) => AlertDialog(
       key: kNexusFeatureLockedDialog,
+      insetPadding: nexusDialogInsetPadding(dialogContext),
       backgroundColor: c.surface,
       title: Text(
         kNexusFeatureLockedTitle,
@@ -4034,6 +4039,7 @@ Future<bool> showNexusConfirm(
   final bool? confirmed = await showDialog<bool>(
     context: context,
     builder: (dialogContext) => AlertDialog(
+      insetPadding: nexusDialogInsetPadding(dialogContext),
       backgroundColor: c.surface,
       title: Text(title, style: NexusType.rowTitle(dialogContext.ui)),
       content: Text(
@@ -4720,6 +4726,7 @@ Future<void> showChatSettingsSheet(
     context: context,
     backgroundColor: c.surface,
     isScrollControlled: true,
+    useSafeArea: true,
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
     ),
@@ -5413,6 +5420,7 @@ class _RenameChatDialogState extends State<_RenameChatDialog> {
   Widget build(BuildContext context) {
     final c = context.ui;
     return AlertDialog(
+      insetPadding: nexusDialogInsetPadding(context),
       backgroundColor: c.surface,
       title: Text('Rename chat', style: NexusType.rowTitle(c)),
       content: TextField(
@@ -7322,6 +7330,7 @@ Future<void> showPeerRequestPolicySheet(
   context: context,
   backgroundColor: context.ui.background,
   isScrollControlled: true,
+  useSafeArea: true,
   shape: const RoundedRectangleBorder(
     borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
   ),
@@ -8924,7 +8933,12 @@ class _DevPairByCodePageState extends State<DevPairByCodePage> {
       backgroundColor: c.background,
       appBar: AppBar(title: const Text(kNexusDevPairLabel)),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(24, 16, 24, 32),
+        padding: EdgeInsets.fromLTRB(
+          24 + MediaQuery.paddingOf(context).left,
+          16,
+          24 + MediaQuery.paddingOf(context).right,
+          32 + MediaQuery.paddingOf(context).bottom,
+        ),
         children: <Widget>[
           Text(
             kNexusDevPairHint,
@@ -9170,7 +9184,12 @@ class PairQrPageState extends State<PairQrPage> {
       backgroundColor: c.background,
       appBar: AppBar(title: const Text(kNexusPairTitle)),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(24, 12, 24, 32),
+        padding: EdgeInsets.fromLTRB(
+          24 + MediaQuery.paddingOf(context).left,
+          12,
+          24 + MediaQuery.paddingOf(context).right,
+          32 + MediaQuery.paddingOf(context).bottom,
+        ),
         children: <Widget>[
           Text('Scan this with the other device', style: NexusType.rowTitle(c)),
           const SizedBox(height: 6),
@@ -9688,8 +9707,8 @@ class _PairScanPageState extends State<PairScanPage> {
           if (_notice != null)
             Positioned(
               top: 24,
-              left: 20,
-              right: 20,
+              left: 20 + MediaQuery.paddingOf(context).left,
+              right: 20 + MediaQuery.paddingOf(context).right,
               child: Center(
                 child: DecoratedBox(
                   decoration: BoxDecoration(
@@ -9711,9 +9730,9 @@ class _PairScanPageState extends State<PairScanPage> {
               ),
             ),
           Positioned(
-            left: 0,
-            right: 0,
-            bottom: 44,
+            left: 20 + MediaQuery.paddingOf(context).left,
+            right: 20 + MediaQuery.paddingOf(context).right,
+            bottom: MediaQuery.paddingOf(context).bottom + 44,
             child: Text(
               'Point at the QR code on the other device',
               textAlign: TextAlign.center,

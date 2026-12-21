@@ -278,6 +278,7 @@ class _ThemePickerDialogState extends State<_ThemePickerDialog> {
       builder: (BuildContext dialogContext) {
         final NexusUiColors c = dialogContext.ui;
         return AlertDialog(
+          insetPadding: nexusDialogInsetPadding(dialogContext),
           backgroundColor: c.surface,
           title: Text('Delete ${theme.name}?', style: NexusType.rowTitle(c)),
           content: Text(
@@ -315,6 +316,7 @@ class _ThemePickerDialogState extends State<_ThemePickerDialog> {
     final NexusUiColors c = context.ui;
     return AlertDialog(
       key: kNexusThemePicker,
+      insetPadding: nexusDialogInsetPadding(context),
       backgroundColor: c.surface,
       titlePadding: const EdgeInsets.fromLTRB(20, 18, 20, 6),
       contentPadding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
@@ -641,6 +643,7 @@ class _ThemeEditorDialogState extends State<_ThemeEditorDialog> {
     final NexusUiColors preview = NexusUiColors.fromTheme(draft);
     final List<NexusContrastIssue> issues = nexusContrastIssues(draft);
     return AlertDialog(
+      insetPadding: nexusDialogInsetPadding(context),
       backgroundColor: c.surface,
       title: Text(
         widget.initial == null ? 'Create your own theme' : 'Edit theme',

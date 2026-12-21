@@ -831,6 +831,7 @@ Future<void> showSendToSheet(
     context: context,
     backgroundColor: context.ui.surface,
     isScrollControlled: true,
+    useSafeArea: true,
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
     ),

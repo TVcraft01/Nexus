@@ -397,6 +397,7 @@ class _PairSheetState extends State<_PairSheet> {
       context: context,
       builder: (BuildContext dialogContext) => StatefulBuilder(
         builder: (BuildContext context, StateSetter setDialog) => AlertDialog(
+          insetPadding: nexusDialogInsetPadding(context),
           title: const Text('The other device’s ticket'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
