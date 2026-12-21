@@ -58,6 +58,31 @@ void main() {
     expect(find.textContaining('Phase A'), findsWidgets);
   });
 
+  testWidgets('the last button clears the system navigation bar', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1080, 2340);
+    tester.view.devicePixelRatio = 3;
+    tester.view.padding = const FakeViewPadding(bottom: 126);
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: NexusTheme.light(),
+        home: SplitLabPage(mesh: mesh, lab: lab),
+      ),
+    );
+    await tester.pump();
+
+    await tester.drag(find.byType(ListView), const Offset(0, -4000));
+    await tester.pumpAndSettle();
+
+    // 2340 / 3 = 780 logical px; the navigation bar owns the last 42. At max
+    // scroll the last button must sit above them, not under them.
+    final Rect button = tester.getRect(find.byKey(kNexusSplitLabRealRunButton));
+    expect(button.bottom, lessThanOrEqualTo(780 - 42));
+  });
+
   testWidgets('flipping the switch opts in and saves it', (tester) async {
     await tester.pumpWidget(
       MaterialApp(

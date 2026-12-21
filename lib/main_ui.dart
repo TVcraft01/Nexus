@@ -2125,6 +2125,7 @@ class _NexusBootGround extends StatelessWidget {
 const Key kNexusWelcomeDownload = Key('nexus-welcome-download');
 const Key kNexusWelcomeSkip = Key('nexus-welcome-skip');
 const Key kNexusWelcomeProgress = Key('nexus-welcome-progress');
+const Key kNexusWelcomeProgressLabel = Key('nexus-welcome-progress-label');
 
 /// The first-run screen: one question — which model — answered for the user by
 /// the only fact that predicts it, and answered *with* them rather than behind
@@ -2503,8 +2504,10 @@ class _WelcomeViewState extends State<WelcomeView> {
                       ),
                       const SizedBox(height: 6),
                       Text(
+                        key: kNexusWelcomeProgressLabel,
                         'Downloading ${choice.label} — ${(_progress * 100).round()}% '
-                        'of ${choice.megabytes} MB',
+                        '(${(_progress * choice.megabytes).round()} of '
+                        '${choice.megabytes} MB)',
                         style: NexusType.rowMeta(c),
                       ),
                     ],

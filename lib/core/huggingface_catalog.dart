@@ -20,6 +20,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+import 'device_memory.dart';
 import 'model_gallery_state.dart';
 import 'on_device_model.dart';
 import 'vision_ai_service.dart';
@@ -172,6 +173,28 @@ class HuggingFaceCatalogResult {
     }
     return null;
   }
+}
+
+/// The one row the gallery tags "Best for this phone".
+///
+/// It is the model [recommendedModel] picks for this phone's memory, when that
+/// model can run here. If it cannot, the first runnable row in the sorted list
+/// stands in, and a phone that can run nothing gets no tag. The welcome screen
+/// and the gallery both read this rule, so they cannot name two different
+/// models as the best one for the same phone.
+GalleryModel? bestModelForPhone(
+  List<GalleryModel> sorted, {
+  required int? ramBytes,
+  required bool supported,
+}) {
+  final OnDeviceModelChoice want = recommendedModel(ramBytes);
+  GalleryModel? fallback;
+  for (final GalleryModel model in sorted) {
+    if (!model.fits(ramBytes: ramBytes, supported: supported)) continue;
+    if (model.choice == want) return model;
+    fallback ??= model;
+  }
+  return fallback;
 }
 
 /// The Hugging Face catalog loader.

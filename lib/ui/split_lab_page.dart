@@ -268,12 +268,15 @@ class _SplitLabPageState extends State<SplitLabPage> {
           final SplitGateDecision? gate = lab.lastGate;
           final bool canRun =
               enabled && !lab.busy && !_running && _peerId != null;
+          // The system navigation bar is part of the screen: the last button
+          // must clear it, or it sits under the phone's own keys.
+          final double bottomInset = MediaQuery.paddingOf(context).bottom;
           return ListView(
-            padding: const EdgeInsets.fromLTRB(
+            padding: EdgeInsets.fromLTRB(
               NexusLayout.gutter,
               8,
               NexusLayout.gutter,
-              28,
+              28 + bottomInset,
             ),
             children: <Widget>[
               NexusRow(
