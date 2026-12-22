@@ -1115,7 +1115,7 @@ pub fn load_devices() -> DeviceSnapshot {
             mesh_devices.push(Device {
                 id: id.to_string(),
                 name: name.to_string(),
-                detail: "Paired over the mesh · scan its code to send files".to_string(),
+                detail: "Paired device".to_string(),
                 online: false,
                 is_this_device: false,
                 addresses,

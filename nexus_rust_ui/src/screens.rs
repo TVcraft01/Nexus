@@ -1788,7 +1788,7 @@ impl Screens {
                 ui,
                 fonts,
                 "Customization",
-                Some("App icon — and what else you can change"),
+                Some("Choose the app icon"),
                 Some(Icon::Widgets),
                 Trailing::Chevron,
                 false,
@@ -1804,7 +1804,7 @@ impl Screens {
             if row_ui(
                 ui,
                 fonts,
-                "Reach this device from anywhere (iroh)",
+                "Reach this device from anywhere",
                 Some(if iroh {
                     "On. Encrypted, direct on your local network. Relays and hosted discovery are off."
                 } else {
@@ -1989,7 +1989,7 @@ impl Screens {
             if row_ui(
                 ui,
                 fonts,
-                "Server Agent (Advanced)",
+                "Server Agent",
                 Some("Set up software on a Linux server over SSH"),
                 Some(Icon::Dns),
                 Trailing::Chevron,
@@ -1999,14 +1999,14 @@ impl Screens {
             )
             .clicked
             {
-                clicked_row = Some("Server Agent (Advanced)");
+                clicked_row = Some("Server Agent");
             }
 
             section_label(ui, fonts, "This PC", false);
             if row_ui(
                 ui,
                 fonts,
-                "Pair Phone",
+                "Pair phone",
                 Some("Show a code your phone scans — no address to type"),
                 Some(Icon::Phone),
                 Trailing::Chevron,
@@ -2016,7 +2016,7 @@ impl Screens {
             )
             .clicked
             {
-                clicked_row = Some("Pair Phone");
+                clicked_row = Some("Pair phone");
             }
 
             section_label(ui, fonts, "AI", false);
@@ -2051,8 +2051,20 @@ impl Screens {
                     false,
                     false,
                 );
-                ui.add_space(8.0);
-                if filled_button(ui, fonts, "Model gallery", Some(Icon::Widgets), 52.0, true) {
+                ui.add_space(4.0);
+                if row_ui(
+                    ui,
+                    fonts,
+                    "Model gallery",
+                    Some("See and choose the models installed on this PC"),
+                    Some(Icon::Widgets),
+                    Trailing::Chevron,
+                    false,
+                    false,
+                    true,
+                )
+                .clicked
+                {
                     gallery_open = true;
                 }
             }
@@ -2092,7 +2104,7 @@ impl Screens {
             if row_ui(
                 ui,
                 fonts,
-                "Check for Updates",
+                "Check for updates",
                 Some(update_sub),
                 Some(Icon::Upload),
                 if update_checking { Trailing::Text("Checking…") } else { Trailing::None },
@@ -2102,7 +2114,7 @@ impl Screens {
             )
             .clicked
             {
-                clicked_row = Some("Check for Updates");
+                clicked_row = Some("Check for updates");
             }
             let version_sub =
                 format!("Nexus {NEXUS_VERSION} — on-device answers, no account, no cloud");
@@ -2168,7 +2180,7 @@ impl Screens {
                     self.reload_agents();
                     self.modal = Some(Modal::Automations);
                 }
-                "Server Agent (Advanced)" => self.modal = Some(Modal::ServerAgent),
+                "Server Agent" => self.modal = Some(Modal::ServerAgent),
                 "Send this clipboard" => {
                     if !self.mesh.clipboard_busy() {
                         match mesh::read_local_clipboard() {
@@ -2181,7 +2193,7 @@ impl Screens {
                         }
                     }
                 }
-                "Check for Updates" => {
+                "Check for updates" => {
                     let start = {
                         let mut job = self.update_job.lock().unwrap();
                         if job.active {
@@ -2202,7 +2214,7 @@ impl Screens {
                         });
                     }
                 }
-                "Pair Phone" => self.open_pair(false, None),
+                "Pair phone" => self.open_pair(false, None),
                 _ => {}
             }
         }
@@ -2230,11 +2242,8 @@ impl Screens {
             (job.active, job.progress)
         };
         let core_line = match nexus::resolve_nexus_core() {
-            Some(path) => format!(
-                "Local nexus core: {}. The reference split runs through the real bridge process on this PC.",
-                path.display()
-            ),
-            None => "Local nexus core: not found. Set NEXUS_CORE_BIN to the nexus-core binary.".to_string(),
+            Some(_) => "Local bridge found. The reference split runs through the real core process on this PC.".to_string(),
+            None => "Local bridge not found. Set NEXUS_CORE_BIN to the nexus-core binary.".to_string(),
         };
         let present = splitlab::llama_model_present();
         let last_line = self.last_split_line.clone();
@@ -2247,7 +2256,7 @@ impl Screens {
             if row_ui(
                 ui,
                 fonts,
-                "Enable Model split lab",
+                "Enable model split lab",
                 Some(if enabled {
                     "On. Lab only — the fast path and Phase A are untouched."
                 } else {
@@ -2525,7 +2534,7 @@ impl Screens {
     }
 
     fn privacy_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) -> bool {
-        Self::modal_title(ui, fonts, "Privacy Policy", Some("What happens to your data."));
+        Self::modal_title(ui, fonts, "Privacy policy", Some("What happens to your data."));
         for part in PRIVACY_POLICY.split("\n\n") {
             ui.add(
                 egui::Label::new(
@@ -2546,7 +2555,7 @@ impl Screens {
         padded_paragraph(
             ui,
             fonts,
-            "Nexus can reach three systems on this phone. Revoke one and every action it covers stops — the instant ones included.",
+            "Nexus can reach three systems. Revoke one and every action it covers stops — the instant ones included.",
             p_text_muted(),
             0.0,
         );
@@ -2759,7 +2768,7 @@ impl Screens {
                             .color(p_text_strong()),
                     );
                     ui.label(
-                        egui::RichText::new(format!("What {name} may do on this device"))
+                        egui::RichText::new(format!("What {name} may do here"))
                             .font(font(fonts, false, 12.0))
                             .color(p_text_muted()),
                     );
@@ -2785,7 +2794,7 @@ impl Screens {
                     ui.add_space(6.0);
                     ui.separator();
                     ui.label(
-                        egui::RichText::new(format!("What {name} allows you to do there"))
+                        egui::RichText::new(format!("What {name} lets you do there"))
                             .font(font(fonts, true, 12.0))
                             .color(p_text_muted()),
                     );
@@ -3419,7 +3428,7 @@ impl Screens {
                 if outlined_button(
                     ui,
                     fonts,
-                    if exploring { "Exploring…" } else { "Explore Server" },
+                    if exploring { "Exploring…" } else { "Explore server" },
                     Some(Icon::Radar),
                     !active && !exploring,
                 ) {
@@ -4525,8 +4534,12 @@ fn tab_header(
     let height = if subtitle.is_some() { 76.0 } else { 64.0 };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
     let painter = ui.painter().clone();
+    let column = width.min(CONTENT_WIDTH);
+    let gap = ((width - column) / 2.0).max(0.0);
+    let column_left = rect.left() + gap + TAB_GUTTER;
+    let column_right = column_left + column - 2.0 * TAB_GUTTER;
     painter.text(
-        Pos2::new(rect.left() + 20.0, rect.top() + 18.0),
+        Pos2::new(column_left + 4.0, rect.top() + 18.0),
         Align2::LEFT_TOP,
         title,
         font(fonts, true, 22.0),
@@ -4534,17 +4547,17 @@ fn tab_header(
     );
     if let Some(sub) = subtitle {
         painter.text(
-            Pos2::new(rect.left() + 20.0, rect.top() + 49.0),
+            Pos2::new(column_left + 4.0, rect.top() + 49.0),
             Align2::LEFT_TOP,
             sub,
-            font(fonts, false, 12.5),
+            font(fonts, false, 13.0),
             p_text_muted(),
         );
     }
     let mut clicked = false;
     if let Some(icon) = trailing {
         let button = Rect::from_min_size(
-            Pos2::new(rect.right() - 20.0 - 40.0, rect.top() + 8.0),
+            Pos2::new(column_right - 8.0 - 40.0, rect.top() + 8.0),
             egui::vec2(40.0, 40.0),
         );
         let response = ui.interact(button, ui.id().with(salt), Sense::click());
@@ -4566,7 +4579,10 @@ fn back_header(ui: &mut egui::Ui, fonts: &Fonts, title: &str, salt: &str) -> boo
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 64.0), Sense::hover());
     let painter = ui.painter().clone();
-    let button = Rect::from_min_size(Pos2::new(rect.left() + 12.0, rect.top() + 12.0), egui::vec2(40.0, 40.0));
+    let column = width.min(CONTENT_WIDTH);
+    let gap = ((width - column) / 2.0).max(0.0);
+    let column_left = rect.left() + gap + TAB_GUTTER;
+    let button = Rect::from_min_size(Pos2::new(column_left - 4.0, rect.top() + 12.0), egui::vec2(40.0, 40.0));
     let response = ui.interact(button, ui.id().with(salt), Sense::click());
     if response.hovered() {
         painter.circle_filled(button.center(), 20.0, p_raised().gamma_multiply(0.6));
@@ -4578,7 +4594,7 @@ fn back_header(ui: &mut egui::Ui, fonts: &Fonts, title: &str, salt: &str) -> boo
         p_text_muted(),
     );
     painter.text(
-        Pos2::new(rect.left() + 60.0, rect.top() + 18.0),
+        Pos2::new(column_left + 48.0, rect.top() + 18.0),
         Align2::LEFT_TOP,
         title,
         font(fonts, true, 22.0),
@@ -4620,7 +4636,7 @@ fn section_label(ui: &mut egui::Ui, fonts: &Fonts, text: &str, first: bool) {
         Pos2::new(rect.left() + 4.0, rect.center().y),
         Align2::LEFT_CENTER,
         text.to_uppercase(),
-        font(fonts, true, 11.5),
+        font(fonts, true, 12.0),
         p_text_muted(),
     );
     ui.add_space(2.0);
@@ -4630,7 +4646,7 @@ fn padded_paragraph(ui: &mut egui::Ui, fonts: &Fonts, text: &str, color: Color32
     let width = (ui.available_width() - 2.0 * horizontal).max(40.0);
     let galley = ui
         .painter()
-        .layout(text.to_string(), font(fonts, false, 12.5), color, width);
+        .layout(text.to_string(), font(fonts, false, 13.0), color, width);
     let height = galley.size().y;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
     ui.painter()
@@ -4642,7 +4658,7 @@ fn paint_switch(painter: &egui::Painter, rect: Rect, on: bool) {
     painter.rect_filled(
         track,
         CornerRadius::same(12),
-        if on { p_accent() } else { p_hairline() },
+        if on { p_accent() } else { p_text_muted().gamma_multiply(0.55) },
     );
     let knob_x = if on { track.right() - 12.0 } else { track.left() + 12.0 };
     painter.circle_filled(
@@ -4748,7 +4764,7 @@ fn row_ui(
     let subtitle_galley = subtitle.map(|text| {
         painter.layout(
             text.to_string(),
-            font(fonts, false, 12.5),
+            font(fonts, false, 13.0),
             if enabled { meta_color } else { meta_color.gamma_multiply(0.7) },
             text_width,
         )
@@ -4878,7 +4894,7 @@ fn filled_button(
     response.clicked() && enabled
 }
 
-fn compact_button(
+pub(crate) fn compact_button(
     ui: &mut egui::Ui,
     fonts: &Fonts,
     label: &str,
@@ -5051,7 +5067,7 @@ fn files_sort_header(ui: &mut egui::Ui, fonts: &Fonts, newest_first: bool) -> bo
         font(fonts, true, 11.5),
         p_text_muted(),
     );
-    let label = if newest_first { "Sort with AI" } else { "Newest first" };
+    let label = if newest_first { "Group by type" } else { "Newest first" };
     let label_galley = painter.layout_no_wrap(label.to_string(), font(fonts, true, 12.0), p_accent());
     let label_w = label_galley.size().x;
     let button_w = label_w + 15.0 + 6.0 + 16.0;
@@ -5061,14 +5077,14 @@ fn files_sort_header(ui: &mut egui::Ui, fonts: &Fonts, newest_first: bool) -> bo
     );
     let response = ui
         .interact(button, ui.id().with("files-sort-ai"), Sense::click())
-        .on_hover_text("Groups by file type on this Rust build.");
+        .on_hover_text("Group files by type.");
     if response.hovered() {
         painter.rect_filled(button, CornerRadius::same(10), p_accent().gamma_multiply(0.10));
     }
     draw_icon(
         &painter,
         Rect::from_center_size(Pos2::new(button.left() + 8.0 + 7.5, button.center().y), egui::vec2(15.0, 15.0)),
-        Icon::Science,
+        Icon::Widgets,
         p_accent(),
     );
     painter.galley(
@@ -5399,18 +5415,13 @@ fn device_card(
                 if response.clicked() {
                     event = CardEvent::PairAgain;
                 }
-            } else {
+            } else if online {
                 let (line, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(40.0), 20.0), Sense::hover());
-                let caps_text = if online {
-                    "No capabilities announced yet"
-                } else {
-                    "Offline"
-                };
                 ui.painter().text(
                     Pos2::new(line.left(), line.center().y),
                     Align2::LEFT_CENTER,
-                    caps_text,
-                    font(fonts, false, 11.5),
+                    "No capabilities announced yet",
+                    font(fonts, false, 12.0),
                     p_text_muted(),
                 );
             }
@@ -5532,8 +5543,8 @@ fn theme_row(ui: &mut egui::Ui, fonts: &Fonts, theme: &ThemeSpec, kind: &str) ->
     painter.text(
         Pos2::new(text_x, rect.center().y + 10.0),
         Align2::LEFT_CENTER,
-        format!("{name} · {kind} · choose theme"),
-        font(fonts, false, 12.5),
+        format!("{name} · {kind}"),
+        font(fonts, false, 13.0),
         p_text_muted(),
     );
     draw_icon(
@@ -5554,7 +5565,7 @@ fn ai_status_row(ui: &mut egui::Ui, fonts: &Fonts, status: &str) {
     let text_x = tile.right() + 12.0;
     let galley = painter.layout(
         status.to_string(),
-        font(fonts, true, 17.0),
+        font(fonts, true, 15.5),
         p_text_strong(),
         (rect.right() - text_x).max(40.0),
     );
@@ -5644,29 +5655,45 @@ fn modal_buttons(
     cancel_label: Option<&str>,
 ) -> ModalChoice {
     let width = ui.available_width().max(40.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 44.0), Sense::hover());
+    let height = 38.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
     let painter = ui.painter().clone();
-    let count = if cancel_label.is_some() { 2.0 } else { 1.0 };
-    let gap = 10.0;
-    let button_w = if cancel_label.is_some() {
-        (width - gap) / 2.0
-    } else {
-        width
-    };
+    let gap = 8.0;
+    let confirm_w = (painter
+        .layout_no_wrap(confirm_label.to_string(), font(fonts, true, 14.0), p_text_strong())
+        .size()
+        .x
+        + 40.0)
+        .max(96.0);
+    let cancel_w = cancel_label
+        .map(|label| {
+            (painter
+                .layout_no_wrap(label.to_string(), font(fonts, true, 14.0), p_text_strong())
+                .size()
+                .x
+                + 40.0)
+                .max(88.0)
+        })
+        .unwrap_or(0.0);
     let mut cancel_clicked = false;
-    let mut x = rect.left();
+    let confirm_filled = cancel_label.is_some() || danger;
+    let confirm_x = rect.right() - confirm_w;
+    let confirm_rect = Rect::from_min_size(Pos2::new(confirm_x, rect.top()), egui::vec2(confirm_w, height));
     if let Some(cancel) = cancel_label {
-        let cancel_rect = Rect::from_min_size(Pos2::new(x, rect.top()), egui::vec2(button_w, 44.0));
+        let cancel_rect = Rect::from_min_size(
+            Pos2::new(confirm_x - gap - cancel_w, rect.top()),
+            egui::vec2(cancel_w, height),
+        );
         let response = ui.interact(cancel_rect, ui.id().with("modal-cancel"), Sense::click());
         if response.clicked() {
             cancel_clicked = true;
         }
         if response.hovered() {
-            painter.rect_filled(cancel_rect, CornerRadius::same(22), p_raised().gamma_multiply(0.45));
+            painter.rect_filled(cancel_rect, CornerRadius::same(19), p_raised().gamma_multiply(0.55));
         }
         painter.rect_stroke(
             cancel_rect,
-            CornerRadius::same(22),
+            CornerRadius::same(19),
             Stroke::new(1.0, p_hairline()),
             egui::StrokeKind::Inside,
         );
@@ -5674,28 +5701,45 @@ fn modal_buttons(
             cancel_rect.center(),
             Align2::CENTER_CENTER,
             cancel,
-            font(fonts, true, 14.5),
+            font(fonts, true, 14.0),
             p_text_strong(),
         );
-        x += button_w + gap;
     }
-    let confirm_rect = Rect::from_min_size(Pos2::new(x, rect.top()), egui::vec2(if count > 1.0 { button_w } else { width }, 44.0));
     let response = ui.interact(confirm_rect, ui.id().with("modal-confirm"), Sense::click());
-    let fill = if danger {
-        if response.hovered() { p_danger().gamma_multiply(0.9) } else { p_danger() }
-    } else if response.hovered() {
-        p_accent().gamma_multiply(0.9)
+    if confirm_filled {
+        let fill = if danger {
+            if response.hovered() { p_danger().gamma_multiply(0.9) } else { p_danger() }
+        } else if response.hovered() {
+            p_accent().gamma_multiply(0.9)
+        } else {
+            p_accent()
+        };
+        painter.rect_filled(confirm_rect, CornerRadius::same(19), fill);
+        painter.text(
+            confirm_rect.center(),
+            Align2::CENTER_CENTER,
+            confirm_label,
+            font(fonts, true, 14.0),
+            if danger { p_on_accent() } else { p_on_accent() },
+        );
     } else {
-        p_accent()
-    };
-    painter.rect_filled(confirm_rect, CornerRadius::same(22), fill);
-    painter.text(
-        confirm_rect.center(),
-        Align2::CENTER_CENTER,
-        confirm_label,
-        font(fonts, true, 14.5),
-        p_on_accent(),
-    );
+        if response.hovered() {
+            painter.rect_filled(confirm_rect, CornerRadius::same(19), p_raised().gamma_multiply(0.55));
+        }
+        painter.rect_stroke(
+            confirm_rect,
+            CornerRadius::same(19),
+            Stroke::new(1.0, p_hairline()),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            confirm_rect.center(),
+            Align2::CENTER_CENTER,
+            confirm_label,
+            font(fonts, true, 14.0),
+            p_text_strong(),
+        );
+    }
     if response.clicked() {
         return ModalChoice::Confirm;
     }
