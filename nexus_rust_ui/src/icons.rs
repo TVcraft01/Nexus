@@ -47,8 +47,25 @@ pub enum Icon {
 }
 
 pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+    draw_icon_weighted(painter, rect, icon, color, 1.0);
+}
+
+/// Solid version for active or hovered icon buttons: the same paths with a
+/// heavier stroke, so the glyph reads as filled at button sizes.
+pub fn draw_icon_filled(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+    draw_icon_weighted(painter, rect, icon, color, 2.6);
+}
+
+fn draw_icon_weighted(
+    painter: &egui::Painter,
+    rect: Rect,
+    icon: Icon,
+    color: Color32,
+    weight: f32,
+) {
     let scale = rect.width().min(rect.height()) / 24.0;
-    let sw = (1.8 * scale).max(1.3);
+    let sw = (1.8 * scale * weight).max(1.3 * weight.min(1.4));
+    let dot_weight = if weight > 1.0 { 1.45 } else { 1.0 };
     let stroke = Stroke::new(sw, color);
     let p = |x: f32, y: f32| -> Pos2 {
         Pos2::new(
@@ -67,7 +84,7 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
     };
     let circle =
         |cx: f32, cy: f32, r: f32| painter.circle_stroke(p(cx, cy), r * scale, stroke);
-    let dot = |cx: f32, cy: f32, r: f32| painter.circle_filled(p(cx, cy), r * scale, color);
+    let dot = |cx: f32, cy: f32, r: f32| painter.circle_filled(p(cx, cy), r * scale * dot_weight, color);
     let round_rect = |x0: f32, y0: f32, x1: f32, y1: f32, radius: f32| {
         painter.rect_stroke(
             Rect::from_min_max(p(x0, y0), p(x1, y1)),
