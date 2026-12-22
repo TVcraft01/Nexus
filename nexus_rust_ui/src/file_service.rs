@@ -106,6 +106,7 @@ struct Shared {
     received_mice: u64,
     last_mouse: Option<(f64, f64, bool, String)>,
     received_files: Vec<(String, String, String)>,
+    received_actions: Vec<String>,
 }
 
 pub struct FileService {
@@ -159,6 +160,7 @@ impl FileService {
             received_mice: 0,
             last_mouse: None,
             received_files: Vec::new(),
+            received_actions: Vec::new(),
         }));
         let listener = bind_file_port();
         if let Some(listener) = listener {
@@ -303,6 +305,12 @@ impl FileService {
         let mut inner = self.shared.lock().unwrap();
         std::mem::take(&mut inner.received_files)
     }
+
+    /// Spoken desktop commands received since the last call, in arrival order.
+    pub fn take_received_actions(&self) -> Vec<String> {
+        let mut inner = self.shared.lock().unwrap();
+        std::mem::take(&mut inner.received_actions)
+    }
 }
 
 /// The device token kept in the same preference key Flutter reads.
@@ -404,6 +412,11 @@ fn serve(mut stream: TcpStream, shared: Arc<Mutex<Shared>>) {
 
     if method == "POST" && path == "/nexus/mouse" {
         accept_mouse(stream, leftover, &header, shared);
+        return;
+    }
+
+    if method == "POST" && path == "/nexus/action" {
+        accept_action(stream, leftover, &header, shared);
         return;
     }
 
@@ -689,6 +702,189 @@ fn accept_mouse(
     note_control_path(path, &sender_id, &stored_name, "unknown");
     eprintln!(
         "NEXUS mouse: dx={dx} dy={dy} click={click} path={path} from={stored_name} ({sender_id})"
+    );
+    let _ = write_json(&mut stream, 200, json!({"ok": true}));
+}
+
+/// The received spoken desktop command endpoint: `/nexus/action`, signed with
+/// the same per-pair control key or transfer token as Flutter, and refused
+/// unless the sender is verified and this PC's owner allowed it to control the
+/// PC. The command line is queued for the desktop-action router in the app.
+fn accept_action(
+    mut stream: TcpStream,
+    leftover: Vec<u8>,
+    header: &dyn Fn(&str) -> String,
+    shared: Arc<Mutex<Shared>>,
+) {
+    let sender_id = header("x-nexus-device").trim().to_string();
+    let sender_name = header("x-nexus-name").trim().to_string();
+    if sender_id.is_empty() {
+        let _ = write_json(&mut stream, 400, json!({"ok": false, "error": "missing device"}));
+        return;
+    }
+    let content_length = header("content-length").parse::<usize>().ok();
+    let mut body = leftover;
+    let mut buf = [0u8; 1024];
+    loop {
+        if let Some(len) = content_length {
+            if body.len() >= len {
+                body.truncate(len);
+                break;
+            }
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                body.extend_from_slice(&buf[..n]);
+                if body.len() > 4096 {
+                    let _ = write_json(&mut stream, 400, json!({"ok": false, "error": "body too large"}));
+                    return;
+                }
+                if content_length.is_none() && n < buf.len() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if body.len() > 4096 {
+        let _ = write_json(&mut stream, 400, json!({"ok": false, "error": "body too large"}));
+        return;
+    }
+    if body.is_empty() {
+        let _ = write_json(&mut stream, 400, json!({"ok": false, "error": "missing command"}));
+        return;
+    }
+    let Ok(decoded) = serde_json::from_slice::<Value>(&body) else {
+        let _ = write_json(&mut stream, 400, json!({"ok": false, "error": "not json"}));
+        return;
+    };
+    let Some(command) = decoded
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+    else {
+        let _ = write_json(&mut stream, 400, json!({"ok": false, "error": "missing command"}));
+        return;
+    };
+    if command.is_empty() || command.len() > 512 || command.contains('\n') {
+        let _ = write_json(&mut stream, 400, json!({"ok": false, "error": "missing command"}));
+        return;
+    }
+    let nonce = header("x-nexus-nonce");
+    let signature = header("x-nexus-signature");
+    let ts_raw = header("x-nexus-ts");
+    let Ok(ts) = ts_raw.parse::<i64>() else {
+        let _ = write_json(
+            &mut stream,
+            401,
+            json!({"ok": false, "error": "action needs a verified peer"}),
+        );
+        return;
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    if (now_ms - ts).abs() > CLOCK_WINDOW_MS || nonce.is_empty() || signature.is_empty() {
+        let _ = write_json(
+            &mut stream,
+            401,
+            json!({"ok": false, "error": "action needs a verified peer"}),
+        );
+        return;
+    }
+    let canonical = format!(
+        "nexus/control/v1|{sender_id}|{nonce}|{ts}|action|{command}"
+    );
+    let own_token = shared.lock().unwrap().token.clone();
+    let peer_target = nexus::peer_transfer_target(&sender_id);
+    let derived = peer_target
+        .as_ref()
+        .and_then(|target| control_key_string(target, &sender_id));
+    let mut path: Option<&'static str> = None;
+    if let Some(derived) = &derived {
+        if verify_hmac(derived, &canonical, &signature) {
+            path = Some("derived");
+        }
+    }
+    if path.is_none() && !own_token.is_empty() && verify_hmac(&own_token, &canonical, &signature) {
+        path = Some("token");
+    }
+    let Some(path) = path else {
+        let _ = write_json(
+            &mut stream,
+            401,
+            json!({"ok": false, "error": "action needs a verified peer"}),
+        );
+        return;
+    };
+    {
+        let mut inner = shared.lock().unwrap();
+        prune_control_nonces(&mut inner);
+        let key = format!("{sender_id}|{nonce}");
+        if inner.control_nonces.contains_key(&key) {
+            drop(inner);
+            let _ = write_json(
+                &mut stream,
+                401,
+                json!({"ok": false, "error": "action needs a verified peer"}),
+            );
+            return;
+        }
+        inner
+            .control_nonces
+            .insert(key, Instant::now() + Duration::from_secs(120));
+    }
+    let stored_name = peer_target
+        .as_ref()
+        .map(|target| target.name.clone())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| {
+            if sender_name.is_empty() {
+                "a paired device".to_string()
+            } else {
+                sender_name.clone()
+            }
+        });
+    if !has_control_permission(&sender_id) {
+        let (mesh, platform) = {
+            let inner = shared.lock().unwrap();
+            (inner.mesh.clone(), inner.platform.clone())
+        };
+        if let Some(mesh) = mesh {
+            let reason = if platform == "android" || platform == "ios" {
+                "to control this device"
+            } else {
+                "to control the PC"
+            };
+            mesh.queue_external_permission_request(
+                &sender_id,
+                &stored_name,
+                "controlActions",
+                reason,
+            );
+        }
+        let message = not_allowed_control_message(&shared);
+        let _ = write_json(
+            &mut stream,
+            403,
+            json!({
+                "ok": false,
+                "error": "not allowed yet",
+                "permission": "controlActions",
+                "message": message,
+            }),
+        );
+        return;
+    }
+    {
+        let mut inner = shared.lock().unwrap();
+        inner.received_actions.push(command.clone());
+    }
+    note_control_path(path, &sender_id, &stored_name, "unknown");
+    eprintln!(
+        "NEXUS action: {command} path={path} from={stored_name} ({sender_id})"
     );
     let _ = write_json(&mut stream, 200, json!({"ok": true}));
 }

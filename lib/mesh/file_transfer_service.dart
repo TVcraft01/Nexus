@@ -75,6 +75,16 @@ const String kNexusFilePath = '/nexus/file';
 const String kNexusPingPath = '/nexus/ping';
 const String kNexusMousePath = '/nexus/mouse';
 
+/// Where a spoken desktop command goes: one short line for the PC's desktop
+/// action router, signed and gated by the same control permission as the
+/// trackpad.
+const String kNexusActionPath = '/nexus/action';
+
+/// How long one spoken desktop command may take to reach the PC. Longer than
+/// the 1.4 s liveness probe because the PC queues the work on its UI thread
+/// before it answers.
+const Duration kActionTimeout = Duration(seconds: 5);
+
 /// How much a mouse body may be. A movement is two numbers; anything larger is
 /// not one, and a server that read it would be reading an attack.
 const int kMaxMouseBody = 4096;
@@ -151,6 +161,15 @@ String mouseSignaturePayload({
 }) =>
     'nexus/control/v1|$senderId|$nonce|$ts|mouse|'
     '${wireNumber(dx)}|${wireNumber(dy)}|${click ? 1 : 0}';
+
+/// The canonical string a spoken desktop command signs. The command line is
+/// in the string, so the body cannot be changed without breaking the proof.
+String actionSignaturePayload({
+  required String senderId,
+  required String nonce,
+  required int ts,
+  required String command,
+}) => 'nexus/control/v1|$senderId|$nonce|$ts|action|$command';
 
 /// The one spelling of a coordinate on the wire, for both the signer and the
 /// verifier.
@@ -773,6 +792,103 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
       return false;
     }
     return false;
+  }
+
+  /// Sends one spoken desktop command ("scroll down", "open calculator", …)
+  /// to [device]. The PC decides what the words mean and runs its own safety:
+  /// allow card for risky actions, no password fields, Nexus's own pointer.
+  ///
+  /// Returns the sentence the phone shows: sent, refused, or unreachable.
+  Future<NexusRequestResult> sendAction(
+    PairedDevice device,
+    String command,
+  ) async {
+    final String? address = _addressOf(device);
+    if (address == null) {
+      return NexusRequestResult(
+        ok: false,
+        message: '${device.name} hasn\'t shared an address yet.',
+      );
+    }
+    final PairIdentity me = PairIdentity.current;
+    final int port = await _portToDial(device);
+    final HttpClient client = HttpClient()
+      ..connectionTimeout = kTransferProbeTimeout;
+    try {
+      final HttpClientRequest request = await client
+          .postUrl(
+            Uri(
+              scheme: 'http',
+              host: address,
+              port: port,
+              path: kNexusActionPath,
+            ),
+          )
+          .timeout(kActionTimeout);
+      final Map<String, String> headers = await _controlHeaders(
+        key: await _controlKeyFor(device),
+        senderId: me.id,
+        senderName: me.name,
+        canonical: (String nonce, int ts) => actionSignaturePayload(
+          senderId: me.id,
+          nonce: nonce,
+          ts: ts,
+          command: command,
+        ),
+      );
+      request.headers
+        ..contentType = ContentType.json
+        ..set(kHeaderDevice, headers[kHeaderDevice]!)
+        ..set(kHeaderName, headers[kHeaderName]!);
+      for (final MapEntry<String, String> header in headers.entries) {
+        if (header.key != kHeaderDevice && header.key != kHeaderName) {
+          request.headers.set(header.key, header.value);
+        }
+      }
+      request.write(jsonEncode(<String, Object>{'command': command}));
+      final HttpClientResponse response = await request.close().timeout(
+        kActionTimeout,
+      );
+      final String body = await utf8.decodeStream(response).timeout(
+        kActionTimeout,
+      );
+      if (response.statusCode == HttpStatus.ok) {
+        return NexusRequestResult(ok: true, message: 'Sent to ${device.name}.');
+      }
+      String? peerMessage;
+      try {
+        final Object? decoded = jsonDecode(body);
+        if (decoded is Map && decoded['message'] is String) {
+          peerMessage = decoded['message'] as String;
+        }
+      } catch (_) {
+        // A refusal without a sentence still has the status code below.
+      }
+      if (response.statusCode == HttpStatus.forbidden) {
+        return NexusRequestResult(
+          ok: false,
+          message:
+              peerMessage ??
+              '${device.name} has not allowed this phone to control it yet.',
+        );
+      }
+      return NexusRequestResult(
+        ok: false,
+        message:
+            peerMessage ??
+            '${device.name} refused the command (HTTP ${response.statusCode}).',
+      );
+    } catch (error) {
+      debugPrint('NEXUS action: $error');
+      return NexusRequestResult(
+        ok: false,
+        message:
+            '${device.name} isn\'t reachable — check it is on this network '
+            'and Nexus is open on the PC.',
+      );
+    } finally {
+      client.close(force: true);
+    }
   }
 
   /// Sends [path] to [device], reporting the fraction of the body written.

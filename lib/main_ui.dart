@@ -103,6 +103,7 @@ import 'core/device_capabilities.dart';
 import 'core/device_memory.dart';
 import 'core/device_permissions.dart';
 import 'core/fast_path.dart';
+import 'core/wake_command.dart';
 import 'core/file_link.dart';
 import 'core/llama_cpp_backend.dart';
 import 'core/llm.dart' show LlmModel;
@@ -4701,7 +4702,7 @@ String _tidyProse(String text) {
 /// No mode ever sends, and only the *gesture* that opened a session can end it:
 /// a tap's session is closed by a tap, a hold's by its release, and a live turn
 /// by its recognizer or by the overlay closing.
-enum _MicMode { continuous, oneShot, live }
+enum _MicMode { continuous, oneShot, live, wake }
 
 /// The menu button that opens the conversation drawer, and the drawer's own
 /// two actions. Keyed because a drawer that cannot be reached is the same as a

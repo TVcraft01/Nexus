@@ -23,6 +23,8 @@ rand = "0.8.8"
 arboard = "3.7.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 libc = "0.2"
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [profile.release]
 strip = true

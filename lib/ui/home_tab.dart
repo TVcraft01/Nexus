@@ -303,6 +303,28 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// came back refused, and shown wherever the button can carry a sentence.
   String? _micRefusal;
 
+  /// How long the post-wake phrase may take. Four seconds is enough for one
+  /// short desktop command and short enough that an unanswered wake costs
+  /// little battery on a phone nobody is talking to.
+  static const Duration _wakeCommandWindow = Duration(seconds: 4);
+
+  /// How long a silence after speech ends the post-wake phrase early. The
+  /// recognizer's own end-of-speech usually arrives first; this is the guard
+  /// for a recognizer that keeps the microphone open after the words stop.
+  static const Duration _wakeSilenceGap = Duration(milliseconds: 1200);
+
+  /// The interim words heard since the wake fired, kept out of the composer:
+  /// this phrase is a command or a message to send, not a draft to edit.
+  String _wakeHeard = '';
+
+  /// True once the post-wake phrase had a voice in it (a word or a loud
+  /// reading), so a quiet room alone never counts as "speech ended".
+  bool _wakeVoice = false;
+
+  /// Counts the quiet after speech in the post-wake phrase; fires once and
+  /// asks the recognizer for its transcript.
+  Timer? _wakeQuiet;
+
   /// True while the finger is down on the mic button.
   ///
   /// Separate from [_listening] on purpose: the ask for the microphone can be
@@ -771,7 +793,158 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       return;
     }
     if (!mounted || _listening || _liveOpen) return;
-    await _listen(_MicMode.continuous);
+    await _listenForWakeCommand();
+  }
+
+  /// After a wake: one short phrase, transcribed on the phone, then either a
+  /// desktop command sent over the signed control path or a normal Nexus chat
+  /// message. Four seconds at most, cut short when speech goes quiet.
+  Future<void> _listenForWakeCommand() async {
+    if (!mounted || _listening || _liveOpen) return;
+    if (!_inForeground) {
+      _wakePending = true;
+      return;
+    }
+    final SpeechInput speech = SpeechInput.current;
+    if (!speech.available) return;
+    _focus.unfocus();
+    final int session = ++_micSessions;
+    _wakeHeard = '';
+    _wakeVoice = false;
+    setState(() {
+      _micSession = session;
+      _micMode = _MicMode.wake;
+    });
+    _logMic('mic:start ${_stamp()} mode=wake');
+    unawaited(speech.setLanguage(VoiceSettings.instance.language));
+    _watchPartials(session);
+    _watchLevel(session);
+    _syncLive();
+    final Timer window = Timer(_wakeCommandWindow, () {
+      _logMic('mic: wake command window closed');
+      // finish keeps the words heard so far; a room with no words yet still
+      // answers null when the recognizer has nothing to hand over.
+      unawaited(speech.finish());
+    });
+    final Timer hardStop = Timer(
+      _wakeCommandWindow + const Duration(seconds: 2),
+      () => unawaited(speech.stop()),
+    );
+    try {
+      String? heard;
+      try {
+        heard = await speech
+            .listen()
+            .timeout(_wakeCommandWindow + const Duration(seconds: 2));
+      } catch (_) {
+        heard = null;
+      }
+      window.cancel();
+      hardStop.cancel();
+      _wakeQuiet?.cancel();
+      _wakeQuiet = null;
+      final String text = heard?.trim() ?? '';
+      final String partial = _wakeHeard.trim();
+      final String finalText = text.isNotEmpty ? text : partial;
+      final bool ended = _endMic(session, finalText.isEmpty ? 'empty' : 'final');
+      if (!ended || !mounted) return;
+      if (finalText.isEmpty) return;
+      _voiceTurn = true;
+      await _handleWakeTranscript(finalText);
+    } finally {
+      window.cancel();
+      hardStop.cancel();
+      if (_micSession == session) _endMic(session, 'error');
+    }
+  }
+
+  /// A loud or quiet reading in the post-wake phrase: words prove there is a
+  /// voice, then the quiet after them ends the phrase early.
+  void _noteWakeSound(double db) {
+    if (!mounted || _micMode != _MicMode.wake) return;
+    if (db >= kSpeechVoiceDb) {
+      _wakeVoice = true;
+      _armWakeQuiet();
+      return;
+    }
+    if (_wakeVoice && db < kSpeechQuietDb) _armWakeQuiet();
+  }
+
+  /// Restarts the pause that asks for the transcript once the room is quiet.
+  void _armWakeQuiet() {
+    _wakeVoice = true;
+    _wakeQuiet?.cancel();
+    final int session = _micSession ?? -1;
+    _wakeQuiet = Timer(_wakeSilenceGap, () {
+      if (!mounted || _micSession != session || _micMode != _MicMode.wake) {
+        return;
+      }
+      _logMic('mic: wake silence, asking for the transcript');
+      unawaited(SpeechInput.current.finish());
+    });
+  }
+
+  /// What the post-wake phrase means: a desktop command goes to the paired PC
+  /// over the signed control path; anything else is sent as a normal Nexus
+  /// chat message. The phone says what it heard and what it is doing.
+  Future<void> _handleWakeTranscript(String text) async {
+    final WakeCommand? command = parseWakeCommand(text);
+    if (command == null) {
+      _say('Heard "$text"');
+      _message.text = text;
+      _send();
+      return;
+    }
+    final PairedDevice? pc = _wakePc();
+    if (pc == null) {
+      _say(
+        'Heard "${command.text}" — no paired PC. Nothing was sent.',
+        error: true,
+      );
+      return;
+    }
+    _say('Heard "${command.text}" — sending to ${pc.name}…');
+    final NexusRequestResult result = await FileTransferService.instance
+        .sendAction(pc, command.text);
+    if (!mounted) return;
+    _say(
+      'Heard "${command.text}" — ${result.message}',
+      error: !result.ok,
+    );
+  }
+
+  /// The paired PC a spoken desktop command may act on, or null when none is
+  /// paired with an address. An online desktop wins over a record of one.
+  PairedDevice? _wakePc() {
+    PairedDevice? fallback;
+    for (final PairedDevice device in PairedDevices.instance.devices) {
+      if (device.isThisDevice || !_wakeIsDesktop(device)) continue;
+      if (device.addresses.isEmpty) continue;
+      if (device.online) return device;
+      fallback ??= device;
+    }
+    return fallback;
+  }
+
+  /// Whether [device] is a desktop, the only peer a spoken desktop command
+  /// can act on. Same rule as the trackpad card: platform first, then the name.
+  bool _wakeIsDesktop(PairedDevice device) {
+    switch (device.platform) {
+      case 'linux':
+      case 'windows':
+      case 'macos':
+        return true;
+      case 'android':
+      case 'ios':
+        return false;
+    }
+    final String words = '${device.name} ${device.detail}'.toLowerCase();
+    return words.contains('desktop') ||
+        words.contains('laptop') ||
+        words.contains('pc') ||
+        words.contains('linux') ||
+        words.contains('windows') ||
+        words.contains('mac');
   }
 
   /// The wake window expired with no speech: release the microphone quietly.
@@ -2619,6 +2792,11 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       // turn. Set here rather than when the microphone opened, so a session
       // that heard nothing cannot speak for the message the user then types.
       if (_micMode != _MicMode.live) _voiceTurn = true;
+      if (_micMode == _MicMode.wake) {
+        _wakeHeard = text;
+        _armWakeQuiet();
+        return;
+      }
       if (_micMode == _MicMode.live) {
         // While the monitor is open under the answer, a transcript is the
         // assistant's own voice coming back: showing it would make the page
@@ -2654,6 +2832,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       if (!mounted || _micSession != session) return;
       _micLevel.value = rmsToLevel(db);
       if (_micMode == _MicMode.live) _noteLiveSound(session, db);
+      if (_micMode == _MicMode.wake) _noteWakeSound(db);
     });
   }
 
@@ -3849,6 +4028,9 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     _liveQuiet?.cancel();
     _liveQuiet = null;
     _liveVoice = false;
+    _wakeQuiet?.cancel();
+    _wakeQuiet = null;
+    _wakeVoice = false;
     if (mounted) _micLevel.value = 0;
     // The X throws the words away in either dictation mode — that is the whole
     // difference between it and the stop square. The guard does the same only for
