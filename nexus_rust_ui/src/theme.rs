@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::nexus;
 
 pub const SIDEBAR_WIDTH: f32 = 280.0;
-pub const CONTENT_WIDTH: f32 = 560.0;
+pub const CONTENT_WIDTH: f32 = 680.0;
 pub const TAB_GUTTER: f32 = 16.0;
 
 pub struct Fonts {
@@ -270,7 +270,7 @@ impl Palette {
             background: theme.background,
             surface: theme.surface,
             raised: lerp(theme.surface, theme.text, if dark { 0.08 } else { 0.05 }),
-            hairline: lerp(theme.surface, theme.text, if dark { 0.16 } else { 0.12 }),
+            hairline: lerp(theme.surface, theme.text, if dark { 0.18 } else { 0.12 }),
             text_strong: theme.text,
             text_muted: muted,
             bubble_mine: lerp(theme.surface, theme.primary, if dark { 0.26 } else { 0.12 }),
@@ -333,10 +333,20 @@ pub fn apply_egui_visuals(ctx: &egui::Context) {
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.text_strong);
     visuals.widgets.open.bg_fill = p.surface;
     visuals.widgets.open.weak_bg_fill = p.surface;
+    for widget in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+        &mut visuals.widgets.noninteractive,
+    ] {
+        widget.corner_radius = egui::CornerRadius::same(10);
+    }
     visuals.selection.bg_fill = p.accent.gamma_multiply(0.35);
     visuals.selection.stroke = Stroke::new(1.0, p.accent);
     visuals.window_stroke = Stroke::new(1.0, p.hairline);
-    visuals.window_corner_radius = egui::CornerRadius::same(12);
+    visuals.window_corner_radius = egui::CornerRadius::same(16);
+    visuals.menu_corner_radius = egui::CornerRadius::same(12);
     ctx.set_theme(if dark {
         egui::Theme::Dark
     } else {

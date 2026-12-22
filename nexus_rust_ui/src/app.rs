@@ -12,15 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Rect, RichText, Stroke};
+use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Stroke};
 
 use crate::nexus::{self, ChatMessage, ChatSessionInfo, SplitBridge};
 
 use crate::icons::{draw_icon, Icon};
-use crate::screens::{Screens, Tab};
+use crate::screens::{compact_button, Screens, Tab};
 use crate::theme::*;
 
-const BUBBLE_WIDTH: f32 = (CONTENT_WIDTH - 40.0) * 0.82;
 const SCROLL_SPEED_PX_S: f32 = 600.0;
 const BENCH_IDLE_BEFORE_SCROLL: Duration = Duration::from_millis(1500);
 const BENCH_SCROLL_DURATION: Duration = Duration::from_secs(4);
@@ -586,7 +585,7 @@ impl NexusApp {
                                 egui::Align2::LEFT_CENTER,
                                 label,
                                 FontId::new(
-                                    14.0,
+                                    14.5,
                                     FontFamily::Name(if selected {
                                         self.fonts.semibold.clone().into()
                                     } else {
@@ -611,7 +610,7 @@ impl NexusApp {
                             ui.label(
                                 RichText::new("CHATS")
                                     .font(FontId::new(
-                                        11.5,
+                                        12.0,
                                         FontFamily::Name(self.fonts.semibold.clone().into()),
                                     ))
                                     .color(p_text_muted()),
@@ -627,7 +626,7 @@ impl NexusApp {
                                 .then_with(|| b.updated_at.cmp(&a.updated_at))
                         });
                         let mut switch_to: Option<String> = None;
-                        let list_height = (ui.available_height() - 66.0).max(60.0);
+                        let list_height = (ui.available_height() - 76.0).max(24.0);
                         egui::ScrollArea::vertical()
                             .id_salt("nexus-sidebar-chats")
                             .max_height(list_height)
@@ -659,7 +658,7 @@ impl NexusApp {
                                 egui::Align2::LEFT_CENTER,
                                 truncate_for_row(&session.title, 30),
                                 FontId::new(
-                                    13.5,
+                                    14.0,
                                     FontFamily::Name(if active {
                                         self.fonts.semibold.clone().into()
                                     } else {
@@ -691,7 +690,7 @@ impl NexusApp {
                                 ui.add_space(20.0);
                                 ui.label(
                                     RichText::new("Chats stay here unless synced.")
-                                        .font(FontId::new(11.0, FontFamily::Name(self.fonts.regular.clone().into())))
+                                        .font(FontId::new(11.5, FontFamily::Name(self.fonts.regular.clone().into())))
                                         .color(p_text_muted()),
                                 );
                             });
@@ -705,7 +704,7 @@ impl NexusApp {
                                 };
                                 ui.label(
                                     RichText::new(core_label)
-                                        .font(FontId::new(10.5, FontFamily::Name(self.fonts.regular.clone().into())))
+                                        .font(FontId::new(11.5, FontFamily::Name(self.fonts.regular.clone().into())))
                                         .color(p_text_muted()),
                                 )
                                 .on_hover_text(self.bridge_note.as_str());
@@ -727,106 +726,116 @@ impl NexusApp {
             )
             .show(ui, |ui| {
                 ui.add_space(14.0);
+                let width = ui.available_width();
+                let column = width.min(CONTENT_WIDTH);
+                let gap = ((width - column) / 2.0).max(0.0);
                 ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new("Nexus")
-                            .font(FontId::new(
-                                16.0,
-                                FontFamily::Name(self.fonts.semibold.clone().into()),
-                            ))
-                            .color(p_text_strong()),
-                    );
-                    ui.add_space(8.0);
-                    let chip_text = if !self.models_loaded {
-                        "Checking…".to_string()
-                    } else if let Some(model) = &self.selected_model {
-                        format!("PC Compute · {model}")
-                    } else if self.list_error.is_some() {
-                        "No model installed".to_string()
-                    } else {
-                        "No model installed".to_string()
-                    };
-                    let chip = egui::Frame::new()
-                        .fill(if self.selected_model.is_some() {
-                            p_accent().gamma_multiply(0.12)
-                        } else {
-                            p_raised()
-                        })
-                        .corner_radius(CornerRadius::same(20))
-                        .stroke(if self.selected_model.is_some() {
-                            Stroke::new(1.0, p_accent().gamma_multiply(0.30))
-                        } else {
-                            Stroke::NONE
-                        })
-                        .inner_margin(Margin::symmetric(8, 4));
-                    chip.show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                    ui.add_space(gap);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(column, 32.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_width(column);
+                            let title = self
+                                .chats
+                                .iter()
+                                .find(|s| Some(&s.id) == self.active_chat.as_ref())
+                                .map(|s| s.title.trim().to_string())
+                                .filter(|t| !t.is_empty())
+                                .unwrap_or_else(|| "New chat".to_string());
                             ui.label(
-                                RichText::new(chip_text)
+                                RichText::new(truncate_for_row(&title, 36))
                                     .font(FontId::new(
-                                        11.5,
-                                        FontFamily::Name(if self.selected_model.is_some() {
-                                            self.fonts.semibold.clone().into()
-                                        } else {
-                                            self.fonts.regular.clone().into()
-                                        }),
+                                        15.5,
+                                        FontFamily::Name(self.fonts.semibold.clone().into()),
                                     ))
-                                    .color(if self.selected_model.is_some() {
-                                        p_accent()
-                                    } else {
-                                        p_text_muted()
-                                    }),
+                                    .color(p_text_strong()),
                             );
-                            let picker_ui = ui.scope(|ui| {
-                                ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
-                                ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                                ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-                                ui.visuals_mut().widgets.hovered.bg_fill = p_raised();
-                                ui.visuals_mut().widgets.hovered.weak_bg_fill = p_raised();
-                                ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::new(1.0, p_hairline());
-                                egui::ComboBox::from_id_salt("model-picker")
-                                    .selected_text(
-                                        RichText::new(if self.models.is_empty() { "Model" } else { " " })
-                                            .size(12.0)
-                                            .color(p_text_muted()),
-                                    )
-                                    .width(220.0)
-                                    .show_ui(ui, |ui| {
-                                        if self.models.is_empty() {
-                                            ui.label(
-                                                RichText::new(
-                                                    self.list_error
-                                                        .as_deref()
-                                                        .unwrap_or("No models from Ollama"),
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let chip_text = if !self.models_loaded {
+                                    "Checking…".to_string()
+                                } else if let Some(model) = &self.selected_model {
+                                    format!("This PC · {model}")
+                                } else {
+                                    "No model installed".to_string()
+                                };
+                                let has_model = self.selected_model.is_some();
+                                let chip = egui::Frame::new()
+                                    .fill(if has_model {
+                                        p_accent().gamma_multiply(0.12)
+                                    } else {
+                                        p_raised()
+                                    })
+                                    .corner_radius(CornerRadius::same(18))
+                                    .stroke(if has_model {
+                                        Stroke::new(1.0, p_accent().gamma_multiply(0.30))
+                                    } else {
+                                        Stroke::NONE
+                                    })
+                                    .inner_margin(Margin::symmetric(10, 3));
+                                let _ = chip
+                                    .show(ui, |ui| {
+                                        let picker_ui = ui.scope(|ui| {
+                                            ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                                            ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                                            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+                                            ui.visuals_mut().widgets.hovered.bg_fill = Color32::TRANSPARENT;
+                                            ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::TRANSPARENT;
+                                            ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
+                                            ui.visuals_mut().widgets.active.bg_fill = Color32::TRANSPARENT;
+                                            ui.visuals_mut().widgets.active.weak_bg_fill = Color32::TRANSPARENT;
+                                            ui.spacing_mut().button_padding = egui::vec2(2.0, 4.0);
+                                            egui::ComboBox::from_id_salt("model-picker")
+                                                .selected_text(
+                                                    RichText::new(chip_text)
+                                                        .font(FontId::new(
+                                                            12.5,
+                                                            FontFamily::Name(if has_model {
+                                                                self.fonts.semibold.clone().into()
+                                                            } else {
+                                                                self.fonts.regular.clone().into()
+                                                            }),
+                                                        ))
+                                                        .color(if has_model { p_accent() } else { p_text_muted() }),
                                                 )
-                                                .size(12.5)
-                                                .color(p_text_muted()),
-                                            );
-                                        }
-                                        for model in &self.models {
-                                            let selected =
-                                                self.selected_model.as_deref() == Some(model.as_str());
-                                            if ui.selectable_label(selected, model).clicked() {
-                                                self.selected_model = Some(model.clone());
-                                                let _ = nexus::write_pref_string("ollama_model_name", model);
-                                            }
-                                        }
-                                    });
+                                                .width(0.0)
+                                                .show_ui(ui, |ui| {
+                                                    ui.set_min_width(200.0);
+                                                    if self.models.is_empty() {
+                                                        ui.label(
+                                                            RichText::new(
+                                                                self.list_error
+                                                                    .as_deref()
+                                                                    .unwrap_or("No models from Ollama"),
+                                                            )
+                                                            .size(12.5)
+                                                            .color(p_text_muted()),
+                                                        );
+                                                    }
+                                                    for model in &self.models {
+                                                        let selected = self.selected_model.as_deref() == Some(model.as_str());
+                                                        if ui.selectable_label(selected, model).clicked() {
+                                                            self.selected_model = Some(model.clone());
+                                                            let _ = nexus::write_pref_string("ollama_model_name", model);
+                                                        }
+                                                    }
+                                                });
+                                        });
+                                        let _ = picker_ui;
+                                    })
+                                    .response
+                                    .on_hover_text("Model list from local Ollama (127.0.0.1:11434)");
+                                if let Some(error) = &self.list_error {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(error)
+                                            .font(FontId::new(11.5, FontFamily::Name(self.fonts.regular.clone().into())))
+                                            .color(p_danger()),
+                                    );
+                                }
                             });
-                            let _ = picker_ui;
-                        });
-                    })
-                    .response
-                    .on_hover_text("Model list from local Ollama (127.0.0.1:11434)");
-                    if let Some(error) = &self.list_error {
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(error)
-                                .font(FontId::new(11.5, FontFamily::Name(self.fonts.regular.clone().into())))
-                                .color(p_danger()),
-                        );
-                    }
+                        },
+                    );
                 });
                 ui.add_space(12.0);
             });
@@ -843,7 +852,8 @@ impl NexusApp {
             )
             .show(ui, |ui| {
                 let width = ui.available_width();
-                let gap = ((width - CONTENT_WIDTH) / 2.0).max(0.0);
+                let column = width.min(CONTENT_WIDTH);
+                let gap = ((width - column) / 2.0).max(0.0);
                 if let Some((_, name, media)) = &self.pending_attach {
                     let label = if media == "image" {
                         format!("Photo: {name}")
@@ -857,7 +867,7 @@ impl NexusApp {
                                 .font(FontId::new(12.5, FontFamily::Name(self.fonts.semibold.clone().into())))
                                 .color(p_accent()),
                         );
-                        if ui.small_button("Remove").clicked() {
+                        if compact_button(ui, &self.fonts, "Remove", false, 84.0, true) {
                             self.pending_attach = None;
                         }
                     });
@@ -876,7 +886,7 @@ impl NexusApp {
                             bottom: 6,
                         });
                     pill.show(ui, |ui| {
-                        ui.set_width(CONTENT_WIDTH);
+                        ui.set_width(column - 20.0);
                         ui.horizontal(|ui| {
                             // The "+" button, same quiet circle as the shell.
                             let (plus_rect, plus_response) = ui.allocate_exact_size(
@@ -969,17 +979,18 @@ impl NexusApp {
                 }
                 let output = scroll.show(ui, |ui| {
                     let width = ui.available_width();
-                    let gap = ((width - CONTENT_WIDTH) / 2.0).max(0.0);
+                    let column = width.min(CONTENT_WIDTH);
+                    let gap = ((width - column) / 2.0).max(0.0);
                     ui.horizontal(|ui| {
                         ui.add_space(gap);
                         ui.allocate_ui_with_layout(
-                            egui::vec2(CONTENT_WIDTH, 0.0),
+                            egui::vec2(column, 0.0),
                             Layout::top_down(Align::Min),
                             |ui| {
-                                ui.set_width(CONTENT_WIDTH);
+                                ui.set_width(column);
                                 ui.add_space(20.0);
                                 for message in thread.iter() {
-                                    if let Some(path) = draw_message(ui, message, fonts, &ctx, cache) {
+                                    if let Some(path) = draw_message(ui, message, fonts, &ctx, cache, column) {
                                         send_click = Some(path);
                                     }
                                     ui.add_space(10.0);
@@ -991,6 +1002,7 @@ impl NexusApp {
                                         fonts,
                                         p_highlight(),
                                         true,
+                                        column,
                                     );
                                     ui.add_space(10.0);
                                 }
@@ -1006,15 +1018,18 @@ impl NexusApp {
                                                 .color(p_text_strong()),
                                         );
                                         ui.add_space(8.0);
-                                        ui.label(
-                                            RichText::new(
-                                                "Ask me anything. Your devices answer directly — no account, no cloud.",
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "Ask me anything. Your devices answer directly — no account, no cloud.",
+                                                )
+                                                .font(FontId::new(
+                                                    15.0,
+                                                    FontFamily::Name(fonts.regular.clone().into()),
+                                                ))
+                                                .color(p_text_muted()),
                                             )
-                                            .font(FontId::new(
-                                                14.5,
-                                                FontFamily::Name(fonts.regular.clone().into()),
-                                            ))
-                                            .color(p_text_muted()),
+                                            .wrap(),
                                         );
                                     });
                                 }
@@ -1276,8 +1291,8 @@ fn draw_attachment_card(
     ctx: &egui::Context,
     cache: &mut HashMap<String, Option<egui::TextureHandle>>,
     mine: bool,
+    max_width: f32,
 ) -> bool {
-    let send = false;
     let mut send_inner = false;
     let path = message
         .file_path
@@ -1294,88 +1309,142 @@ fn draw_attachment_card(
                 .map(|n| n.to_string_lossy().to_string())
         })
         .unwrap_or_else(|| if is_image { "Photo".to_string() } else { "File".to_string() });
+    let card_limit = max_width.clamp(180.0, 340.0);
+    let content_limit = (card_limit - 24.0).max(96.0);
+    let texture = if is_image {
+        load_image_texture(ctx, &path, cache)
+    } else {
+        None
+    };
+    let dims = image_dims(Path::new(&path));
+    let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let shown = texture.as_ref().map(|tex| {
+        let size = tex.size_vec2();
+        let scale = (content_limit / size.x.max(1.0))
+            .min(190.0 / size.y.max(1.0))
+            .min(1.0);
+        size * scale
+    });
+    let meta = if is_image {
+        match dims {
+            Some((w, h)) => format!("{w} × {h} · {}", nexus::local_file_size(bytes)),
+            None => format!("{name} · {}", nexus::local_file_size(bytes)),
+        }
+    } else {
+        nexus::local_file_size(bytes)
+    };
+    let painter = ui.painter().clone();
+    let meta_w = painter
+        .layout_no_wrap(
+            meta.clone(),
+            FontId::new(11.5, FontFamily::Name(fonts.regular.clone().into())),
+            p_text_muted(),
+        )
+        .size()
+        .x;
+    let caption = message.text.trim();
+    let caption_w = if caption.is_empty() {
+        0.0
+    } else {
+        let galley = painter.layout(
+            caption.to_string(),
+            FontId::new(13.0, FontFamily::Name(fonts.regular.clone().into())),
+            p_text_strong(),
+            content_limit,
+        );
+        galley.size().x.clamp(0.0, content_limit)
+    };
+    let file_name_w = if is_image {
+        0.0
+    } else {
+        painter
+            .layout_no_wrap(
+                truncate_for_row(&name, 28),
+                FontId::new(13.5, FontFamily::Name(fonts.semibold.clone().into())),
+                p_text_strong(),
+            )
+            .size()
+            .x
+            + 34.0
+    };
+    let image_w = shown.map(|size| size.x).unwrap_or(0.0);
+    let content_w = image_w
+        .max(meta_w)
+        .max(file_name_w)
+        .max(caption_w)
+        .max(86.0)
+        .clamp(96.0, content_limit);
     egui::Frame::new()
         .fill(if mine { p_bubble_mine() } else { p_surface() })
         .corner_radius(CornerRadius::same(16))
         .stroke(Stroke::new(1.0, p_hairline()))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.set_max_width(340.0);
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-            ui.set_max_width(340.0);
-            if is_image {
-                if let Some(tex) = load_image_texture(ctx, &path, cache) {
-                    let size = tex.size_vec2();
-                    let scale = (280.0 / size.x.max(1.0)).min(190.0 / size.y.max(1.0)).min(1.0);
-                    let shown = size * scale;
-                    ui.add(
-                        egui::Image::new(egui::load::SizedTexture::new(tex.id(), shown))
-                            .corner_radius(CornerRadius::same(10)),
+                ui.set_width(content_w);
+                ui.set_max_width(content_w);
+                if is_image {
+                    if let Some(tex) = texture {
+                        let size = shown.unwrap_or_else(|| tex.size_vec2());
+                        ui.add(
+                            egui::Image::new(egui::load::SizedTexture::new(tex.id(), size))
+                                .corner_radius(CornerRadius::same(10)),
+                        );
+                    } else {
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                            crate::icons::draw_icon(ui.painter(), icon_rect, Icon::Image, p_accent());
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(truncate_for_row(&name, 24))
+                                    .font(FontId::new(13.0, FontFamily::Name(fonts.semibold.clone().into())))
+                                    .color(p_text_strong()),
+                            );
+                        });
+                    }
+                    ui.label(
+                        RichText::new(meta)
+                            .font(FontId::new(11.5, FontFamily::Name(fonts.regular.clone().into())))
+                            .color(p_text_muted()),
                     );
                 } else {
                     ui.horizontal(|ui| {
-                        crate::icons::draw_icon(
-                            ui.painter(),
-                            Rect::from_min_size(ui.cursor().min, egui::vec2(20.0, 20.0)),
-                            Icon::Image,
-                            p_accent(),
-                        );
-                        ui.add_space(26.0);
-                        ui.label(
-                            RichText::new(&name)
-                                .font(FontId::new(13.0, FontFamily::Name(fonts.semibold.clone().into())))
-                                .color(p_text_strong()),
-                        );
+                        let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                        crate::icons::draw_icon(ui.painter(), icon_rect, Icon::Doc, p_accent());
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(truncate_for_row(&name, 28))
+                                    .font(FontId::new(13.5, FontFamily::Name(fonts.semibold.clone().into())))
+                                    .color(p_text_strong()),
+                            );
+                            ui.label(
+                                RichText::new(meta)
+                                    .font(FontId::new(11.5, FontFamily::Name(fonts.regular.clone().into())))
+                                    .color(p_text_muted()),
+                            );
+                        });
                     });
                 }
-                let dims = image_dims(Path::new(&path));
-                let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                let meta = match dims {
-                    Some((w, h)) => format!("{w} × {h} · {}", nexus::local_file_size(bytes)),
-                    None => format!("{name} · {}", nexus::local_file_size(bytes)),
-                };
-                ui.label(
-                    RichText::new(meta)
-                        .font(FontId::new(11.0, FontFamily::Name(fonts.regular.clone().into())))
-                        .color(p_text_muted()),
-                );
-            } else {
-                let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                ui.horizontal(|ui| {
-                    let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
-                    crate::icons::draw_icon(ui.painter(), icon_rect, Icon::Doc, p_accent());
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(&name)
-                                .font(FontId::new(13.5, FontFamily::Name(fonts.semibold.clone().into())))
-                                .color(p_text_strong()),
-                        );
-                        ui.label(
-                            RichText::new(nexus::local_file_size(bytes))
-                                .font(FontId::new(11.0, FontFamily::Name(fonts.regular.clone().into())))
-                                .color(p_text_muted()),
-                        );
-                    });
-                });
-            }
-            if !message.text.trim().is_empty() {
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&message.text)
-                            .font(FontId::new(13.0, FontFamily::Name(fonts.regular.clone().into())))
-                            .color(if mine { p_text_strong() } else { p_text_muted() }),
-                    )
-                    .wrap(),
-                );
-            }
-            ui.add_space(4.0);
-            if ui.small_button("Send to…").clicked() {
-                send_inner = true;
-            }
+                if !caption.is_empty() {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(caption)
+                                .font(FontId::new(13.0, FontFamily::Name(fonts.regular.clone().into())))
+                                .color(if mine { p_text_strong() } else { p_text_muted() }),
+                        )
+                        .wrap(),
+                    );
+                }
+                ui.add_space(6.0);
+                if compact_button(ui, fonts, "Send to…", false, 86.0, true) {
+                    send_inner = true;
+                }
             });
         });
-    send || send_inner
+    send_inner
 }
 
 fn draw_message(
@@ -1384,11 +1453,14 @@ fn draw_message(
     fonts: &Fonts,
     ctx: &egui::Context,
     cache: &mut HashMap<String, Option<egui::TextureHandle>>,
+    column_w: f32,
 ) -> Option<String> {
     let has_attachment = message.image_path.is_some() || message.file_path.is_some();
+    let bubble_width = ((column_w - 40.0).max(200.0) * 0.82).max(180.0);
+    let card_max = (bubble_width - 40.0).max(160.0);
     if message.system && has_attachment {
         ui.vertical_centered(|ui| {
-            draw_attachment_card(ui, message, fonts, ctx, cache, false);
+            draw_attachment_card(ui, message, fonts, ctx, cache, false, card_max);
         });
         return None;
     }
@@ -1399,10 +1471,10 @@ fn draw_message(
                 .corner_radius(CornerRadius::same(18))
                 .inner_margin(Margin::symmetric(14, 8))
                 .show(ui, |ui| {
-                    ui.set_max_width(BUBBLE_WIDTH);
+                    ui.set_max_width(bubble_width);
                     ui.label(
                         RichText::new(strip_control_tags(&message.text))
-                            .font(FontId::new(12.5, FontFamily::Name(fonts.regular.clone().into())))
+                            .font(FontId::new(13.0, FontFamily::Name(fonts.regular.clone().into())))
                             .color(if message.failed { p_danger() } else { p_text_muted() }),
                     );
                 });
@@ -1412,7 +1484,7 @@ fn draw_message(
     if message.mine && has_attachment {
         let mut send = false;
         ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-            if draw_attachment_card(ui, message, fonts, ctx, cache, true) {
+            if draw_attachment_card(ui, message, fonts, ctx, cache, true, card_max) {
                 send = true;
             }
         });
@@ -1428,11 +1500,11 @@ fn draw_message(
                 .corner_radius(CornerRadius::same(22))
                 .inner_margin(Margin::symmetric(16, 11))
                 .show(ui, |ui| {
-                    ui.set_max_width(BUBBLE_WIDTH - 32.0);
+                    ui.set_max_width(bubble_width - 32.0);
                     ui.add(
                         egui::Label::new(
                             RichText::new(&message.text)
-                                .font(FontId::new(14.5, FontFamily::Name(fonts.regular.clone().into())))
+                                .font(FontId::new(15.0, FontFamily::Name(fonts.regular.clone().into())))
                                 .color(p_text_strong()),
                         )
                         .wrap(),
@@ -1447,6 +1519,7 @@ fn draw_message(
         fonts,
         if message.failed { p_danger() } else { p_text_strong() },
         false,
+        column_w,
     );
     None
 }
@@ -1494,7 +1567,8 @@ fn collect_pick_files(
     }
 }
 
-fn draw_assistant(ui: &mut egui::Ui, text: &str, fonts: &Fonts, color: Color32, italic: bool) {
+fn draw_assistant(ui: &mut egui::Ui, text: &str, fonts: &Fonts, color: Color32, italic: bool, column_w: f32) {
+    let body_w = (((column_w - 40.0).max(200.0) * 0.82) - 34.0).max(160.0);
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
         ui.painter().circle_filled(rect.center(), 12.0, p_raised());
@@ -1510,12 +1584,12 @@ fn draw_assistant(ui: &mut egui::Ui, text: &str, fonts: &Fonts, color: Color32, 
         );
         ui.add_space(10.0);
         ui.allocate_ui_with_layout(
-            egui::vec2(BUBBLE_WIDTH - 34.0, 0.0),
+            egui::vec2(body_w, 0.0),
             Layout::top_down(Align::Min),
             |ui| {
-                ui.set_max_width(BUBBLE_WIDTH - 34.0);
+                ui.set_max_width(body_w);
                 let mut rich = RichText::new(text)
-                    .font(FontId::new(14.5, FontFamily::Name(fonts.regular.clone().into())))
+                    .font(FontId::new(15.0, FontFamily::Name(fonts.regular.clone().into())))
                     .color(color);
                 if italic {
                     rich = rich.italics();
