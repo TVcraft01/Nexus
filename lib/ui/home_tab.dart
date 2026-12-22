@@ -740,10 +740,16 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   void _onWakeWord() {
     if (!mounted) return;
     widget.onWake?.call();
-    unawaited(WakeWord.ensure().platform.bringToFront());
+    // Only ask Android to raise the app when it is not already in front:
+    // relaunching our own launcher activity while it is resumed makes the
+    // lifecycle flicker inactive, which closes the mic we are about to open.
+    final bool inFront = _inForeground;
+    if (!inFront) {
+      unawaited(WakeWord.ensure().platform.bringToFront());
+    }
     if (_listening || _liveOpen) return;
     WakeWord.ensure().beginUtteranceWindow();
-    if (_inForeground) {
+    if (inFront) {
       unawaited(_startWakeListening());
     } else {
       _wakePending = true;

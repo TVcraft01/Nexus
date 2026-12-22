@@ -12,11 +12,14 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import io.flutter.plugin.common.EventChannel
+import java.util.concurrent.atomic.AtomicBoolean
 
 /// The wake word's microphone: a small AudioRecord thread pushing 16 kHz
 /// mono PCM chunks to Dart, where the openWakeWord ONNX engine scores them
@@ -50,6 +53,7 @@ object WakeWordAudio {
 
     @Volatile private var worker: Thread? = null
     @Volatile private var recorder: AudioRecord? = null
+    private val sinkFailed = AtomicBoolean(false)
 
     val running: Boolean get() = worker != null
 
@@ -94,6 +98,7 @@ object WakeWordAudio {
             return false
         }
         recorder = rec
+        sinkFailed.set(false)
         ensureChannel(app)
         postListening(app)
         val t = Thread({ loop(rec, sink, app) }, "nexus-wake-audio")
@@ -127,6 +132,7 @@ object WakeWordAudio {
         app: Context,
     ) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+        val main = Handler(Looper.getMainLooper())
         val shorts = ShortArray(CHUNK_SHORTS)
         val bytes = ByteArray(CHUNK_SHORTS * 2)
         try {
@@ -148,11 +154,25 @@ object WakeWordAudio {
                     bytes[i * 2] = (s and 0xFF).toByte()
                     bytes[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
                 }
-                try {
-                    sink?.success(bytes.copyOf(n * 2))
-                } catch (e: Exception) {
-                    // The activity (and its Dart engine) is gone — scoring
-                    // stopped, so capturing must stop too.
+                // EventSink is main-thread only: sending from this audio
+                // thread throws and previously killed the loop on the first
+                // chunk. Hand each chunk to the main looper instead; a send
+                // failure means the activity (and its Dart engine) is gone —
+                // scoring stopped, so capturing must stop too.
+                val payload = bytes.copyOf(n * 2)
+                main.post {
+                    if (sink == null) {
+                        sinkFailed.set(true)
+                        return@post
+                    }
+                    try {
+                        sink.success(payload)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "wake: sink send failed", e)
+                        sinkFailed.set(true)
+                    }
+                }
+                if (sinkFailed.get()) {
                     Log.i(TAG, "wake: sink gone, stopping the loop")
                     break
                 }

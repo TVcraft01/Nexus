@@ -2949,7 +2949,9 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(woke, 1);
-    expect(wake.fakePlatform.fronts, 1);
+    // Already in front: no second launch of our own activity, which on the
+    // phone flickers the lifecycle and would close the mic just opened.
+    expect(wake.fakePlatform.fronts, 0);
     expect(mic.listens, 1);
     expect(find.byTooltip('Stop listening'), findsOneWidget);
 
@@ -2960,6 +2962,26 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     expect(mic.stops, greaterThanOrEqualTo(1));
     expect(find.byTooltip('Stop listening'), findsNothing);
+
+    // Behind another app: the wake does ask to come forward, and the mic opens
+    // when the app resumes.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    wake.fireWakeForTest();
+    await tester.pump();
+    expect(woke, 2);
+    expect(wake.fakePlatform.fronts, 1);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump();
+    expect(mic.listens, 2);
+    expect(find.byTooltip('Stop listening'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pump(const Duration(milliseconds: 300));
   });
 
   testWidgets('a new language is shown as soon as it is chosen', (
