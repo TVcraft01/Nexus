@@ -151,16 +151,21 @@ class WakeWordController {
       debugPrint('NEXUS wake: engine init failed');
       return false;
     }
-    final loop = await platform.start();
-    if (!loop) {
-      engine.destroy();
-      debugPrint('NEXUS wake: native audio loop refused');
-      return false;
-    }
+    // Listen before starting the native loop: the Kotlin side only opens the
+    // microphone once the EventChannel sink exists, so it refuses a start
+    // that arrives before Dart subscribes.
     _audioSub = platform.audioStream().listen(
       _onAudio,
       onError: (_) {},
     );
+    final loop = await platform.start();
+    if (!loop) {
+      await _audioSub?.cancel();
+      _audioSub = null;
+      engine.destroy();
+      debugPrint('NEXUS wake: native audio loop refused');
+      return false;
+    }
     _running = true;
     debugPrint('NEXUS wake: listening for "${WakeWordModels.keywordSpoken}"');
     return true;

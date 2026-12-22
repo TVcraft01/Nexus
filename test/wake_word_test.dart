@@ -46,10 +46,12 @@ class FakePlatform extends WakeWordPlatform {
   int startCalls = 0;
   int stopCalls = 0;
   bool startResult = true;
+  bool? listeningWhenStarted;
 
   @override
   Future<bool> start() async {
     startCalls++;
+    listeningWhenStarted = incoming.hasListener;
     return startResult;
   }
 
@@ -103,6 +105,9 @@ void main() {
     expect(await controller.start(), isTrue);
     expect(controller.running, isTrue);
     expect(platform.startCalls, 1);
+    // The audio stream must already be subscribed when the native loop starts:
+    // Kotlin refuses to open the mic while the event sink is null.
+    expect(platform.listeningWhenStarted, isTrue);
 
     // A refused engine never reaches the microphone.
     final deadEngine = FakeEngine()..initResult = false;
@@ -117,6 +122,20 @@ void main() {
     });
     expect(await dead.start(), isFalse);
     expect(deadPlatform.startCalls, 0);
+
+    // A refused native loop releases the audio subscription again.
+    final refusedPlatform = FakePlatform()..startResult = false;
+    final refused = WakeWordController(
+      engine: FakeEngine(),
+      platform: refusedPlatform,
+    );
+    addTearDown(() async {
+      await refused.stop();
+      await refusedPlatform.incoming.close();
+    });
+    expect(await refused.start(), isFalse);
+    expect(refused.running, isFalse);
+    expect(refusedPlatform.incoming.hasListener, isFalse);
   });
 
   test('detection: one wake arms listening, cooldown eats the echo', () async {
