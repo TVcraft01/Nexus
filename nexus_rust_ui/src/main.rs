@@ -10,6 +10,7 @@
 
 mod agent_runner;
 mod app;
+mod dot_halo;
 mod file_service;
 mod icons;
 mod mesh;
