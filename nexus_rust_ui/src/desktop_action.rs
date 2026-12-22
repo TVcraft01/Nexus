@@ -1,9 +1,10 @@
-//! Desktop actions on the real screen: the previous window is read with grim
-//! and tesseract, and Hyprland reports window rectangles. Nexus points with
-//! its own arrow overlay ([`crate::pointer_overlay`]); clicks and wheel notches
-//! go through Hyprland's virtual pointer ([`crate::virtual_pointer`]), which
-//! saves the real cursor position and puts it back in the same instant. The
-//! user's own pointer and mouse devices stay free.
+//! Shared desktop-action layer, independent of the OS and desktop session.
+//!
+//! Everything platform-specific goes through [`crate::desktop`]: Nexus's own
+//! arrow pointer and clicks/wheel through [`PointerBackend`], and window
+//! lookup, screenshots, coverage and app launch through [`DesktopBackend`].
+//! The shared code here only does OCR, safety checks, the Allow flow, Stop,
+//! typing cancel and pointer travel timing.
 //!
 //! Every action runs off the UI thread and reports through a channel. A
 //! [`Handle`] carries Stop (`cancel`) and the Allow / Deny decision, so Stop
@@ -12,58 +13,19 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command as Proc, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::Command as Proc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::command_router::{self, Verdict};
-use crate::pointer_overlay;
-use crate::virtual_pointer;
+use crate::desktop::{
+    self, norm_text, DesktopBackend, PointerBackend, WindowInfo,
+};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Decision {
-    Allow,
-    Deny,
-}
-
-/// Stop and the Allow / Deny answer for one running action.
-pub struct Handle {
-    cancel: AtomicBool,
-    decision: Mutex<Option<Decision>>,
-}
-
-impl Handle {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            cancel: AtomicBool::new(false),
-            decision: Mutex::new(None),
-        })
-    }
-
-    pub fn stop(&self) {
-        self.cancel.store(true, Ordering::SeqCst);
-    }
-
-    pub fn allow(&self) {
-        *self.decision.lock().unwrap() = Some(Decision::Allow);
-    }
-
-    pub fn deny(&self) {
-        *self.decision.lock().unwrap() = Some(Decision::Deny);
-        self.cancel.store(true, Ordering::SeqCst);
-    }
-
-    pub(crate) fn stopped(&self) -> bool {
-        self.cancel.load(Ordering::SeqCst)
-    }
-
-    fn answer(&self) -> Option<Decision> {
-        *self.decision.lock().unwrap()
-    }
-}
+pub use crate::desktop::{Decision, Handle};
+pub(crate) use crate::desktop::STOPPED;
 
 /// The window the action found, with the PNG and the box (in PNG pixels) of
 /// the matched control, so the app can show the highlight.
@@ -91,10 +53,11 @@ pub enum DesktopEvent {
 pub fn start_scroll(tx: Sender<DesktopEvent>, handle: Arc<Handle>, down: bool) {
     thread::spawn(move || {
         let res = (|| -> Result<String, String> {
-            let win = target_window()?;
-            ensure_on_screen(&win)?;
-            let (x, y) = uncovered_point(&win)?;
-            if !travel_to(x, y, &handle) {
+            let be = desktop::backend();
+            let win = be.target_window()?;
+            be.ensure_on_screen(&win)?;
+            let (x, y) = uncovered_point(be, &win)?;
+            if !travel_to(be.pointer(), x, y, &handle) {
                 return Err(STOPPED.to_string());
             }
             let ticks = if down {
@@ -102,20 +65,20 @@ pub fn start_scroll(tx: Sender<DesktopEvent>, handle: Arc<Handle>, down: bool) {
             } else {
                 -command_router::SCROLL_TICKS
             };
-            virtual_pointer::scroll_at(x, y, ticks, &handle)?;
+            be.pointer().scroll_at(x, y, ticks, &handle)?;
             Ok(if down {
-                format!("Scrolled down in {}.", window_name(&win))
+                format!("Scrolled down in {}.", win.label())
             } else {
-                format!("Scrolled up in {}.", window_name(&win))
+                format!("Scrolled up in {}.", win.label())
             })
         })();
         match res {
             Ok(text) => {
-                pointer_overlay::hide_later(1200);
+                desktop::backend().pointer().hide_pointer_later(1200);
                 let _ = tx.send(DesktopEvent::Done { text, ok: true, keep_card: false });
             }
             Err(text) => {
-                pointer_overlay::hide_later(0);
+                desktop::backend().pointer().hide_pointer_later(0);
                 let ok = text == STOPPED;
                 let _ = tx.send(DesktopEvent::Done { text, ok, keep_card: false });
             }
@@ -133,7 +96,7 @@ pub fn start_open(tx: Sender<DesktopEvent>, handle: Arc<Handle>, app: String) {
             });
             return;
         }
-        let (text, ok) = match launch_app(&app) {
+        let (text, ok) = match desktop::backend().launch_app(&app) {
             Ok(name) => (format!("Opened {name}."), true),
             Err(error) => (error, false),
         };
@@ -149,8 +112,6 @@ pub fn start_find(tx: Sender<DesktopEvent>, handle: Arc<Handle>, query: String, 
 // find + OCR + safety on the matched label
 // --------------------------------------------------------------------------
 
-pub(crate) const STOPPED: &str = "Stopped.";
-
 fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click: bool) {
     let fail = |text: String| {
         let _ = tx.send(DesktopEvent::Done { text, ok: false, keep_card: false });
@@ -163,16 +124,17 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
         });
         return;
     }
-    let win = match target_window() {
+    let be = desktop::backend();
+    let win = match be.target_window() {
         Ok(win) => win,
         Err(error) => return fail(error),
     };
-    let target = window_name(&win);
-    if let Err(error) = ensure_on_screen(&win) {
+    let target = win.label();
+    if let Err(error) = be.ensure_on_screen(&win) {
         return fail(error);
     }
     let path = preview_path();
-    let dims = match capture(&win, &path) {
+    let dims = match be.capture(&win, &path) {
         Ok(dims) => dims,
         Err(error) => return fail(error),
     };
@@ -207,14 +169,14 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
     let cy = (hit.y0 + hit.y1) as f32 / 2.0;
     let px = win.at.0 + (cx / sx.max(0.1)).round() as i32;
     let py = win.at.1 + (cy / sy.max(0.1)).round() as i32;
-    if covered_by_nexus(px, py) {
+    if be.covered_by_nexus(px, py) {
         let _ = fs::remove_file(&path);
         return fail("Nexus covers that control. Move this window aside and try again.".to_string());
     }
     // Nexus's own pointer travels to the control before anything is clicked.
-    if !travel_to(px, py, handle) {
+    if !travel_to(be.pointer(), px, py, handle) {
         let _ = fs::remove_file(&path);
-        pointer_overlay::hide_later(0);
+        be.pointer().hide_pointer_later(0);
         let _ = tx.send(DesktopEvent::Done {
             text: STOPPED.to_string(),
             ok: true,
@@ -236,11 +198,11 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
     };
     if tx.send(DesktopEvent::Preview(card)).is_err() {
         let _ = fs::remove_file(&path);
-        pointer_overlay::hide_later(0);
+        be.pointer().hide_pointer_later(0);
         return;
     }
     if !click {
-        pointer_overlay::hide_later(1200);
+        be.pointer().hide_pointer_later(1200);
         let _ = tx.send(DesktopEvent::Done {
             text: format!("Found '{matched}' in {target}. Highlighted."),
             ok: true,
@@ -253,7 +215,7 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
         loop {
             if handle.stopped() {
                 let _ = fs::remove_file(&path);
-                pointer_overlay::hide_later(0);
+                be.pointer().hide_pointer_later(0);
                 let text = if handle.answer() == Some(Decision::Deny) {
                     format!("Denied. I did not click '{matched}'.")
                 } else {
@@ -273,7 +235,7 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
         for _ in 0..9 {
             if handle.stopped() {
                 let _ = fs::remove_file(&path);
-                pointer_overlay::hide_later(0);
+                be.pointer().hide_pointer_later(0);
                 let _ = tx.send(DesktopEvent::Done {
                     text: STOPPED.to_string(),
                     ok: true,
@@ -287,10 +249,10 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
     let _ = tx.send(DesktopEvent::Status {
         text: format!("Clicking '{matched}' in {target}..."),
     });
-    match virtual_pointer::click_at(px, py, handle) {
+    match be.pointer().click_at(px, py, handle) {
         Ok(()) => {
             let _ = fs::remove_file(&path);
-            pointer_overlay::hide_later(1200);
+            be.pointer().hide_pointer_later(1200);
             let _ = tx.send(DesktopEvent::Done {
                 text: format!("Clicked '{matched}' in {target}."),
                 ok: true,
@@ -299,7 +261,7 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
         }
         Err(error) => {
             let _ = fs::remove_file(&path);
-            pointer_overlay::hide_later(0);
+            be.pointer().hide_pointer_later(0);
             let ok = error == STOPPED;
             let _ = tx.send(DesktopEvent::Done { text: error, ok, keep_card: false });
         }
@@ -307,146 +269,15 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
 }
 
 // --------------------------------------------------------------------------
-// Hyprland windows
+// shared geometry: point inside the target window not covered by Nexus
 // --------------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
-struct Win {
-    pid: i32,
-    class: String,
-    title: String,
-    at: (i32, i32),
-    size: (i32, i32),
-    workspace: String,
-    focus: i64,
-}
-
-fn window_name(win: &Win) -> String {
-    if win.title.trim().is_empty() {
-        win.class.clone()
-    } else {
-        win.title.clone()
-    }
-}
-
-fn clients() -> Vec<Win> {
-    let Ok(output) = Proc::new("hyprctl").args(["clients", "-j"]).output() else {
-        return Vec::new();
-    };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-        return Vec::new();
-    };
-    let Some(list) = value.as_array() else {
-        return Vec::new();
-    };
-    list.iter()
-        .map(|item| {
-            let at = item.get("at").and_then(|v| v.as_array());
-            let size = item.get("size").and_then(|v| v.as_array());
-            let num = |arr: Option<&Vec<serde_json::Value>>, i: usize| -> i32 {
-                arr.and_then(|a| a.get(i))
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0) as i32
-            };
-            Win {
-                pid: item.get("pid").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                class: item
-                    .get("class")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                title: item
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                at: (num(at, 0), num(at, 1)),
-                size: (num(size, 0), num(size, 1)),
-                workspace: item
-                    .get("workspace")
-                    .and_then(|w| {
-                        w.get("name")
-                            .and_then(|v| v.as_str())
-                            .or_else(|| w.get("address").and_then(|v| v.as_str()))
-                    })
-                    .unwrap_or("")
-                    .to_string(),
-                focus: item
-                    .get("focusHistoryID")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(i64::MAX),
-            }
-        })
-        .collect()
-}
-
-/// The window the user was in before Nexus: the most recently focused window
-/// on the active workspace that belongs to another process.
-fn target_window() -> Result<Win, String> {
-    let me = std::process::id() as i32;
-    let active = active_workspace_name().unwrap_or_default();
-    let mut list: Vec<Win> = clients()
-        .into_iter()
-        .filter(|w| {
-            w.pid > 0
-                && w.pid != me
-                && w.size.0 > 0
-                && w.size.1 > 0
-                && w.workspace == active
-        })
-        .collect();
-    list.sort_by_key(|w| w.focus);
-    list.into_iter()
-        .next()
-        .ok_or_else(|| "I found no other open window to act on.".to_string())
-}
-
-fn active_workspace_name() -> Result<String, String> {
-    let output = Proc::new("hyprctl")
-        .args(["activeworkspace", "-j"])
-        .output()
-        .map_err(|e| format!("No compositor reply ({e})."))?;
-    let value: serde_json::Value =
-        serde_json::from_slice(&output.stdout).map_err(|_| "No compositor reply.".to_string())?;
-    value
-        .get("name")
-        .and_then(|v| v.as_str())
-        .or_else(|| value.get("address").and_then(|v| v.as_str()))
-        .map(str::to_string)
-        .ok_or_else(|| "No compositor reply.".to_string())
-}
-
-fn ensure_on_screen(win: &Win) -> Result<(), String> {
-    let active = active_workspace_name()?;
-    if win.workspace != active {
-        return Err(format!(
-            "'{}' is on another workspace. Show that window first.",
-            window_name(win)
-        ));
-    }
-    Ok(())
-}
-
-fn own_rect() -> Option<(i32, i32, i32, i32)> {
-    let me = std::process::id() as i32;
-    clients()
-        .into_iter()
-        .find(|w| w.pid == me)
-        .map(|w| (w.at.0, w.at.1, w.size.0, w.size.1))
-}
-
-fn covered_by_nexus(x: i32, y: i32) -> bool {
-    own_rect()
-        .map(|(rx, ry, rw, rh)| x >= rx && x < rx + rw && y >= ry && y < ry + rh)
-        .unwrap_or(false)
-}
-
 /// A point inside the window that Nexus does not cover, for scrolling.
-fn uncovered_point(win: &Win) -> Result<(i32, i32), String> {
+fn uncovered_point(be: &dyn DesktopBackend, win: &WindowInfo) -> Result<(i32, i32), String> {
     for (fx, fy) in [(0.5, 0.5), (0.25, 0.5), (0.75, 0.5), (0.5, 0.25), (0.5, 0.75)] {
         let x = win.at.0 + (win.size.0 as f32 * fx) as i32;
         let y = win.at.1 + (win.size.1 as f32 * fy) as i32;
-        if !covered_by_nexus(x, y) {
+        if !be.covered_by_nexus(x, y) {
             return Ok((x, y));
         }
     }
@@ -454,7 +285,7 @@ fn uncovered_point(win: &Win) -> Result<(i32, i32), String> {
 }
 
 // --------------------------------------------------------------------------
-// capture + OCR (same sparse mode and word-run matching as tool/ui_driver.py)
+// capture path + OCR (same sparse mode and word-run matching as tool/ui_driver.py)
 // --------------------------------------------------------------------------
 
 fn preview_path() -> PathBuf {
@@ -465,19 +296,6 @@ fn preview_path() -> PathBuf {
     let dir = std::env::temp_dir().join("nexus-desktop-action");
     let _ = fs::create_dir_all(&dir);
     dir.join(format!("found-{stamp}.png"))
-}
-
-fn capture(win: &Win, path: &Path) -> Result<(u32, u32), String> {
-    let geometry = format!("{},{} {}x{}", win.at.0, win.at.1, win.size.0, win.size.1);
-    let output = Proc::new("grim")
-        .args(["-g", &geometry, "-t", "png"])
-        .arg(path)
-        .output()
-        .map_err(|e| format!("Could not take a screenshot ({e})."))?;
-    if !output.status.success() {
-        return Err("Could not take a screenshot of that window.".to_string());
-    }
-    image::image_dimensions(path).map_err(|_| "The screenshot could not be read.".to_string())
 }
 
 #[derive(Clone, Debug)]
@@ -542,18 +360,6 @@ fn ocr_words(png: &Path) -> Result<Vec<Word>, String> {
         });
     }
     Ok(words)
-}
-
-fn norm_text(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        } else if !out.is_empty() && !out.ends_with(' ') {
-            out.push(' ');
-        }
-    }
-    out.trim().to_string()
 }
 
 fn word_score(got: &str, want: &str) -> u8 {
@@ -631,8 +437,8 @@ fn ocr_hit(png: &Path, query: &str) -> Result<Option<Hit>, String> {
 // Nexus pointer travel
 // --------------------------------------------------------------------------
 
-fn travel_to(x: i32, y: i32, handle: &Handle) -> bool {
-    let Some(rx) = pointer_overlay::move_to(x, y) else {
+fn travel_to(pointer: &dyn PointerBackend, x: i32, y: i32, handle: &Handle) -> bool {
+    let Some(rx) = pointer.move_pointer_to(x, y) else {
         return !handle.stopped();
     };
     wait_arrive(&rx, handle)
@@ -655,104 +461,4 @@ fn wait_arrive(rx: &Receiver<()>, handle: &Handle) -> bool {
             Err(RecvTimeoutError::Disconnected) => return !handle.stopped(),
         }
     }
-}
-
-// --------------------------------------------------------------------------
-// open an app by name (desktop entries, then PATH)
-// --------------------------------------------------------------------------
-
-fn launch_app(query: &str) -> Result<String, String> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Err("Name an app to open.".to_string());
-    }
-    let want = norm_text(query);
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let dirs = [
-        "/usr/share/applications".to_string(),
-        "/usr/local/share/applications".to_string(),
-        format!("{home}/.local/share/applications"),
-        "/var/lib/flatpak/exports/share/applications".to_string(),
-    ];
-    let mut best: Option<(u8, String, String)> = None;
-    for dir in &dirs {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Ok(content) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let mut name = String::new();
-            let mut no_display = false;
-            let mut hidden = false;
-            let mut is_application = false;
-            for line in content.lines() {
-                if let Some(v) = line.strip_prefix("Name=") {
-                    name = v.trim().to_string();
-                } else if line.trim() == "NoDisplay=true" {
-                    no_display = true;
-                } else if line.trim() == "Hidden=true" {
-                    hidden = true;
-                } else if line.trim() == "Type=Application" {
-                    is_application = true;
-                }
-            }
-            if no_display || hidden || !is_application || name.is_empty() {
-                continue;
-            }
-            let name_norm = norm_text(&name);
-            let stem_lower = stem.to_ascii_lowercase();
-            let score = if name_norm == want || stem_lower == want {
-                3
-            } else if want.len() >= 3
-                && (name_norm.starts_with(&want) || want.starts_with(&name_norm))
-            {
-                2
-            } else {
-                0
-            };
-            if score > 0 && best.as_ref().map(|b| score > b.0).unwrap_or(true) {
-                best = Some((score, stem.to_string(), name));
-            }
-        }
-    }
-    if let Some((_, stem, name)) = best {
-        let launched = Proc::new("gtk-launch")
-            .arg(&stem)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .is_ok();
-        if launched {
-            return Ok(name);
-        }
-        return Err(format!("Could not start {name}."));
-    }
-    // Fall back to an executable of that name on PATH.
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in path_var.split(':') {
-            let candidate = Path::new(dir).join(query);
-            if candidate.is_file() {
-                let spawned = Proc::new(&candidate)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .is_ok();
-                if spawned {
-                    return Ok(query.to_string());
-                }
-            }
-        }
-    }
-    Err(format!("I found no app named '{query}'."))
 }

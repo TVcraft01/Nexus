@@ -17,7 +17,7 @@ use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle};
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
-use crate::desktop_action::{Handle, STOPPED};
+use crate::desktop::{Handle, STOPPED};
 
 /// Fraction scale used for absolute motion, so fractional monitor scales still
 /// land on the wanted logical pixel.
@@ -110,14 +110,17 @@ impl Vp {
         })
     }
 
+    // Hyprland floors the mapped position. Ceil the fixed-point fraction so an
+    // integer pixel maps back to exactly the same pixel, including the saved
+    // position restored at the end of a batch.
     fn fx(&self, x: f64) -> u32 {
         let f = ((x - self.layout.min_x) / self.layout.w.max(1.0)).clamp(0.0, 1.0);
-        (f * EXTENT as f64).round() as u32
+        (f * EXTENT as f64).ceil() as u32
     }
 
     fn fy(&self, y: f64) -> u32 {
         let f = ((y - self.layout.min_y) / self.layout.h.max(1.0)).clamp(0.0, 1.0);
-        (f * EXTENT as f64).round() as u32
+        (f * EXTENT as f64).ceil() as u32
     }
 
     fn warp(&self, t: u32, x: f64, y: f64) {

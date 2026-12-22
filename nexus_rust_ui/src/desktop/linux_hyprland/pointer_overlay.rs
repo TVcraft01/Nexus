@@ -263,6 +263,7 @@ fn run(rx: Receiver<Cmd>) -> Result<(), String> {
     let _keep = (&file, &pool);
 
     let (mut x, mut y) = home_position();
+    let mut attached = false;
     let mut visible = false;
     let mut anim: Option<Anim> = None;
     let mut hide_at: Option<Instant> = None;
@@ -274,14 +275,14 @@ fn run(rx: Receiver<Cmd>) -> Result<(), String> {
         surface.commit();
         let _ = conn.flush();
     };
-    let attach = |on: bool| {
-        if on {
-            surface.attach(Some(&buffer), 0, 0);
-        } else {
-            surface.attach(None, 0, 0);
+    // A layer surface that unmaps needs a new configure before it can map
+    // again. Keep the arrow surface mapped and move it off the monitor edge
+    // while it is hidden, so repeated actions can show the arrow at once.
+    let hide_surface = |visible: &mut bool| {
+        if *visible {
+            place(-(ARROW_W as f32) - 8.0, -(ARROW_H as f32) - 8.0);
+            *visible = false;
         }
-        surface.commit();
-        let _ = conn.flush();
     };
 
     loop {
@@ -291,10 +292,16 @@ fn run(rx: Receiver<Cmd>) -> Result<(), String> {
         loop {
             match rx.try_recv() {
                 Ok(Cmd::Show { x: tx, y: ty, done }) => {
-                    if !visible {
-                        attach(true);
-                        visible = true;
+                    if !attached {
+                        let left = (x - TIP.0).round() as i32;
+                        let top = (y - TIP.1).round() as i32;
+                        layer.set_margin(top, 0, 0, left);
+                        surface.attach(Some(&buffer), 0, 0);
+                        surface.commit();
+                        let _ = conn.flush();
+                        attached = true;
                     }
+                    visible = true;
                     let dist = ((tx - x).powi(2) + (ty - y).powi(2)).sqrt();
                     let ms = (220.0 + dist * 0.15).clamp(220.0, 420.0) as u64;
                     anim = Some(Anim {
@@ -310,10 +317,7 @@ fn run(rx: Receiver<Cmd>) -> Result<(), String> {
                     if ms == 0 {
                         anim = None;
                         hide_at = None;
-                        if visible {
-                            attach(false);
-                            visible = false;
-                        }
+                        hide_surface(&mut visible);
                     } else {
                         hide_at = Some(Instant::now() + Duration::from_millis(ms));
                     }
@@ -345,10 +349,7 @@ fn run(rx: Receiver<Cmd>) -> Result<(), String> {
             if Instant::now() >= when {
                 anim = None;
                 hide_at = None;
-                if visible {
-                    attach(false);
-                    visible = false;
-                }
+                hide_surface(&mut visible);
             }
         }
 

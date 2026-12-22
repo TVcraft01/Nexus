@@ -11,19 +11,18 @@
 mod agent_runner;
 mod app;
 mod command_router;
+mod desktop;
 mod desktop_action;
 mod dot_halo;
 mod file_service;
 mod icons;
 mod mesh;
 mod nexus;
-mod pointer_overlay;
 mod screens;
 mod server_agent;
 mod splitlab;
 mod theme;
 mod updater;
-mod virtual_pointer;
 
 use eframe::egui;
 
