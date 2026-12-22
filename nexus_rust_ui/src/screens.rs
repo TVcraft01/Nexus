@@ -3575,9 +3575,8 @@ impl Screens {
             if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 submit_composer = true;
             }
-            if ui.add_sized(egui::vec2(64.0, 40.0), egui::Button::new("Send")).clicked()
-                || submit_composer
-            {
+            ui.add_space(8.0);
+            if compact_button(ui, fonts, "Send", true, 72.0, true) || submit_composer {
                 submit_composer = true;
             }
         });
@@ -3841,10 +3840,11 @@ impl Screens {
                         );
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            if ui.button("Accept").clicked() {
+                            if compact_button(ui, fonts, "Accept", true, 84.0, true) {
                                 accept = true;
                             }
-                            if ui.button("Dismiss").clicked() {
+                            ui.add_space(6.0);
+                            if compact_button(ui, fonts, "Dismiss", false, 84.0, true) {
                                 dismiss = true;
                             }
                         });
@@ -4653,7 +4653,7 @@ fn padded_paragraph(ui: &mut egui::Ui, fonts: &Fonts, text: &str, color: Color32
         .galley(Pos2::new(rect.left() + horizontal, rect.top()), galley, color);
 }
 
-fn paint_switch(painter: &egui::Painter, rect: Rect, on: bool) {
+pub(crate) fn paint_switch(painter: &egui::Painter, rect: Rect, on: bool) {
     let track = Rect::from_center_size(rect.center(), egui::vec2(42.0, 24.0));
     painter.rect_filled(
         track,
@@ -6203,7 +6203,7 @@ fn save_agents(agents: &[AgentDef]) -> Result<(), String> {
     fs::write(path, format!("{text}\n")).map_err(|e| e.to_string())
 }
 
-fn file_icon_for(name: &str) -> Icon {
+pub(crate) fn file_icon_for(name: &str) -> Icon {
     let lower = name.to_lowercase();
     if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         Icon::Image
