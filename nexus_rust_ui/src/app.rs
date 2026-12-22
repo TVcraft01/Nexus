@@ -574,20 +574,30 @@ impl NexusApp {
                                     p_raised().gamma_multiply(0.5),
                                 );
                             }
-                            let ink = if selected { p_accent() } else { p_text_muted() };
                             let icon_rect = egui::Rect::from_min_size(
                                 egui::pos2(row_rect.left() + 12.0, row_rect.center().y - 10.0),
                                 egui::vec2(20.0, 20.0),
                             );
-                            draw_icon(ui.painter(), icon_rect, icon, ink);
-                            if selected || response.hovered() {
-                                crate::dot_halo::paint(
-                                    ui.ctx(),
+                            let lit = crate::dot_halo::paint_burst(
+                                ui.ctx(),
+                                ui.painter(),
+                                ui.id().with(("nav-icon", label)),
+                                icon_rect.center(),
+                                icon_rect.width(),
+                                selected,
+                                response.hovered(),
+                                response.clicked(),
+                            );
+                            if lit {
+                                crate::icons::draw_icon_filled(
                                     ui.painter(),
-                                    icon_rect.center(),
-                                    icon_rect.width(),
-                                    if selected { 1.0 } else { 0.85 },
+                                    icon_rect,
+                                    icon,
+                                    crate::dot_halo::halo_color(),
                                 );
+                            } else {
+                                let ink = if selected { p_accent() } else { p_text_muted() };
+                                draw_icon(ui.painter(), icon_rect, icon, ink);
                             }
                             ui.painter().text(
                                 egui::pos2(row_rect.left() + 43.0, row_rect.center().y),
@@ -1362,11 +1372,19 @@ fn sheet_close_button(ui: &mut egui::Ui) -> bool {
     if response.hovered() {
         ui.painter().circle_filled(rect.center(), 14.0, p_raised().gamma_multiply(0.75));
     }
-    if response.hovered() {
-        crate::dot_halo::paint(ui.ctx(), ui.painter(), rect.center(), 16.0, 0.85);
-    }
+    let lit = crate::dot_halo::paint_burst(
+        ui.ctx(),
+        ui.painter(),
+        ui.id().with("sheet-close-burst"),
+        rect.center(),
+        16.0,
+        false,
+        response.hovered(),
+        response.clicked(),
+    );
     let center = rect.center();
-    let stroke = Stroke::new(1.8, p_text_muted());
+    let color = if lit { crate::dot_halo::halo_color() } else { p_text_muted() };
+    let stroke = Stroke::new(if lit { 2.5 } else { 1.8 }, color);
     ui.painter().line_segment([center + egui::vec2(-5.0, -5.0), center + egui::vec2(5.0, 5.0)], stroke);
     ui.painter().line_segment([center + egui::vec2(5.0, -5.0), center + egui::vec2(-5.0, 5.0)], stroke);
     response.clicked()

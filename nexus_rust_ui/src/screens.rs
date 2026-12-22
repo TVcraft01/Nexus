@@ -18,7 +18,7 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, Layout, Margin, Pos2, Re
 
 use crate::agent_runner;
 use crate::file_service::FileService;
-use crate::icons::{draw_icon, Icon};
+use crate::icons::{draw_icon, draw_icon_filled, Icon};
 use crate::mesh::{self, MeshService, NearbyDevice, PendingPermissionRequest, RemoteEntry};
 use crate::updater;
 use crate::nexus::{self, Device, LocalFileEntry, LocalFolder, MeshPeer};
@@ -1294,14 +1294,21 @@ impl Screens {
                 if back.hovered() {
                     painter.circle_filled(back_rect.center(), 20.0, Color32::from_rgb(0x1B, 0x1E, 0x25));
                 }
-                draw_icon(
+                let back_lit = crate::dot_halo::paint_burst(
+                    &ctx,
                     &painter,
-                    Rect::from_center_size(back_rect.center(), egui::vec2(24.0, 24.0)),
-                    Icon::ArrowBack,
-                    ink,
+                    back.id,
+                    back_rect.center(),
+                    24.0,
+                    false,
+                    back.hovered(),
+                    back.clicked(),
                 );
-                if back.hovered() {
-                    crate::dot_halo::paint(&ctx, &painter, back_rect.center(), 24.0, 0.85);
+                let back_icon_rect = Rect::from_center_size(back_rect.center(), egui::vec2(24.0, 24.0));
+                if back_lit {
+                    draw_icon_filled(&painter, back_icon_rect, Icon::ArrowBack, crate::dot_halo::halo_color());
+                } else {
+                    draw_icon(&painter, back_icon_rect, Icon::ArrowBack, ink);
                 }
                 if back.clicked() {
                     close = true;
@@ -4567,14 +4574,21 @@ fn tab_header(
         if response.hovered() {
             painter.circle_filled(button.center(), 20.0, p_raised().gamma_multiply(0.6));
         }
-        draw_icon(
+        let lit = crate::dot_halo::paint_burst(
+            ui.ctx(),
             &painter,
-            Rect::from_center_size(button.center(), egui::vec2(20.0, 20.0)),
-            icon,
-            p_accent(),
+            response.id,
+            button.center(),
+            20.0,
+            false,
+            response.hovered(),
+            response.clicked(),
         );
-        if response.hovered() {
-            crate::dot_halo::paint(ui.ctx(), &painter, button.center(), 20.0, 0.85);
+        let icon_rect = Rect::from_center_size(button.center(), egui::vec2(20.0, 20.0));
+        if lit {
+            draw_icon_filled(&painter, icon_rect, icon, crate::dot_halo::halo_color());
+        } else {
+            draw_icon(&painter, icon_rect, icon, p_accent());
         }
         clicked = response.clicked();
     }
@@ -4593,14 +4607,21 @@ fn back_header(ui: &mut egui::Ui, fonts: &Fonts, title: &str, salt: &str) -> boo
     if response.hovered() {
         painter.circle_filled(button.center(), 20.0, p_raised().gamma_multiply(0.6));
     }
-    draw_icon(
+    let lit = crate::dot_halo::paint_burst(
+        ui.ctx(),
         &painter,
-        Rect::from_center_size(button.center(), egui::vec2(20.0, 20.0)),
-        Icon::ArrowBack,
-        p_text_muted(),
+        response.id,
+        button.center(),
+        20.0,
+        false,
+        response.hovered(),
+        response.clicked(),
     );
-    if response.hovered() {
-        crate::dot_halo::paint(ui.ctx(), &painter, button.center(), 20.0, 0.85);
+    let icon_rect = Rect::from_center_size(button.center(), egui::vec2(20.0, 20.0));
+    if lit {
+        draw_icon_filled(&painter, icon_rect, Icon::ArrowBack, crate::dot_halo::halo_color());
+    } else {
+        draw_icon(&painter, icon_rect, Icon::ArrowBack, p_text_muted());
     }
     painter.text(
         Pos2::new(column_left + 48.0, rect.top() + 18.0),
@@ -5185,10 +5206,21 @@ fn file_row_with(ui: &mut egui::Ui, fonts: &Fonts, entry: &LocalFileEntry) -> Op
     paint_tile(&painter, tile, icon, 20.0);
     if more_response.hovered() {
         painter.circle_filled(more.center(), 16.0, p_raised().gamma_multiply(0.5));
-        crate::dot_halo::paint(ui.ctx(), &painter, more.center(), 16.0, 0.85);
     }
+    let more_lit = crate::dot_halo::paint_burst(
+        ui.ctx(),
+        &painter,
+        more_response.id,
+        more.center(),
+        16.0,
+        false,
+        more_response.hovered(),
+        more_response.clicked(),
+    );
+    let more_color = if more_lit { crate::dot_halo::halo_color() } else { p_text_muted() };
+    let more_dot = if more_lit { 2.0 } else { 1.6 };
     for dx in [-5.0_f32, 0.0, 5.0] {
-        painter.circle_filled(Pos2::new(more.center().x + dx, more.center().y), 1.6, p_text_muted());
+        painter.circle_filled(Pos2::new(more.center().x + dx, more.center().y), more_dot, more_color);
     }
     let text_x = rect.left() + text_x_off;
     let top = rect.center().y - total_h / 2.0;
