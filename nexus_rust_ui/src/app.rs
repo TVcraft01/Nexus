@@ -828,10 +828,11 @@ impl NexusApp {
                                 if let Some(error) = &self.list_error {
                                     ui.add_space(8.0);
                                     ui.label(
-                                        RichText::new(error)
+                                        RichText::new(truncate_for_row(error, 26))
                                             .font(FontId::new(11.5, FontFamily::Name(self.fonts.regular.clone().into())))
                                             .color(p_danger()),
-                                    );
+                                    )
+                                    .on_hover_text(error);
                                 }
                             });
                         },

@@ -28,7 +28,7 @@ use crate::theme::*;
 
 const NEXUS_VERSION: &str = "1.3.0";
 const GALLERY_NOTE: &str = "The model list comes from Ollama on this PC (127.0.0.1:11434).";
-const PRIVACY_POLICY: &str = "Nexus is 100% local. No data, audio, or images are ever sent to a cloud server. No accounts are required. All AI processing happens on-device or via your own paired local network.\n\nNothing leaves this device unless you send it yourself: a file to a device you paired, a message to your own PC, or a request to a server you added in the Server Agent. There is no cloud copy, no telemetry, and no training on your data.\n\nNexus learns about you using a local memory vault, including the summaries it writes about servers you connect. That vault never leaves your device, is never used to train models, and you can view, edit, or delete it at any time.";
+const PRIVACY_POLICY: &str = "Nexus is 100% local. No data, audio, or images are ever sent to a cloud server. No accounts are required. All AI processing happens on-device or via your own paired local network.\n\nNothing leaves this device unless you send it yourself: a file to a device you paired, a message to another device you own, or a request to a server you added in the Server Agent. There is no cloud copy, no telemetry, and no training on your data.\n\nNexus learns about you using a local memory vault, including the summaries it writes about servers you connect. That vault never leaves your device, is never used to train models, and you can view, edit, or delete it at any time.";
 const PEER_REQUESTS_EXPLAINER: &str = "What a paired device may ask this one to do. Nothing is pre-approved until you choose it here. \"Auto-approve\" runs a request without asking, but only when the other device is paired and the request is verified.";
 
 const CAPABILITIES: [(&str, &str); 21] = [
@@ -4989,7 +4989,9 @@ fn outlined_button(
 fn files_device_row(ui: &mut egui::Ui, fonts: &Fonts, device: &Device, online: bool) -> bool {
     let width = ui.available_width().max(40.0);
     let painter = ui.painter().clone();
-    let icon = if device.is_this_device {
+    let icon = if device.is_this_device && device_is_desktop(device) {
+        Icon::Dns
+    } else if device.is_this_device {
         Icon::Phone
     } else if device.name.to_lowercase().contains("mac") {
         Icon::Dns
@@ -5007,7 +5009,7 @@ fn files_device_row(ui: &mut egui::Ui, fonts: &Fonts, device: &Device, online: b
         parts.push(format!("{} RAM", nexus::memory_label(Some(ram))));
     }
     let status_word = if device.is_this_device {
-        "This phone"
+        "This PC"
     } else if online {
         "Online"
     } else {
@@ -5333,7 +5335,9 @@ fn device_card(
             CornerRadius::same(14),
             if online { p_online().gamma_multiply(0.12) } else { p_raised() },
         );
-        let icon = if self_device {
+        let icon = if self_device && desktop {
+            Icon::Dns
+        } else if self_device {
             Icon::Phone
         } else if matches!(device.platform.as_str(), "android" | "ios") {
             Icon::Phone
