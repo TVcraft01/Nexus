@@ -10,6 +10,8 @@
 
 mod agent_runner;
 mod app;
+mod command_router;
+mod desktop_action;
 mod dot_halo;
 mod file_service;
 mod icons;

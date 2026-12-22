@@ -10,12 +10,15 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Pos2, Rect, RichText, Stroke};
 
 use crate::nexus::{self, ChatMessage, ChatSessionInfo, SplitBridge};
 
+use crate::command_router::{self, Command, Verdict};
+use crate::desktop_action::{self, DesktopEvent, Handle};
 use crate::icons::{draw_icon, Icon};
 use crate::screens::{compact_button, Screens, Tab};
 use crate::theme::*;
@@ -28,6 +31,17 @@ const LIST_SAMPLE_DELAY: Duration = Duration::from_millis(500);
 enum BackendMsg {
     Models(Result<Vec<String>, String>),
     Reply(Result<String, String>),
+}
+
+#[derive(Clone)]
+struct DesktopCard {
+    target: String,
+    path: String,
+    image_size: (u32, u32),
+    hit: [f32; 4],
+    needs_allow: Option<String>,
+    status: String,
+    close_only: bool,
 }
 
 pub struct NexusApp {
@@ -57,6 +71,14 @@ pub struct NexusApp {
     image_cache: HashMap<String, Option<egui::TextureHandle>>,
     composer_web: bool,
     composer_memory: bool,
+
+    // Local desktop actions: typed commands that act on this PC.
+    desktop_tx: Sender<DesktopEvent>,
+    desktop_rx: Receiver<DesktopEvent>,
+    desktop_handle: Option<Arc<Handle>>,
+    desktop_card: Option<DesktopCard>,
+    desktop_texture: Option<(String, egui::TextureHandle)>,
+    desktop_prompt: Option<String>,
 
     // Bench-only state.
     bench: bool,
@@ -123,6 +145,8 @@ impl NexusApp {
             let _ = models_tx.send(BackendMsg::Models(result));
         });
 
+        let (desktop_tx, desktop_rx) = mpsc::channel::<DesktopEvent>();
+
         Self {
             screens: Screens::new(),
             chats,
@@ -150,6 +174,12 @@ impl NexusApp {
             image_cache: HashMap::new(),
             composer_web: nexus::read_pref_bool("composer_web_search_enabled").unwrap_or(false),
             composer_memory: nexus::read_pref_bool("composer_memory_enabled").unwrap_or(true),
+            desktop_tx,
+            desktop_rx,
+            desktop_handle: None,
+            desktop_card: None,
+            desktop_texture: None,
+            desktop_prompt: None,
             bench,
             first_frame: None,
             first_frame_epoch_ms: None,
@@ -305,6 +335,13 @@ impl NexusApp {
 
     fn send(&mut self, ctx: &egui::Context) {
         let prompt = self.input.trim().to_string();
+        // Local commands act on the desktop before any model is asked.
+        if self.pending_attach.is_none() && !prompt.is_empty() {
+            if let Some(command) = command_router::route(&prompt) {
+                self.run_local_command(ctx, command, prompt);
+                return;
+            }
+        }
         if self.thinking {
             return;
         }
@@ -345,8 +382,13 @@ impl NexusApp {
             return;
         }
         self.input.clear();
+        self.push_user_line(&prompt);
+        self.send_to_model(ctx, prompt);
+    }
+
+    fn push_user_line(&mut self, prompt: &str) {
         self.thread.push(ChatMessage {
-            text: prompt.clone(),
+            text: prompt.to_string(),
             mine: true,
             system: false,
             failed: false,
@@ -354,6 +396,10 @@ impl NexusApp {
             file_path: None,
             attachment_name: None,
         });
+    }
+
+    /// Send a prompt to the local model. The user line is already in the thread.
+    fn send_to_model(&mut self, ctx: &egui::Context, prompt: String) {
         // A conversation keeps the title from its first user line, like Flutter.
         if let Some(session) = self
             .chats
@@ -405,6 +451,264 @@ impl NexusApp {
             let _ = tx.send(BackendMsg::Reply(result));
         });
         ctx.request_repaint();
+    }
+
+    fn push_local_line(&mut self, text: String, failed: bool) {
+        self.thread.push(ChatMessage {
+            text,
+            mine: false,
+            system: false,
+            failed,
+            image_path: None,
+            file_path: None,
+            attachment_name: None,
+        });
+    }
+
+    fn close_desktop_card(&mut self) {
+        if let Some(card) = self.desktop_card.take() {
+            let _ = fs::remove_file(&card.path);
+        }
+        self.desktop_texture = None;
+    }
+
+    fn run_local_command(&mut self, ctx: &egui::Context, command: Command, prompt: String) {
+        if matches!(command, Command::Stop) {
+            self.input.clear();
+            if let Some(handle) = self.desktop_handle.as_ref() {
+                handle.stop();
+                self.push_local_line("Stopping.".to_string(), false);
+            } else if self.desktop_card.is_some() {
+                self.close_desktop_card();
+            } else {
+                self.push_local_line("Nothing is running.".to_string(), false);
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if self.desktop_handle.is_some() {
+            return;
+        }
+        self.input.clear();
+        self.push_user_line(&prompt);
+        if let Verdict::Forbidden(reason) = command_router::check(&command) {
+            self.push_local_line(format!("Not done: {reason}"), true);
+            return;
+        }
+        self.close_desktop_card();
+        self.desktop_prompt = Some(prompt);
+        let handle = Handle::new();
+        self.desktop_handle = Some(handle.clone());
+        let tx = self.desktop_tx.clone();
+        match command {
+            Command::Scroll { ticks } => desktop_action::start_scroll(tx, handle, ticks < 0),
+            Command::Open { app } => desktop_action::start_open(tx, handle, app),
+            Command::Click { text } => desktop_action::start_find(tx, handle, text, true),
+            Command::Find { text } => desktop_action::start_find(tx, handle, text, false),
+            Command::Stop => {}
+        }
+        ctx.request_repaint();
+    }
+
+    fn poll_desktop(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.desktop_rx.try_recv() {
+            match event {
+                DesktopEvent::Preview(card) => {
+                    self.desktop_card = Some(DesktopCard {
+                        target: card.target,
+                        path: card.path,
+                        image_size: card.image_size,
+                        hit: card.hit,
+                        needs_allow: card.needs_allow,
+                        status: String::new(),
+                        close_only: false,
+                    });
+                    self.desktop_texture = None;
+                }
+                DesktopEvent::Status { text } => {
+                    if let Some(card) = self.desktop_card.as_mut() {
+                        card.status = text;
+                    }
+                }
+                DesktopEvent::Done { text, ok, keep_card } => {
+                    self.desktop_handle = None;
+                    if keep_card {
+                        if let Some(card) = self.desktop_card.as_mut() {
+                            card.status = text.clone();
+                            card.needs_allow = None;
+                            card.close_only = true;
+                        }
+                    } else {
+                        self.close_desktop_card();
+                    }
+                    self.push_local_line(text, !ok);
+                }
+                DesktopEvent::NoMatch { query, window } => {
+                    self.desktop_handle = None;
+                    self.close_desktop_card();
+                    let prompt = self.desktop_prompt.take().unwrap_or_default();
+                    self.push_local_line(
+                        format!("No control with '{query}' in {window}. Asking the model."),
+                        false,
+                    );
+                    if !self.thinking && !prompt.is_empty() {
+                        self.send_to_model(ctx, prompt);
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn show_desktop_card(&mut self, ctx: &egui::Context) {
+        let Some(card) = self.desktop_card.clone() else {
+            return;
+        };
+        let needs_new = self
+            .desktop_texture
+            .as_ref()
+            .map(|(path, _)| path != &card.path)
+            .unwrap_or(true);
+        if needs_new {
+            self.desktop_texture = load_action_preview(ctx, &card.path)
+                .map(|tex| (card.path.clone(), tex));
+        }
+        let texture = self.desktop_texture.as_ref().map(|(_, tex)| tex.clone());
+        let busy = self.desktop_handle.is_some();
+        let mut do_allow = false;
+        let mut do_deny = false;
+        let mut do_stop = false;
+        let mut do_close = false;
+        let screen_w = ctx.content_rect().width();
+        let card_w = 400.0_f32.min((screen_w - 40.0).max(260.0));
+        egui::Area::new(egui::Id::new("nexus-desktop-card"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -96.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p_surface())
+                    .corner_radius(CornerRadius::same(18))
+                    .stroke(Stroke::new(1.0, p_hairline()))
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(card_w);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("Desktop: {}", card.target))
+                                    .font(FontId::new(
+                                        13.5,
+                                        FontFamily::Name(self.fonts.semibold.clone().into()),
+                                    ))
+                                    .color(p_text_strong()),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if busy {
+                                    if compact_button(ui, &self.fonts, "Stop", false, 72.0, true) {
+                                        do_stop = true;
+                                    }
+                                } else if compact_button(ui, &self.fonts, "Close", false, 72.0, true)
+                                {
+                                    do_close = true;
+                                }
+                            });
+                        });
+                        if let Some(tex) = &texture {
+                            let (iw, ih) = card.image_size;
+                            let disp_w = card_w;
+                            let disp_h = (disp_w * ih as f32 / iw.max(1) as f32).min(220.0);
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(disp_w, disp_h),
+                                egui::Sense::hover(),
+                            );
+                            let painter = ui.painter().clone();
+                            painter.image(
+                                tex.id(),
+                                rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                Color32::WHITE,
+                            );
+                            let sx = disp_w / iw.max(1) as f32;
+                            let sy = disp_h / ih.max(1) as f32;
+                            let hit = Rect::from_min_max(
+                                egui::pos2(
+                                    rect.left() + card.hit[0] * sx,
+                                    rect.top() + card.hit[1] * sy,
+                                ),
+                                egui::pos2(
+                                    rect.left() + card.hit[2] * sx,
+                                    rect.top() + card.hit[3] * sy,
+                                ),
+                            )
+                            .expand(4.0);
+                            painter.rect_filled(
+                                hit,
+                                CornerRadius::same(4),
+                                p_accent().gamma_multiply(0.22),
+                            );
+                            painter.rect_stroke(
+                                hit,
+                                CornerRadius::same(4),
+                                Stroke::new(2.0, p_accent()),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+                        ui.add_space(6.0);
+                        if busy && !card.close_only {
+                            if let Some(reason) = card.needs_allow.as_ref() {
+                                ui.label(
+                                    RichText::new(format!("This will {reason}. Allow?"))
+                                        .font(FontId::new(
+                                            13.5,
+                                            FontFamily::Name(self.fonts.regular.clone().into()),
+                                        ))
+                                        .color(p_text_strong()),
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if compact_button(ui, &self.fonts, "Allow", true, 96.0, true)
+                                    {
+                                        do_allow = true;
+                                    }
+                                    ui.add_space(6.0);
+                                    if compact_button(ui, &self.fonts, "Deny", false, 96.0, true) {
+                                        do_deny = true;
+                                    }
+                                });
+                            }
+                        }
+                        if !card.status.is_empty() {
+                            ui.label(
+                                RichText::new(&card.status)
+                                    .font(FontId::new(
+                                        12.5,
+                                        FontFamily::Name(self.fonts.regular.clone().into()),
+                                    ))
+                                    .color(p_text_muted()),
+                            );
+                        }
+                    });
+            });
+        if do_allow {
+            if let Some(handle) = self.desktop_handle.as_ref() {
+                handle.allow();
+            }
+        }
+        if do_deny {
+            if let Some(handle) = self.desktop_handle.as_ref() {
+                handle.deny();
+            }
+        }
+        if do_stop {
+            if let Some(handle) = self.desktop_handle.as_ref() {
+                handle.stop();
+            }
+        }
+        if do_close {
+            self.close_desktop_card();
+        }
     }
 
     fn bench_frame(&mut self, ctx: &egui::Context, now: Instant) -> bool {
@@ -1462,6 +1766,7 @@ impl eframe::App for NexusApp {
         self.bench_frame(&ctx, now);
         self.screens.poll_mesh(&ctx);
         self.poll_home_files();
+        self.poll_desktop(&ctx);
 
         if self.screens.remote_control_active() {
             self.screens.show_remote_control(ui, &self.fonts);
@@ -1493,6 +1798,10 @@ impl eframe::App for NexusApp {
         }
         self.screens.show_clipboard_overlay(&ctx, &self.fonts);
         self.show_home_overlays(&ctx);
+        self.show_desktop_card(&ctx);
+        if self.desktop_handle.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1503,6 +1812,22 @@ impl eframe::App for NexusApp {
 
 fn image_dims(path: &Path) -> Option<(u32, u32)> {
     image::image_dimensions(path).ok()
+}
+
+fn load_action_preview(ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
+    let img = image::open(path).ok()?;
+    let (w, h) = (img.width().max(1), img.height().max(1));
+    let scale = (400.0 / w as f32).min(1.0);
+    let tw = ((w as f32 * scale).round() as u32).max(1);
+    let th = ((h as f32 * scale).round() as u32).max(1);
+    let rgba = img
+        .resize_exact(tw, th, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    Some(ctx.load_texture(
+        format!("nexus-desktop-{path}"),
+        egui::ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], rgba.as_raw()),
+        egui::TextureOptions::LINEAR,
+    ))
 }
 
 fn load_image_texture(
