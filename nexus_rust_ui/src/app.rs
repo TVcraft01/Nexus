@@ -580,6 +580,15 @@ impl NexusApp {
                                 egui::vec2(20.0, 20.0),
                             );
                             draw_icon(ui.painter(), icon_rect, icon, ink);
+                            if selected || response.hovered() {
+                                crate::dot_halo::paint(
+                                    ui.ctx(),
+                                    ui.painter(),
+                                    icon_rect.center(),
+                                    icon_rect.width(),
+                                    if selected { 1.0 } else { 0.85 },
+                                );
+                            }
                             ui.painter().text(
                                 egui::pos2(row_rect.left() + 43.0, row_rect.center().y),
                                 egui::Align2::LEFT_CENTER,
@@ -1352,6 +1361,9 @@ fn sheet_close_button(ui: &mut egui::Ui) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
     if response.hovered() {
         ui.painter().circle_filled(rect.center(), 14.0, p_raised().gamma_multiply(0.75));
+    }
+    if response.hovered() {
+        crate::dot_halo::paint(ui.ctx(), ui.painter(), rect.center(), 16.0, 0.85);
     }
     let center = rect.center();
     let stroke = Stroke::new(1.8, p_text_muted());

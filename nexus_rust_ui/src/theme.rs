@@ -290,6 +290,11 @@ fn current() -> Palette {
     PALETTE.read().map(|p| *p).unwrap_or(DARK_PALETTE)
 }
 
+/// True when the active theme's background is dark.
+pub fn is_dark() -> bool {
+    luminance(current().background) < 0.4
+}
+
 pub fn p_bg() -> Color32 { current().background }
 pub fn p_surface() -> Color32 { current().surface }
 pub fn p_raised() -> Color32 { current().raised }

@@ -1300,6 +1300,9 @@ impl Screens {
                     Icon::ArrowBack,
                     ink,
                 );
+                if back.hovered() {
+                    crate::dot_halo::paint(&ctx, &painter, back_rect.center(), 24.0, 0.85);
+                }
                 if back.clicked() {
                     close = true;
                 }
@@ -4570,6 +4573,9 @@ fn tab_header(
             icon,
             p_accent(),
         );
+        if response.hovered() {
+            crate::dot_halo::paint(ui.ctx(), &painter, button.center(), 20.0, 0.85);
+        }
         clicked = response.clicked();
     }
     clicked
@@ -4593,6 +4599,9 @@ fn back_header(ui: &mut egui::Ui, fonts: &Fonts, title: &str, salt: &str) -> boo
         Icon::ArrowBack,
         p_text_muted(),
     );
+    if response.hovered() {
+        crate::dot_halo::paint(ui.ctx(), &painter, button.center(), 20.0, 0.85);
+    }
     painter.text(
         Pos2::new(column_left + 48.0, rect.top() + 18.0),
         Align2::LEFT_TOP,
@@ -5176,6 +5185,7 @@ fn file_row_with(ui: &mut egui::Ui, fonts: &Fonts, entry: &LocalFileEntry) -> Op
     paint_tile(&painter, tile, icon, 20.0);
     if more_response.hovered() {
         painter.circle_filled(more.center(), 16.0, p_raised().gamma_multiply(0.5));
+        crate::dot_halo::paint(ui.ctx(), &painter, more.center(), 16.0, 0.85);
     }
     for dx in [-5.0_f32, 0.0, 5.0] {
         painter.circle_filled(Pos2::new(more.center().x + dx, more.center().y), 1.6, p_text_muted());
