@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Stroke};
+use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Pos2, Rect, RichText, Stroke};
 
 use crate::nexus::{self, ChatMessage, ChatSessionInfo, SplitBridge};
 
@@ -1051,49 +1051,63 @@ impl NexusApp {
         let mut do_camera = false;
         let mut do_photos = false;
         let mut do_files = false;
+        let screen_w = ctx.content_rect().width();
         if self.attach_sheet {
             let mut open = self.attach_sheet;
             let mut web = self.composer_web;
             let mut memory = self.composer_memory;
-            egui::Window::new("Add")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
+            egui::Area::new(egui::Id::new("nexus-attach-sheet"))
+                .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -96.0))
                 .show(ctx, |ui| {
-                    ui.set_width(430.0);
-                    ui.horizontal(|ui| {
-                        if ui.add_sized([126.0, 64.0], egui::Button::new("Camera")).clicked() {
-                            do_camera = true;
-                        }
-                        if ui.add_sized([126.0, 64.0], egui::Button::new("Photos")).clicked() {
-                            do_photos = true;
-                        }
-                        if ui.add_sized([126.0, 64.0], egui::Button::new("Files")).clicked() {
-                            do_files = true;
-                        }
-                    });
-                    ui.add_space(6.0);
-                    ui.checkbox(&mut web, "Web search");
-                    ui.label(
-                        RichText::new(if web {
-                            "On — each question is sent to DuckDuckGo"
-                        } else {
-                            "Off — answers stay on this device"
-                        })
-                        .size(11.5)
-                        .color(p_text_muted()),
-                    );
-                    ui.checkbox(&mut memory, "Memory");
-                    ui.label(
-                        RichText::new(if memory {
-                            "On — remembered facts can be used in answers"
-                        } else {
-                            "Off — remembered facts are left out of answers"
-                        })
-                        .size(11.5)
-                        .color(p_text_muted()),
-                    );
+                    let sheet_w = 430.0_f32.min((screen_w - 40.0).max(260.0));
+                    let tile_w = ((sheet_w - 16.0) / 3.0).max(60.0);
+                    egui::Frame::new()
+                        .fill(p_surface())
+                        .corner_radius(CornerRadius::same(20))
+                        .stroke(Stroke::new(1.0, p_hairline()))
+                        .inner_margin(Margin::symmetric(16, 14))
+                        .show(ui, |ui| {
+                            ui.set_width(sheet_w);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Add to chat")
+                                        .font(FontId::new(16.0, FontFamily::Name(self.fonts.semibold.clone().into())))
+                                        .color(p_text_strong()),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if sheet_close_button(ui) {
+                                        open = false;
+                                    }
+                                });
+                            });
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if attach_tile(ui, &self.fonts, "Camera", Icon::Video, tile_w) {
+                                    do_camera = true;
+                                }
+                                if attach_tile(ui, &self.fonts, "Photos", Icon::Image, tile_w) {
+                                    do_photos = true;
+                                }
+                                if attach_tile(ui, &self.fonts, "Files", Icon::Folder, tile_w) {
+                                    do_files = true;
+                                }
+                            });
+                            ui.add_space(8.0);
+                            let web_note = if web {
+                                "On — each question is sent to DuckDuckGo"
+                            } else {
+                                "Off — answers stay on this device"
+                            };
+                            attach_toggle_row(ui, &self.fonts, "Web search", web_note, &mut web);
+                            ui.add_space(2.0);
+                            let memory_note = if memory {
+                                "On — remembered facts can be used in answers"
+                            } else {
+                                "Off — remembered facts are left out of answers"
+                            };
+                            attach_toggle_row(ui, &self.fonts, "Memory", memory_note, &mut memory);
+                        });
                 });
             self.attach_sheet = open && !do_camera && !do_photos && !do_files;
             if web != self.composer_web {
@@ -1117,64 +1131,180 @@ impl NexusApp {
 
         if let Some(kind) = self.attach_picker {
             let title = if kind == "gallery" { "Choose a photo" } else { "Choose a file" };
-            let mut open = true;
             let mut picked: Option<PathBuf> = None;
+            let mut cancel = false;
             let entries = &self.attach_entries;
-            egui::Window::new(title)
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(true)
-                .default_width(460.0)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            let panel_w = 460.0_f32.min((screen_w - 80.0).max(260.0));
+            let modal = egui::Modal::new(egui::Id::new("nexus-attach-picker"))
+                .frame(sheet_frame())
+                .backdrop_color(Color32::from_black_alpha(120))
                 .show(ctx, |ui| {
-                    if entries.is_empty() {
-                        ui.label("No matching files in Documents, Downloads, Pictures or Desktop.");
-                    }
-                    egui::ScrollArea::vertical()
-                        .id_salt("attach-picker-scroll")
-                        .max_height(320.0)
-                        .show(ui, |ui| {
-                            for (label, path) in entries {
-                                if ui.selectable_label(false, label).clicked() {
-                                    picked = Some(path.clone());
-                                }
+                    ui.set_width(panel_w);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(title)
+                                .font(FontId::new(18.0, FontFamily::Name(self.fonts.semibold.clone().into())))
+                                .color(p_text_strong()),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if sheet_close_button(ui) {
+                                cancel = true;
                             }
                         });
-                    if ui.button("Cancel").clicked() {
-                        picked = None;
-                        self.attach_picker = None;
+                    });
+                    ui.add_space(6.0);
+                    if entries.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("No matching files in Documents, Downloads, Pictures or Desktop.")
+                                    .font(FontId::new(13.0, FontFamily::Name(self.fonts.regular.clone().into())))
+                                    .color(p_text_muted()),
+                            )
+                            .wrap(),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("attach-picker-scroll")
+                            .max_height(320.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (label, path) in entries {
+                                    let (name_part, size_part) = label.split_once(" · ").unwrap_or((label.as_str(), ""));
+                                    let (parent, file_name) = name_part.split_once('/').unwrap_or(("", name_part));
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), 46.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let painter = ui.painter().clone();
+                                    if response.hovered() {
+                                        painter.rect_filled(rect.shrink2(egui::vec2(0.0, 1.0)), CornerRadius::same(10), p_raised().gamma_multiply(0.55));
+                                    }
+                                    let icon = if kind == "gallery" {
+                                        Icon::Image
+                                    } else {
+                                        crate::screens::file_icon_for(file_name)
+                                    };
+                                    draw_icon(
+                                        &painter,
+                                        Rect::from_center_size(Pos2::new(rect.left() + 18.0, rect.center().y), egui::vec2(18.0, 18.0)),
+                                        icon,
+                                        p_accent(),
+                                    );
+                                    painter.text(
+                                        Pos2::new(rect.left() + 42.0, rect.top() + 8.0),
+                                        egui::Align2::LEFT_TOP,
+                                        truncate_for_row(file_name, 40),
+                                        FontId::new(13.5, FontFamily::Name(self.fonts.semibold.clone().into())),
+                                        p_text_strong(),
+                                    );
+                                    let sub = if parent.is_empty() {
+                                        size_part.to_string()
+                                    } else {
+                                        format!("{parent} · {size_part}")
+                                    };
+                                    painter.text(
+                                        Pos2::new(rect.left() + 42.0, rect.top() + 25.0),
+                                        egui::Align2::LEFT_TOP,
+                                        sub,
+                                        FontId::new(11.5, FontFamily::Name(self.fonts.regular.clone().into())),
+                                        p_text_muted(),
+                                    );
+                                    if response.clicked() {
+                                        picked = Some(path.clone());
+                                    }
+                                }
+                            });
                     }
+                    ui.add_space(10.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if compact_button(ui, &self.fonts, "Cancel", false, 92.0, true) {
+                            cancel = true;
+                        }
+                    });
                 });
             if let Some(path) = picked {
                 self.choose_attachment(path, kind);
-            } else if !open {
+            } else if cancel || modal.should_close() {
                 self.attach_picker = None;
             }
         }
 
         if let Some(display_path) = self.attach_send_path.clone() {
-            let mut open = true;
             let mut chosen: Option<String> = None;
+            let mut cancel = false;
             let peers = self.attach_send_peers.clone();
-            egui::Window::new("Send to another device")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(320.0)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            let panel_w = 360.0_f32.min((screen_w - 80.0).max(260.0));
+            let modal = egui::Modal::new(egui::Id::new("nexus-send-to"))
+                .frame(sheet_frame())
+                .backdrop_color(Color32::from_black_alpha(120))
                 .show(ctx, |ui| {
+                    ui.set_width(panel_w);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Send to another device")
+                                .font(FontId::new(18.0, FontFamily::Name(self.fonts.semibold.clone().into())))
+                                .color(p_text_strong()),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if sheet_close_button(ui) {
+                                cancel = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Pick a device to send this file to.")
+                            .font(FontId::new(13.0, FontFamily::Name(self.fonts.regular.clone().into())))
+                            .color(p_text_muted()),
+                    );
+                    ui.add_space(10.0);
                     if peers.is_empty() {
-                        ui.label("No paired device yet. Pair a device first.");
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("No paired device yet. Pair a device in Devices first.")
+                                    .font(FontId::new(13.0, FontFamily::Name(self.fonts.regular.clone().into())))
+                                    .color(p_text_muted()),
+                            )
+                            .wrap(),
+                        );
                     }
                     for (id, name) in &peers {
-                        if ui.add_sized([280.0, 34.0], egui::Button::new(name)).clicked() {
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 46.0),
+                            egui::Sense::click(),
+                        );
+                        let painter = ui.painter().clone();
+                        if response.hovered() {
+                            painter.rect_filled(rect, CornerRadius::same(12), p_raised().gamma_multiply(0.55));
+                        }
+                        painter.rect_filled(
+                            Rect::from_center_size(Pos2::new(rect.left() + 20.0, rect.center().y), egui::vec2(32.0, 32.0)),
+                            CornerRadius::same(10),
+                            p_raised(),
+                        );
+                        draw_icon(
+                            &painter,
+                            Rect::from_center_size(Pos2::new(rect.left() + 20.0, rect.center().y), egui::vec2(18.0, 18.0)),
+                            Icon::Devices,
+                            p_text_muted(),
+                        );
+                        painter.text(
+                            Pos2::new(rect.left() + 44.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            truncate_for_row(name, 30),
+                            FontId::new(14.0, FontFamily::Name(self.fonts.semibold.clone().into())),
+                            p_text_strong(),
+                        );
+                        if response.clicked() {
                             chosen = Some(id.clone());
                         }
                     }
-                    if ui.button("Cancel").clicked() {
-                        chosen = None;
-                        ui.close();
-                    }
+                    ui.add_space(10.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if compact_button(ui, &self.fonts, "Cancel", false, 92.0, true) {
+                            cancel = true;
+                        }
+                    });
                 });
             if let Some(id) = chosen {
                 match self.screens.send_chat_file(PathBuf::from(display_path), &id) {
@@ -1182,7 +1312,7 @@ impl NexusApp {
                     Err(error) => self.status(error),
                 }
                 self.attach_send_path = None;
-            } else if !open {
+            } else if cancel || modal.should_close() {
                 self.attach_send_path = None;
             }
         }
@@ -1200,12 +1330,95 @@ impl NexusApp {
                             ui.set_max_width(520.0);
                             ui.label(
                                 RichText::new(&text)
-                                    .font(FontId::new(12.5, FontFamily::Name(self.fonts.semibold.clone().into())))
+                                    .font(FontId::new(13.0, FontFamily::Name(self.fonts.semibold.clone().into())))
                                     .color(p_bg()),
                             );
                         });
                 });
         }
+    }
+}
+
+fn sheet_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(p_surface())
+        .corner_radius(CornerRadius::same(20))
+        .stroke(Stroke::new(1.0, p_hairline()))
+        .inner_margin(Margin::symmetric(18, 16))
+}
+
+fn sheet_close_button(ui: &mut egui::Ui) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    if response.hovered() {
+        ui.painter().circle_filled(rect.center(), 14.0, p_raised().gamma_multiply(0.75));
+    }
+    let center = rect.center();
+    let stroke = Stroke::new(1.8, p_text_muted());
+    ui.painter().line_segment([center + egui::vec2(-5.0, -5.0), center + egui::vec2(5.0, 5.0)], stroke);
+    ui.painter().line_segment([center + egui::vec2(5.0, -5.0), center + egui::vec2(-5.0, 5.0)], stroke);
+    response.clicked()
+}
+
+fn attach_tile(ui: &mut egui::Ui, fonts: &Fonts, label: &str, icon: Icon, width: f32) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 68.0), egui::Sense::click());
+    let painter = ui.painter().clone();
+    let hovered = response.hovered();
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(14),
+        if hovered { p_accent().gamma_multiply(0.14) } else { p_raised().gamma_multiply(0.5) },
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(14),
+        Stroke::new(1.0, if hovered { p_accent().gamma_multiply(0.55) } else { p_hairline() }),
+        egui::StrokeKind::Inside,
+    );
+    draw_icon(
+        &painter,
+        Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 24.0), egui::vec2(22.0, 22.0)),
+        icon,
+        if hovered { p_accent() } else { p_text_muted() },
+    );
+    painter.text(
+        Pos2::new(rect.center().x, rect.bottom() - 13.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        FontId::new(13.0, FontFamily::Name(fonts.semibold.clone().into())),
+        p_text_strong(),
+    );
+    response.clicked()
+}
+
+fn attach_toggle_row(ui: &mut egui::Ui, fonts: &Fonts, title: &str, subtitle: &str, on: &mut bool) {
+    let width = ui.available_width().max(80.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 52.0), egui::Sense::click());
+    let painter = ui.painter().clone();
+    if response.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(12), p_raised().gamma_multiply(0.4));
+    }
+    painter.text(
+        Pos2::new(rect.left() + 4.0, rect.top() + 8.0),
+        egui::Align2::LEFT_TOP,
+        title,
+        FontId::new(14.0, FontFamily::Name(fonts.semibold.clone().into())),
+        p_text_strong(),
+    );
+    let sub = painter.layout(
+        subtitle.to_string(),
+        FontId::new(11.5, FontFamily::Name(fonts.regular.clone().into())),
+        p_text_muted(),
+        (width - 64.0).max(60.0),
+    );
+    painter.galley(Pos2::new(rect.left() + 4.0, rect.top() + 28.0), sub, p_text_muted());
+    let switch_center = Pos2::new(rect.right() - 25.0, rect.top() + 24.0);
+    crate::screens::paint_switch(
+        &painter,
+        Rect::from_center_size(switch_center, egui::vec2(42.0, 24.0)),
+        *on,
+    );
+    if response.clicked() {
+        *on = !*on;
     }
 }
 
