@@ -506,6 +506,11 @@ impl Screens {
         self.file_svc.take_received_files()
     }
 
+    /// Spoken desktop commands received over the signed control path.
+    pub fn take_received_actions(&self) -> Vec<String> {
+        self.file_svc.take_received_actions()
+    }
+
     /// Paired devices that can receive a file from the chat.
     pub fn paired_targets(&self) -> Vec<(String, String)> {
         self.devices

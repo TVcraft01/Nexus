@@ -17,11 +17,13 @@ mod file_service;
 mod icons;
 mod mesh;
 mod nexus;
+mod pointer_overlay;
 mod screens;
 mod server_agent;
 mod splitlab;
 mod theme;
 mod updater;
+mod virtual_pointer;
 
 use eframe::egui;
 

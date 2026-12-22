@@ -1455,6 +1455,8 @@ dependencies = [
  "rand",
  "serde_json",
  "sha2",
+ "wayland-client",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]

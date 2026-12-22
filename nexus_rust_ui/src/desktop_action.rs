@@ -1,40 +1,27 @@
 //! Desktop actions on the real screen: the previous window is read with grim
-//! and tesseract, and the pointer and wheel are driven through `/dev/uinput`,
-//! the same input device `tool/ui_driver.py` uses on this PC. Hyprland's
-//! `hyprctl` moves the cursor and reports window rectangles.
+//! and tesseract, and Hyprland reports window rectangles. Nexus points with
+//! its own arrow overlay ([`crate::pointer_overlay`]); clicks and wheel notches
+//! go through Hyprland's virtual pointer ([`crate::virtual_pointer`]), which
+//! saves the real cursor position and puts it back in the same instant. The
+//! user's own pointer and mouse devices stay free.
 //!
 //! Every action runs off the UI thread and reports through a channel. A
 //! [`Handle`] carries Stop (`cancel`) and the Allow / Deny decision, so Stop
-//! works at every stage: while OCR runs, while the highlight shows, while the
-//! Allow card waits, and between wheel ticks.
+//! works at every stage: while OCR runs, while the pointer travels, while the
+//! highlight shows, and while the Allow card waits.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::io::AsRawFd;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Proc, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::command_router::{self, Verdict};
-
-const UINPUT: &str = "/dev/uinput";
-const EV_SYN: u16 = 0x00;
-const EV_KEY: u16 = 0x01;
-const EV_REL: u16 = 0x02;
-const BTN_LEFT: u16 = 0x110;
-const REL_X: u16 = 0x00;
-const REL_Y: u16 = 0x01;
-const REL_WHEEL: u16 = 0x08;
-const UI_SET_EVBIT: u64 = 0x4004_5564;
-const UI_SET_KEYBIT: u64 = 0x4004_5565;
-const UI_SET_RELBIT: u64 = 0x4004_5566;
-const UI_DEV_CREATE: u64 = 0x5501;
-const UI_DEV_DESTROY: u64 = 0x5502;
-const UI_DEV_SETUP: u64 = 0x405C_5503;
+use crate::pointer_overlay;
+use crate::virtual_pointer;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Decision {
@@ -69,7 +56,7 @@ impl Handle {
         self.cancel.store(true, Ordering::SeqCst);
     }
 
-    fn stopped(&self) -> bool {
+    pub(crate) fn stopped(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
     }
 
@@ -107,13 +94,15 @@ pub fn start_scroll(tx: Sender<DesktopEvent>, handle: Arc<Handle>, down: bool) {
             let win = target_window()?;
             ensure_on_screen(&win)?;
             let (x, y) = uncovered_point(&win)?;
-            if handle.stopped() {
+            if !travel_to(x, y, &handle) {
                 return Err(STOPPED.to_string());
             }
-            move_cursor(x, y);
-            thread::sleep(Duration::from_millis(250));
-            let dir = if down { -1 } else { 1 };
-            scroll_wheel(dir, command_router::SCROLL_TICKS, &handle)?;
+            let ticks = if down {
+                command_router::SCROLL_TICKS
+            } else {
+                -command_router::SCROLL_TICKS
+            };
+            virtual_pointer::scroll_at(x, y, ticks, &handle)?;
             Ok(if down {
                 format!("Scrolled down in {}.", window_name(&win))
             } else {
@@ -122,9 +111,11 @@ pub fn start_scroll(tx: Sender<DesktopEvent>, handle: Arc<Handle>, down: bool) {
         })();
         match res {
             Ok(text) => {
+                pointer_overlay::hide_later(1200);
                 let _ = tx.send(DesktopEvent::Done { text, ok: true, keep_card: false });
             }
             Err(text) => {
+                pointer_overlay::hide_later(0);
                 let ok = text == STOPPED;
                 let _ = tx.send(DesktopEvent::Done { text, ok, keep_card: false });
             }
@@ -158,7 +149,7 @@ pub fn start_find(tx: Sender<DesktopEvent>, handle: Arc<Handle>, query: String, 
 // find + OCR + safety on the matched label
 // --------------------------------------------------------------------------
 
-const STOPPED: &str = "Stopped.";
+pub(crate) const STOPPED: &str = "Stopped.";
 
 fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click: bool) {
     let fail = |text: String| {
@@ -220,6 +211,17 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
         let _ = fs::remove_file(&path);
         return fail("Nexus covers that control. Move this window aside and try again.".to_string());
     }
+    // Nexus's own pointer travels to the control before anything is clicked.
+    if !travel_to(px, py, handle) {
+        let _ = fs::remove_file(&path);
+        pointer_overlay::hide_later(0);
+        let _ = tx.send(DesktopEvent::Done {
+            text: STOPPED.to_string(),
+            ok: true,
+            keep_card: false,
+        });
+        return;
+    }
     let card = PreviewCard {
         target: target.clone(),
         path: path.to_string_lossy().to_string(),
@@ -234,9 +236,11 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
     };
     if tx.send(DesktopEvent::Preview(card)).is_err() {
         let _ = fs::remove_file(&path);
+        pointer_overlay::hide_later(0);
         return;
     }
     if !click {
+        pointer_overlay::hide_later(1200);
         let _ = tx.send(DesktopEvent::Done {
             text: format!("Found '{matched}' in {target}. Highlighted."),
             ok: true,
@@ -249,6 +253,7 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
         loop {
             if handle.stopped() {
                 let _ = fs::remove_file(&path);
+                pointer_overlay::hide_later(0);
                 let text = if handle.answer() == Some(Decision::Deny) {
                     format!("Denied. I did not click '{matched}'.")
                 } else {
@@ -268,6 +273,7 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
         for _ in 0..9 {
             if handle.stopped() {
                 let _ = fs::remove_file(&path);
+                pointer_overlay::hide_later(0);
                 let _ = tx.send(DesktopEvent::Done {
                     text: STOPPED.to_string(),
                     ok: true,
@@ -281,9 +287,10 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
     let _ = tx.send(DesktopEvent::Status {
         text: format!("Clicking '{matched}' in {target}..."),
     });
-    match click_at(px, py, handle) {
+    match virtual_pointer::click_at(px, py, handle) {
         Ok(()) => {
             let _ = fs::remove_file(&path);
+            pointer_overlay::hide_later(1200);
             let _ = tx.send(DesktopEvent::Done {
                 text: format!("Clicked '{matched}' in {target}."),
                 ok: true,
@@ -292,6 +299,7 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
         }
         Err(error) => {
             let _ = fs::remove_file(&path);
+            pointer_overlay::hide_later(0);
             let ok = error == STOPPED;
             let _ = tx.send(DesktopEvent::Done { text: error, ok, keep_card: false });
         }
@@ -373,12 +381,19 @@ fn clients() -> Vec<Win> {
 }
 
 /// The window the user was in before Nexus: the most recently focused window
-/// that belongs to another process.
+/// on the active workspace that belongs to another process.
 fn target_window() -> Result<Win, String> {
     let me = std::process::id() as i32;
+    let active = active_workspace_name().unwrap_or_default();
     let mut list: Vec<Win> = clients()
         .into_iter()
-        .filter(|w| w.pid > 0 && w.pid != me && w.size.0 > 0 && w.size.1 > 0)
+        .filter(|w| {
+            w.pid > 0
+                && w.pid != me
+                && w.size.0 > 0
+                && w.size.1 > 0
+                && w.workspace == active
+        })
         .collect();
     list.sort_by_key(|w| w.focus);
     list.into_iter()
@@ -613,163 +628,33 @@ fn ocr_hit(png: &Path, query: &str) -> Result<Option<Hit>, String> {
 }
 
 // --------------------------------------------------------------------------
-// pointer + wheel through /dev/uinput
+// Nexus pointer travel
 // --------------------------------------------------------------------------
 
-#[repr(C)]
-struct UinputSetup {
-    bustype: u16,
-    vendor: u16,
-    product: u16,
-    version: u16,
-    name: [u8; 80],
-    ff_effects_max: u32,
+fn travel_to(x: i32, y: i32, handle: &Handle) -> bool {
+    let Some(rx) = pointer_overlay::move_to(x, y) else {
+        return !handle.stopped();
+    };
+    wait_arrive(&rx, handle)
 }
 
-#[repr(C)]
-struct TimeVal {
-    tv_sec: libc::time_t,
-    tv_usec: libc::suseconds_t,
-}
-
-#[repr(C)]
-struct InputEvent {
-    time: TimeVal,
-    kind: u16,
-    code: u16,
-    value: i32,
-}
-
-struct MouseDev {
-    file: fs::File,
-}
-
-impl MouseDev {
-    fn open() -> Result<Self, String> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(UINPUT)
-            .map_err(|e| format!("No input device ({e})."))?;
-        let fd = file.as_raw_fd();
-        unsafe {
-            for (req, val) in [
-                (UI_SET_EVBIT, EV_KEY as i32),
-                (UI_SET_EVBIT, EV_REL as i32),
-                (UI_SET_KEYBIT, BTN_LEFT as i32),
-                (UI_SET_RELBIT, REL_X as i32),
-                (UI_SET_RELBIT, REL_Y as i32),
-                (UI_SET_RELBIT, REL_WHEEL as i32),
-            ] {
-                if libc::ioctl(fd, req as libc::c_ulong, val) < 0 {
-                    return Err("Could not set up the virtual pointer.".to_string());
+/// Wait until Nexus's pointer reaches its target, unless Stop was pressed.
+fn wait_arrive(rx: &Receiver<()>, handle: &Handle) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    loop {
+        if handle.stopped() {
+            return false;
+        }
+        match rx.recv_timeout(Duration::from_millis(30)) {
+            Ok(()) => return true,
+            Err(RecvTimeoutError::Timeout) => {
+                if Instant::now() >= deadline {
+                    return !handle.stopped();
                 }
             }
-            let mut setup = UinputSetup {
-                bustype: 0x03,
-                vendor: 0x1,
-                product: 0x1,
-                version: 1,
-                name: [0; 80],
-                ff_effects_max: 0,
-            };
-            let name = b"nexus-desktop-action";
-            setup.name[..name.len()].copy_from_slice(name);
-            if libc::ioctl(fd, UI_DEV_SETUP as libc::c_ulong, &setup as *const UinputSetup) < 0 {
-                return Err("Could not set up the virtual pointer.".to_string());
-            }
-            if libc::ioctl(fd, UI_DEV_CREATE as libc::c_ulong) < 0 {
-                return Err("Could not create the virtual pointer.".to_string());
-            }
-        }
-        thread::sleep(Duration::from_millis(900));
-        Ok(Self { file })
-    }
-
-    fn emit(&mut self, kind: u16, code: u16, value: i32) {
-        let event = InputEvent {
-            time: TimeVal {
-                tv_sec: 0,
-                tv_usec: 0,
-            },
-            kind,
-            code,
-            value,
-        };
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                &event as *const InputEvent as *const u8,
-                std::mem::size_of::<InputEvent>(),
-            )
-        };
-        let _ = self.file.write_all(bytes);
-    }
-
-    fn sync(&mut self) {
-        self.emit(EV_SYN, 0, 0);
-    }
-
-    fn click(&mut self) {
-        self.emit(EV_KEY, BTN_LEFT, 1);
-        self.sync();
-        thread::sleep(Duration::from_millis(110));
-        self.emit(EV_KEY, BTN_LEFT, 0);
-        self.sync();
-    }
-
-    fn wheel(&mut self, dir: i32) {
-        self.emit(EV_REL, REL_WHEEL, dir);
-        self.sync();
-    }
-}
-
-impl Drop for MouseDev {
-    fn drop(&mut self) {
-        thread::sleep(Duration::from_millis(150));
-        unsafe {
-            libc::ioctl(self.file.as_raw_fd(), UI_DEV_DESTROY as libc::c_ulong);
+            Err(RecvTimeoutError::Disconnected) => return !handle.stopped(),
         }
     }
-}
-
-fn move_cursor(x: i32, y: i32) {
-    let _ = Proc::new("hyprctl")
-        .args([
-            "dispatch",
-            &format!("hl.dsp.cursor.move({{x={x}, y={y}}})"),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
-fn click_at(x: i32, y: i32, handle: &Handle) -> Result<(), String> {
-    let mut dev = MouseDev::open()?;
-    if handle.stopped() {
-        return Err(STOPPED.to_string());
-    }
-    move_cursor(x, y);
-    thread::sleep(Duration::from_millis(250));
-    if handle.stopped() {
-        return Err(STOPPED.to_string());
-    }
-    dev.click();
-    Ok(())
-}
-
-fn scroll_wheel(dir: i32, ticks: i32, handle: &Handle) -> Result<(), String> {
-    let mut dev = MouseDev::open()?;
-    for _ in 0..ticks {
-        if handle.stopped() {
-            return Err(STOPPED.to_string());
-        }
-        dev.wheel(dir);
-        thread::sleep(Duration::from_millis(70));
-    }
-    if handle.stopped() {
-        return Err(STOPPED.to_string());
-    }
-    Ok(())
 }
 
 // --------------------------------------------------------------------------

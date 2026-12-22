@@ -79,6 +79,7 @@ pub struct NexusApp {
     desktop_card: Option<DesktopCard>,
     desktop_texture: Option<(String, egui::TextureHandle)>,
     desktop_prompt: Option<String>,
+    desktop_stopping: bool,
 
     // Bench-only state.
     bench: bool,
@@ -180,6 +181,7 @@ impl NexusApp {
             desktop_card: None,
             desktop_texture: None,
             desktop_prompt: None,
+            desktop_stopping: false,
             bench,
             first_frame: None,
             first_frame_epoch_ms: None,
@@ -298,7 +300,20 @@ impl NexusApp {
         self.pending_attach = Some((stored, name, media.to_string()));
     }
 
-    fn poll_home_files(&mut self) {
+    fn poll_home_files(&mut self, ctx: &egui::Context) {
+        // Spoken desktop commands from the phone: the same router typed
+        // commands use, with the same safety and Allow card.
+        for command in self.screens.take_received_actions() {
+            let prompt = command.trim().to_string();
+            if prompt.is_empty() {
+                continue;
+            }
+            let Some(parsed) = command_router::route(&prompt) else {
+                self.status(format!("Ignored voice command: {prompt}"));
+                continue;
+            };
+            self.run_local_command(ctx, parsed, prompt);
+        }
         for message in self.screens.take_home_toasts() {
             self.status(message);
         }
@@ -497,6 +512,7 @@ impl NexusApp {
         }
         self.close_desktop_card();
         self.desktop_prompt = Some(prompt);
+        self.desktop_stopping = false;
         let handle = Handle::new();
         self.desktop_handle = Some(handle.clone());
         let tx = self.desktop_tx.clone();
@@ -532,6 +548,7 @@ impl NexusApp {
                 }
                 DesktopEvent::Done { text, ok, keep_card } => {
                     self.desktop_handle = None;
+                    self.desktop_stopping = false;
                     if keep_card {
                         if let Some(card) = self.desktop_card.as_mut() {
                             card.status = text.clone();
@@ -545,6 +562,7 @@ impl NexusApp {
                 }
                 DesktopEvent::NoMatch { query, window } => {
                     self.desktop_handle = None;
+                    self.desktop_stopping = false;
                     self.close_desktop_card();
                     let prompt = self.desktop_prompt.take().unwrap_or_default();
                     self.push_local_line(
@@ -1765,7 +1783,27 @@ impl eframe::App for NexusApp {
         self.poll_backend(&ctx);
         self.bench_frame(&ctx, now);
         self.screens.poll_mesh(&ctx);
-        self.poll_home_files();
+        self.poll_home_files(&ctx);
+        // Typing on the keyboard cancels a running action, like Stop.
+        // Moving the mouse never does.
+        if self.desktop_handle.is_some() {
+            let typed = ctx.input(|input| {
+                input.events.iter().any(|event| match event {
+                    egui::Event::Key { pressed: true, .. } => true,
+                    egui::Event::Text(text) => !text.is_empty(),
+                    _ => false,
+                })
+            });
+            if typed {
+                if let Some(handle) = self.desktop_handle.as_ref() {
+                    handle.stop();
+                }
+                if !self.desktop_stopping {
+                    self.desktop_stopping = true;
+                    self.push_local_line("Stopping.".to_string(), false);
+                }
+            }
+        }
         self.poll_desktop(&ctx);
 
         if self.screens.remote_control_active() {
