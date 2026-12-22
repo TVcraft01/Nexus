@@ -156,7 +156,7 @@ import 'core/agent/agent_store.dart';
 import 'core/agent/risk.dart';
 import 'core/agent/rollback.dart';
 import 'core/agent/tool.dart';
-import 'core/device_actions.dart' show ActionResult, DeviceActionBackend;
+import 'core/device_actions.dart' show ActionResult, DeviceActionBackend, gapAnswer;
 import 'core/phone_actions.dart' show PhoneActionBackend;
 import 'core/store.dart' show AgentPolicy, ControlPath;
 import 'core/pair_bridge.dart';
@@ -214,6 +214,7 @@ import 'ui/trackpad_page.dart';
 import 'core/speech.dart';
 import 'core/system_actions.dart';
 import 'mesh/updater.dart';
+import 'mesh/wake_word.dart';
 import 'core/capability.dart';
 
 // The shell's screens, split into part files: one library (so the private
@@ -2782,6 +2783,14 @@ class _NexusShellState extends State<NexusShell> {
   /// Where Home lives, for the same reason.
   static const int _homeIndex = 0;
 
+  /// The wake word fired: close any page pushed over the tabs and show Home,
+  /// where the listening state opens.
+  void _showHomeForWake() {
+    if (!mounted) return;
+    Navigator.maybeOf(context)?.popUntil((Route<dynamic> r) => r.isFirst);
+    _select(_homeIndex);
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
@@ -2875,6 +2884,7 @@ class _NexusShellState extends State<NexusShell> {
           wide: hasSidebar,
           cramped: crampedByKeyboard,
           onOpenSettings: () => _select(_settingsIndex),
+          onWake: _showHomeForWake,
           mesh: widget.mesh,
           splitLab: widget.services?.splitLab,
         ),

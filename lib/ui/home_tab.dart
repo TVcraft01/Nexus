@@ -17,6 +17,7 @@ class HomeTab extends StatefulWidget {
     this.wide = false,
     this.cramped = false,
     this.onOpenSettings,
+    this.onWake,
     this.mesh,
     this.splitLab,
   });
@@ -52,6 +53,10 @@ class HomeTab extends StatefulWidget {
   /// lock dialog a small model shows. Null in a widget test that pumps this tab
   /// on its own, and the dialog then offers only the way out.
   final VoidCallback? onOpenSettings;
+
+  /// Called when the wake word fires, so the shell can show Home and close any
+  /// pushed page before the listening state opens here.
+  final VoidCallback? onWake;
 
   /// The mesh this app runs with, so reminders can be stored and shared. Null
   /// in a widget test that pumps this tab on its own.
@@ -713,6 +718,60 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // recognizer running behind a backgrounded app as a violation, and this app
     // has no business listening to a room it was not asked about.
     WidgetsBinding.instance.addObserver(this);
+    // The wake word belongs to the app, not to this tab, but Home is the screen
+    // that opens the listening state, so the callbacks live here. The setting
+    // is restored at launch: when it was on last time, the native loop starts
+    // again with no trip to Settings.
+    if (widget.mesh != null && WakeWord.supported) {
+      final WakeWordController wake = WakeWord.ensure();
+      wake.onWake = _onWakeWord;
+      wake.onSilenceTimeout = _onWakeSilence;
+      if (widget.mesh!.store.wakeWord) unawaited(WakeWord.startIfSupported());
+    }
+  }
+
+  /// Whether a wake that arrived just before the app returned to the front is
+  /// still waiting to open the microphone.
+  bool _wakePending = false;
+
+  /// The wake word fired: bring Nexus forward, switch to Home, and open the
+  /// microphone through the same path the mic button uses. The 5-second window
+  /// closes it again if nobody speaks.
+  void _onWakeWord() {
+    if (!mounted) return;
+    widget.onWake?.call();
+    unawaited(WakeWord.ensure().platform.bringToFront());
+    if (_listening || _liveOpen) return;
+    WakeWord.ensure().beginUtteranceWindow();
+    if (_inForeground) {
+      unawaited(_startWakeListening());
+    } else {
+      _wakePending = true;
+    }
+  }
+
+  Future<void> _startWakeListening() async {
+    if (!mounted || _listening || _liveOpen) return;
+    if (!_inForeground) {
+      _wakePending = true;
+      return;
+    }
+    if (!_micUsable) {
+      if (_micRefusal != null) _offerMicSettings();
+      return;
+    }
+    if (!await _ensureMicAllowed()) {
+      _offerMicSettings();
+      return;
+    }
+    if (!mounted || _listening || _liveOpen) return;
+    await _listen(_MicMode.continuous);
+  }
+
+  /// The wake window expired with no speech: release the microphone quietly.
+  void _onWakeSilence() {
+    _wakePending = false;
+    if (_listening) _stopListening();
   }
 
   /// The screen left the foreground, or came back to it.
@@ -729,6 +788,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       // that was on another Wi-Fi, has changed. Re-reading the route here is
       // what lets the chip and the one-time banner be true without a poll.
       unawaited(_readBrain());
+      if (_wakePending) {
+        _wakePending = false;
+        if (!_listening && !_liveOpen) unawaited(_startWakeListening());
+      }
       if (!_liveOpen) return;
       // Back from an action's own app (the clock, the music player): the page
       // that was live is still the page, and the conversation continues.
@@ -850,6 +913,9 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     _liveActionGuard?.cancel();
     _liveActionGuard = null;
     if (_speaking) unawaited(SpeechOutput.current.stop());
+    WakeWord.current
+      ?..onWake = null
+      ..onSilenceTimeout = null;
     _live.dispose();
     _micLevel.dispose();
     WidgetsBinding.instance.removeObserver(this);
@@ -2541,6 +2607,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       if (!mounted || _micSession != session) return;
       final String text = heard.trim();
       if (text.isEmpty) return;
+      WakeWord.current?.heardSpeech();
       _logMic('mic:partial $text');
       // Words the recognizer produced are what make the next send a spoken
       // turn. Set here rather than when the microphone opened, so a session
