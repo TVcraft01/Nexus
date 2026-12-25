@@ -1,0 +1,2 @@
+# Count the Rust crates in the language bar.
+*.rs linguist-language=Rust
