@@ -247,12 +247,7 @@ fn append_entry_to_session(
         );
         row.insert("at".to_string(), serde_json::json!(now_us));
         entries.push(serde_json::Value::Object(row));
-        let tmp = path.with_extension("json.tmp");
-        if let Ok(text) = serde_json::to_string(&data) {
-            if fs::write(&tmp, text).is_ok() {
-                let _ = fs::rename(&tmp, &path);
-            }
-        }
+        let _ = write_json_atomic(&path, &data);
         return;
     }
 }
@@ -363,12 +358,7 @@ pub fn set_active_session(session_id: &str) {
         "active".to_string(),
         serde_json::Value::String(session_id.to_string()),
     );
-    let tmp = path.with_extension("json.tmp");
-    if let Ok(text) = serde_json::to_string(&data) {
-        if fs::write(&tmp, text).is_ok() {
-            let _ = fs::rename(&tmp, &path);
-        }
-    }
+    let _ = write_json_atomic(&path, &data);
 }
 
 /// Finds `nexus-core` with the same lookup order as `resolveRustCoreBinary`.
@@ -569,9 +559,23 @@ pub fn pick_model(installed: &[String]) -> Option<String> {
 
 /// Sends the conversation to Ollama's `/api/chat`, like the PC brain does.
 pub fn chat(model: &str, prompt: &str, history: &[(bool, String)]) -> Result<String, String> {
+    chat_with_language(model, prompt, history, crate::language::DEFAULT_TAG)
+}
+
+/// Chat request whose system prompt asks for answers in the chosen language.
+pub fn chat_with_language(
+    model: &str,
+    prompt: &str,
+    history: &[(bool, String)],
+    language: &str,
+) -> Result<String, String> {
+    let english = crate::language::english_name(language);
+    let system = format!(
+        "You are Nexus, a private assistant. Answer in two or three short sentences. Never say you did something yourself — the app does it and tells them. Always reply in {english}."
+    );
     let mut messages = vec![serde_json::json!({
         "role": "system",
-        "content": "You are Nexus, a private assistant. Answer in two or three short sentences. Never say you did something yourself — the app does it and tells them.",
+        "content": system,
     })];
     for (mine, text) in history {
         messages.push(serde_json::json!({
@@ -649,6 +653,33 @@ pub(crate) fn state_path() -> PathBuf {
     app_support_dir().join("nexus").join("state.json")
 }
 
+/// Removes half-written `*.json.tmp` files left by a crash during a pairing or
+/// settings save. Called once at launch, before the app reads or writes state.
+/// The directory is already 0700 and the temp files are 0600, so nothing was
+/// readable by another user; deleting them keeps no secret copy behind.
+pub fn cleanup_stale_temp_files() {
+    let dir = app_support_dir();
+    cleanup_stale_temp_files_in(&dir);
+    cleanup_stale_temp_files_in(&dir.join("nexus"));
+}
+
+fn cleanup_stale_temp_files_in(folder: &Path) {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .map(|n| n.to_string_lossy().ends_with(".json.tmp"))
+                .unwrap_or(false)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 pub(crate) fn read_json_object(path: &Path) -> serde_json::Map<String, serde_json::Value> {
     fs::read_to_string(path)
         .ok()
@@ -660,11 +691,37 @@ pub(crate) fn read_json_object(path: &Path) -> serde_json::Map<String, serde_jso
 pub(crate) fn write_json_atomic(path: &Path, value: &serde_json::Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        if parent.file_name().and_then(|n| n.to_str()) == Some("nexus") {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     let tmp = path.with_extension("json.tmp");
     let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
     fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 /// Reads a boolean from shared_preferences.json (`flutter.<key>`).
@@ -674,23 +731,33 @@ pub fn read_pref_bool(key: &str) -> Option<bool> {
         .and_then(|v| v.as_bool())
 }
 
-/// Reads a string from shared_preferences.json (`flutter.<key>`).
-pub fn read_pref_string(key: &str) -> Option<String> {
-    let map = read_json_object(&prefs_path());
+/// Reads a string preference from a shared_preferences.json path.
+pub fn read_pref_string_at(path: &Path, key: &str) -> Option<String> {
+    let map = read_json_object(path);
     map.get(&format!("flutter.{key}"))
         .and_then(|v| v.as_str())
         .map(str::to_string)
 }
 
-/// Writes a string to shared_preferences.json, keeping every other key.
-pub fn write_pref_string(key: &str, value: &str) -> Result<(), String> {
-    let path = prefs_path();
-    let mut map = read_json_object(&path);
+/// Reads a string from shared_preferences.json (`flutter.<key>`).
+pub fn read_pref_string(key: &str) -> Option<String> {
+    read_pref_string_at(&prefs_path(), key)
+}
+
+/// Writes a string preference into a shared_preferences.json path, keeping
+/// every other key.
+pub fn write_pref_string_at(path: &Path, key: &str, value: &str) -> Result<(), String> {
+    let mut map = read_json_object(path);
     map.insert(
         format!("flutter.{key}"),
         serde_json::Value::String(value.to_string()),
     );
-    write_json_atomic(&path, &serde_json::Value::Object(map))
+    write_json_atomic(path, &serde_json::Value::Object(map))
+}
+
+/// Writes a string to shared_preferences.json, keeping every other key.
+pub fn write_pref_string(key: &str, value: &str) -> Result<(), String> {
+    write_pref_string_at(&prefs_path(), key, value)
 }
 
 /// Writes a boolean to shared_preferences.json, keeping every other key.
@@ -731,6 +798,8 @@ pub fn upsert_paired_row(
     port: u16,
     secret: &str,
     transfer_token: &str,
+    link_cert: &str,
+    update_public_key: &str,
 ) -> Result<(), String> {
     let path = state_path();
     let mut root = read_json_object(&path);
@@ -757,6 +826,8 @@ pub fn upsert_paired_row(
         "capabilitiesAnnounced": false,
         "announcedCapsVerified": false,
         "irohTicket": "",
+        "linkCert": link_cert,
+        "updatePublicKey": update_public_key,
     });
     if let Some(items) = list.as_array_mut() {
         if let Some(existing) = items
@@ -781,6 +852,19 @@ pub struct AppSettings {
     pub file_share: bool,
     pub split_lab_enabled: bool,
     pub broadcast_discovery: bool,
+    /// PC listening toggle: when on, simple spoken questions need no wake word
+    /// and actions are refused with "Say Nexus first for that.".
+    pub pc_listening: bool,
+    /// PC microphone toggle: when on, the local whisper listener hears voice.
+    pub pc_microphone: bool,
+    /// Chosen input source name for the PC listener; empty means system default.
+    pub pc_microphone_source: String,
+    /// Proactive help toggle: off by default until TV turns it on.
+    pub proactive_help: bool,
+    /// Quiet-hours start hour (local time), default 23:00.
+    pub proactive_quiet_start: u8,
+    /// Quiet-hours end hour (local time), default 08:00.
+    pub proactive_quiet_end: u8,
 }
 
 impl Default for AppSettings {
@@ -793,13 +877,20 @@ impl Default for AppSettings {
             file_share: false,
             split_lab_enabled: false,
             broadcast_discovery: true,
+            pc_listening: false,
+            pc_microphone: true,
+            pc_microphone_source: String::new(),
+            proactive_help: false,
+            proactive_quiet_start: crate::proactive::DEFAULT_QUIET_START,
+            proactive_quiet_end: crate::proactive::DEFAULT_QUIET_END,
         }
     }
 }
 
-pub fn load_settings() -> AppSettings {
-    let map = read_json_object(&state_path());
-    let settings = map
+/// Reads settings from a state.json map (kept separate so tests can check
+/// save/load against a temporary file).
+pub fn settings_from_state(state: &serde_json::Map<String, serde_json::Value>) -> AppSettings {
+    let settings = state
         .get("settings")
         .and_then(|v| v.as_object())
         .cloned()
@@ -815,7 +906,30 @@ pub fn load_settings() -> AppSettings {
         file_share: get("fileShare", false),
         split_lab_enabled: get("splitLabEnabled", false),
         broadcast_discovery: get("broadcastDiscovery", true),
+        pc_listening: get("pcListening", false),
+        pc_microphone: get("pcMicrophone", true),
+        pc_microphone_source: settings
+            .get("pcMicrophoneSource")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        proactive_help: get("proactiveHelp", false),
+        proactive_quiet_start: settings
+            .get("proactiveQuietStart")
+            .and_then(|v| v.as_u64())
+            .map(|h| h.min(23) as u8)
+            .unwrap_or(crate::proactive::DEFAULT_QUIET_START),
+        proactive_quiet_end: settings
+            .get("proactiveQuietEnd")
+            .and_then(|v| v.as_u64())
+            .map(|h| h.min(23) as u8)
+            .unwrap_or(crate::proactive::DEFAULT_QUIET_END),
     }
+}
+
+pub fn load_settings() -> AppSettings {
+    settings_from_state(&read_json_object(&state_path()))
 }
 
 /// Writes one boolean into `state.json` → `settings`, keeping every other key
@@ -831,8 +945,12 @@ pub fn set_state_string(key: &str, value: &str) -> Result<(), String> {
 
 /// Writes any JSON value into `state.json` → `settings`.
 pub fn set_state_value(key: &str, value: serde_json::Value) -> Result<(), String> {
-    let path = state_path();
-    let mut root = read_json_object(&path);
+    set_state_value_at(&state_path(), key, value)
+}
+
+/// Writes one JSON value into a specific state.json path.
+pub fn set_state_value_at(path: &Path, key: &str, value: serde_json::Value) -> Result<(), String> {
+    let mut root = read_json_object(path);
     let settings = root
         .entry("settings".to_string())
         .or_insert_with(|| serde_json::json!({}));
@@ -842,7 +960,7 @@ pub fn set_state_value(key: &str, value: serde_json::Value) -> Result<(), String
     if let Some(obj) = settings.as_object_mut() {
         obj.insert(key.to_string(), value);
     }
-    write_json_atomic(&path, &serde_json::Value::Object(root))
+    write_json_atomic(path, &serde_json::Value::Object(root))
 }
 
 /// Reads one `settings` object from state.json.
@@ -946,6 +1064,18 @@ pub fn peer_transfer_target(id: &str) -> Option<crate::file_service::DeviceTarge
                 .get("pairingSecret")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
+                .to_string(),
+            link_cert_fingerprint: obj
+                .get("linkCert")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            update_public_key: obj
+                .get("updatePublicKey")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
                 .to_string(),
         });
     }
@@ -1403,4 +1533,134 @@ pub fn group_files_by_extension(entries: &[LocalFileEntry]) -> Vec<(String, Vec<
         }
     }
     buckets.into_iter().filter(|(_, list)| !list.is_empty()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pc_microphone_source_saves_and_loads() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "nexus-settings-test-{}-{nanos}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        write_json_atomic(
+            &path,
+            &serde_json::json!({
+                "settings": { "pcMicrophone": true, "port": 51820 },
+                "paired": []
+            }),
+        )
+        .unwrap();
+        // Default is Auto (empty string).
+        assert_eq!(
+            settings_from_state(&read_json_object(&path)).pc_microphone_source,
+            ""
+        );
+        set_state_value_at(
+            &path,
+            "pcMicrophoneSource",
+            serde_json::Value::String("alsa_input.hifi.mic1".to_string()),
+        )
+        .unwrap();
+        let loaded = settings_from_state(&read_json_object(&path));
+        assert_eq!(loaded.pc_microphone_source, "alsa_input.hifi.mic1");
+        assert!(loaded.pc_microphone);
+        // Other settings and state keys stay intact.
+        let root = read_json_object(&path);
+        assert_eq!(root["settings"]["port"], 51820);
+        assert!(root.contains_key("paired"));
+        // Choosing Auto clears the saved source.
+        set_state_value_at(&path, "pcMicrophoneSource", serde_json::Value::String(String::new())).unwrap();
+        assert_eq!(settings_from_state(&read_json_object(&path)).pc_microphone_source, "");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn missing_state_settings_fall_back_to_defaults() {
+        let state = serde_json::Map::new();
+        let loaded = settings_from_state(&state);
+        assert_eq!(loaded.pc_microphone_source, "");
+        assert!(loaded.pc_microphone);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_state_writes_are_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("nexus-perm-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let path = root.join("nexus").join("state.json");
+        write_json_atomic(&path, &serde_json::json!({"paired": []})).unwrap();
+        let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let dir_mode = fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "file mode was {file_mode:o}");
+        assert_eq!(dir_mode, 0o700, "dir mode was {dir_mode:o}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn app_language_and_voice_language_are_separate_prefs() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "nexus-prefs-test-{}-{nanos}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        // Choosing an app language does not touch the voice language.
+        write_pref_string_at(&path, crate::i18n::APP_LANG_KEY, "fr-FR").unwrap();
+        assert_eq!(
+            read_pref_string_at(&path, crate::i18n::APP_LANG_KEY).as_deref(),
+            Some("fr-FR")
+        );
+        assert_eq!(
+            read_pref_string_at(&path, crate::language::PREF_KEY),
+            None
+        );
+        // Choosing a voice language does not touch the app language.
+        write_pref_string_at(&path, crate::language::PREF_KEY, "ja-JP").unwrap();
+        assert_eq!(
+            read_pref_string_at(&path, crate::i18n::APP_LANG_KEY).as_deref(),
+            Some("fr-FR")
+        );
+        assert_eq!(
+            read_pref_string_at(&path, crate::language::PREF_KEY).as_deref(),
+            Some("ja-JP")
+        );
+        // Both survive a fresh read of the same file.
+        let root = read_json_object(&path);
+        assert_eq!(root["flutter.nexus.app.language"], "fr-FR");
+        assert_eq!(root["flutter.nexus.voice.language"], "ja-JP");
+        let _ = fs::remove_file(&path);
+    }
+    #[test]
+    fn stale_json_tmps_are_removed_and_real_files_stay() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-stale-tmp-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("state.json.tmp"), b"half written secret").unwrap();
+        fs::write(dir.join("state.json"), b"{}").unwrap();
+        fs::write(dir.join("keep.txt"), b"keep").unwrap();
+        cleanup_stale_temp_files_in(&dir);
+        assert!(!dir.join("state.json.tmp").exists());
+        assert!(dir.join("state.json").exists());
+        assert!(dir.join("keep.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

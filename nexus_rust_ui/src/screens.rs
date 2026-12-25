@@ -218,6 +218,11 @@ enum Modal {
         name: String,
     },
     Theme,
+    Microphone,
+    ProactiveQuiet,
+    ProactiveLog,
+    VoiceLanguage,
+    AppLanguage,
     Gallery,
     Pair,
     Customization,
@@ -308,6 +313,11 @@ pub struct Screens {
     devices: Vec<Device>,
     mesh_peers: Vec<MeshPeer>,
     settings: nexus::AppSettings,
+    voice_language: String,
+    app_language: String,
+    mic_sources: Vec<crate::recognizer::AudioSource>,
+    mic_sources_at: Option<Instant>,
+    mic_meter: crate::recognizer::MicMeter,
     folders: Option<Vec<LocalFolder>>,
     ai_groups: Option<Vec<(String, Vec<LocalFileEntry>)>>,
     modal: Option<Modal>,
@@ -370,6 +380,14 @@ impl Screens {
             .or_else(|| snapshot.mesh_peers.first().map(|p| p.id.clone()));
         let mesh = MeshService::start();
         let file_svc = FileService::start(Some(mesh.clone()));
+        let voice_language = nexus::read_pref_string(crate::language::PREF_KEY)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| crate::language::DEFAULT_TAG.to_string());
+        let app_language = nexus::read_pref_string(crate::i18n::APP_LANG_KEY)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| crate::i18n::DEFAULT_APP_LANG.to_string());
         let device_bases = snapshot
             .rows
             .iter()
@@ -381,6 +399,11 @@ impl Screens {
             devices: snapshot.rows,
             mesh_peers: snapshot.mesh_peers,
             settings: nexus::load_settings(),
+            voice_language,
+            app_language,
+            mic_sources: Vec::new(),
+            mic_sources_at: None,
+            mic_meter: crate::recognizer::MicMeter::new(),
             folders: None,
             ai_groups: None,
             modal: None,
@@ -509,6 +532,55 @@ impl Screens {
     /// Spoken desktop commands received over the signed control path.
     pub fn take_received_actions(&self) -> Vec<String> {
         self.file_svc.take_received_actions()
+    }
+
+    /// Whether the PC listening toggle is on.
+    pub fn pc_listening(&self) -> bool {
+        self.settings.pc_listening
+    }
+
+    /// Whether the PC microphone listener is on.
+    pub fn pc_microphone(&self) -> bool {
+        self.settings.pc_microphone
+    }
+
+    /// Chosen input source name for the PC listener; `None` means system default.
+    pub fn pc_microphone_source(&self) -> Option<String> {
+        let value = self.settings.pc_microphone_source.trim();
+        if value.is_empty() {
+            None
+        } else {
+            Some(value.to_string())
+        }
+    }
+
+    /// Proactive help settings read by the app loop.
+    pub fn proactive_settings(&self) -> crate::proactive::ProactiveSettings {
+        crate::proactive::ProactiveSettings {
+            enabled: self.settings.proactive_help,
+            quiet_start: self.settings.proactive_quiet_start,
+            quiet_end: self.settings.proactive_quiet_end,
+        }
+    }
+
+    /// Chosen voice language tag, shared with the Flutter settings key.
+    pub fn voice_language(&self) -> String {
+        let value = self.voice_language.trim();
+        if value.is_empty() {
+            crate::language::DEFAULT_TAG.to_string()
+        } else {
+            value.to_string()
+        }
+    }
+
+    /// Chosen app language tag, separate from the voice language.
+    pub fn app_language(&self) -> String {
+        let value = self.app_language.trim();
+        if value.is_empty() {
+            crate::i18n::DEFAULT_APP_LANG.to_string()
+        } else {
+            value.to_string()
+        }
     }
 
     /// Paired devices that can receive a file from the chat.
@@ -804,13 +876,17 @@ impl Screens {
     }
 
     fn toast(&mut self, text: impl Into<String>) {
-        self.toast = Some((text.into(), Instant::now()));
+        let text = text.into();
+        let text = crate::i18n::tr(&text).into_owned();
+        self.toast = Some((text, Instant::now()));
     }
 
     fn notice(&mut self, title: impl Into<String>, body: impl Into<String>) {
+        let title = title.into();
+        let body = body.into();
         self.modal = Some(Modal::Notice {
-            title: title.into(),
-            body: body.into(),
+            title: crate::i18n::tr(&title).into_owned(),
+            body: crate::i18n::tr(&body).into_owned(),
         });
     }
 
@@ -822,6 +898,56 @@ impl Screens {
                 format!("Nexus could not write nexus/state.json ({error})."),
             );
         }
+    }
+
+    fn save_state_int(&mut self, key: &str, value: u64) {
+        if let Err(error) = nexus::set_state_value(key, serde_json::json!(value)) {
+            self.notice(
+                "Setting not saved",
+                format!("Nexus could not write nexus/state.json ({error})."),
+            );
+        }
+    }
+
+    fn save_state_string(&mut self, key: &str, value: &str) {
+        if let Err(error) = nexus::set_state_string(key, value) {
+            self.notice(
+                "Setting not saved",
+                format!("Nexus could not write nexus/state.json ({error})."),
+            );
+        }
+    }
+
+    fn save_voice_language(&mut self, tag: &str) {
+        let tag = tag.trim();
+        self.voice_language = tag.to_string();
+        if let Err(error) = nexus::write_pref_string(crate::language::PREF_KEY, tag) {
+            self.notice(
+                "Setting not saved",
+                format!("Nexus could not write shared_preferences.json ({error})."),
+            );
+        }
+        let voice = crate::language::piper_voice_for_tag(tag)
+            .map(|spec| spec.name)
+            .unwrap_or("none");
+        println!(
+            "NEXUS voice language: selected tag={tag} voice={voice} whisper={}",
+            crate::language::whisper_model_file_for_tag(tag)
+        );
+        crate::language::ensure_assets_async(tag);
+    }
+
+    fn save_app_language(&mut self, tag: &str) {
+        let tag = tag.trim();
+        self.app_language = tag.to_string();
+        crate::i18n::set_current(tag);
+        if let Err(error) = nexus::write_pref_string(crate::i18n::APP_LANG_KEY, tag) {
+            self.notice(
+                "Setting not saved",
+                format!("Nexus could not write shared_preferences.json ({error})."),
+            );
+        }
+        println!("NEXUS app language: selected tag={tag}");
     }
 
     /// Draws the current tab and its dialogs. Called only when the tab is not
@@ -846,6 +972,9 @@ impl Screens {
                 Tab::SplitLab => self.split_lab_ui(ui, fonts),
                 Tab::Home => {}
             });
+        if self.tab != Tab::Settings {
+            self.mic_meter.stop();
+        }
         self.show_toast(&ctx, fonts);
         self.show_modal(&ctx, fonts, models, selected_model, models_loaded, list_error);
     }
@@ -1322,7 +1451,7 @@ impl Screens {
                 painter.text(
                     Pos2::new(text_x, rect.top() + 9.0),
                     Align2::LEFT_TOP,
-                    "Remote",
+                    crate::i18n::tr("Remote"),
                     font(fonts, true, 22.0),
                     ink,
                 );
@@ -1384,21 +1513,21 @@ impl Screens {
                 painter.text(
                     Pos2::new(pad.center().x, pad.center().y + 4.0),
                     Align2::CENTER_CENTER,
-                    "Drag to move",
+                    crate::i18n::tr("Drag to move"),
                     font(fonts, true, 15.0),
                     Color32::from_rgba_unmultiplied(0xF4, 0xF6, 0xFA, 184),
                 );
                 painter.text(
                     Pos2::new(pad.center().x, pad.center().y + 25.0),
                     Align2::CENTER_CENTER,
-                    "Tap to click",
+                    crate::i18n::tr("Tap to click"),
                     font(fonts, false, 12.0),
                     ink_muted,
                 );
                 painter.text(
                     Pos2::new(rect.center().x, rect.bottom() - 26.0),
                     Align2::CENTER_CENTER,
-                    "One finger on the pad moves the pointer. A tap clicks.",
+                    crate::i18n::tr("One finger on the pad moves the pointer. A tap clicks."),
                     font(fonts, false, 12.0),
                     ink_muted,
                 );
@@ -1773,13 +1902,80 @@ impl Screens {
         list_error: Option<&str>,
     ) {
         let _ = tab_header(ui, fonts, "Settings", None, None, "settings-header");
+        // Proactive help lives on this PC and the paired phone can change it
+        // over the mesh; re-read those three keys so both screens agree.
+        let fresh_proactive = nexus::load_settings();
+        self.settings.proactive_help = fresh_proactive.proactive_help;
+        self.settings.proactive_quiet_start = fresh_proactive.proactive_quiet_start;
+        self.settings.proactive_quiet_end = fresh_proactive.proactive_quiet_end;
         let mut clicked_row: Option<&'static str> = None;
         let mut theme_open = false;
         let mut toggle_iroh: Option<bool> = None;
         let mut toggle_clip: Option<bool> = None;
         let mut toggle_advanced: Option<bool> = None;
         let mut toggle_chat_sync: Option<bool> = None;
+        let mut toggle_pc_listen: Option<bool> = None;
+        let mut toggle_pc_mic: Option<bool> = None;
+        let mut toggle_proactive: Option<bool> = None;
+        let mut open_quiet_hours = false;
+        let mut open_proactive_log = false;
+        let mut open_mic_picker = false;
+        let mut open_language_picker = false;
+        let mut open_app_language_picker = false;
         let mut gallery_open = false;
+        let pc_listen = self.settings.pc_listening;
+        let pc_mic = self.settings.pc_microphone;
+        let proactive_on = self.settings.proactive_help;
+        let proactive_quiet_note = format!(
+            "{} — no offers in this time",
+            self.proactive_settings().quiet_hours_text()
+        );
+        let voice_language = self.voice_language.clone();
+        let mic_model = crate::recognizer::model_label_for(&voice_language);
+        let speech_engine = format!(
+            "In use: {}",
+            crate::speech::current_engine_label_for(&voice_language)
+        );
+        let language_label = crate::language::display_label(&voice_language);
+        let language_status = crate::language::status_for(&voice_language);
+        let language_voice = crate::language::piper_voice_for_tag(&voice_language)
+            .map(|spec| {
+                if crate::language::piper_voice_ready(spec) {
+                    spec.name.to_string()
+                } else {
+                    format!("{} (not downloaded)", spec.name)
+                }
+            })
+            .unwrap_or_else(|| "no voice yet".to_string());
+        let language_note = match &language_status {
+            Some(status) => format!("{language_label} — {status}"),
+            None => format!("{language_label} — voice {language_voice} · {mic_model}"),
+        };
+        let app_language = self.app_language.clone();
+        let app_language_note = format!(
+            "{} — {}",
+            crate::language::display_label(&app_language),
+            crate::i18n::tr("Used for the text on this PC's screens.")
+        );
+        let now = Instant::now();
+        if self
+            .mic_sources_at
+            .map(|at| now.duration_since(at) > Duration::from_secs(5))
+            .unwrap_or(true)
+        {
+            self.mic_sources = crate::recognizer::list_input_sources();
+            self.mic_sources_at = Some(now);
+        }
+        let mic_source_id = self.settings.pc_microphone_source.trim().to_string();
+        let mic_source_label = if mic_source_id.is_empty() {
+            crate::recognizer::AUTO_SOURCE_LABEL.to_string()
+        } else {
+            self.mic_sources
+                .iter()
+                .find(|source| source.id == mic_source_id)
+                .map(|source| source.label.clone())
+                .unwrap_or_else(|| format!("{mic_source_id} (not found — using default)"))
+        };
         let iroh = self.settings.iroh_reach;
         let clip = self.settings.clipboard_sync;
         let advanced = self.advanced;
@@ -1834,6 +2030,148 @@ impl Screens {
             .clicked
             {
                 toggle_iroh = Some(!iroh);
+            }
+
+            section_label(ui, fonts, "Voice", false);
+            if row_ui(
+                ui,
+                fonts,
+                "App language",
+                Some(&app_language_note),
+                Some(Icon::Public),
+                Trailing::Chevron,
+                false,
+                false,
+                true,
+            )
+            .clicked
+            {
+                open_app_language_picker = true;
+            }
+            if row_ui(
+                ui,
+                fonts,
+                "Language",
+                Some(&language_note),
+                Some(Icon::Public),
+                Trailing::Chevron,
+                false,
+                false,
+                true,
+            )
+            .clicked
+            {
+                open_language_picker = true;
+            }
+            if row_ui(
+                ui,
+                fonts,
+                "Listen on this PC",
+                Some(if pc_listen {
+                    "On — simple questions need no wake word. Actions still need Nexus."
+                } else {
+                    "Off — say Nexus first. Simple questions work for two minutes after a reply."
+                }),
+                Some(Icon::Audio),
+                Trailing::Switch(pc_listen),
+                false,
+                false,
+                true,
+            )
+            .clicked
+            {
+                toggle_pc_listen = Some(!pc_listen);
+            }
+            let mic_note = if pc_mic {
+                format!("On — {mic_source_label} · tap to choose · {mic_model}")
+            } else {
+                format!("Off — {mic_source_label} · tap to choose · {mic_model}")
+            };
+            let mic_row = row_ui(
+                ui,
+                fonts,
+                "Voice microphone on this PC",
+                Some(&mic_note),
+                Some(Icon::Audio),
+                Trailing::Switch(pc_mic),
+                false,
+                false,
+                true,
+            );
+            if mic_row.clicked {
+                if mic_row.switch_clicked {
+                    toggle_pc_mic = Some(!pc_mic);
+                } else {
+                    open_mic_picker = true;
+                }
+            }
+            self.mic_meter.touch(if mic_source_id.is_empty() {
+                None
+            } else {
+                Some(mic_source_id.clone())
+            });
+            mic_level_row(ui, fonts, self.mic_meter.level(), pc_mic);
+            let _ = row_ui(
+                ui,
+                fonts,
+                "Speech engine",
+                Some(&speech_engine),
+                Some(Icon::Audio),
+                Trailing::None,
+                false,
+                false,
+                false,
+            );
+
+            section_label(ui, fonts, "Proactive help", false);
+            if row_ui(
+                ui,
+                fonts,
+                "Proactive help",
+                Some(if proactive_on {
+                    "On — offers one short line when you ask a question out loud or a command fails twice. It waits for your yes."
+                } else {
+                    "Off — Nexus never offers help on its own."
+                }),
+                Some(Icon::Audio),
+                Trailing::Switch(proactive_on),
+                false,
+                false,
+                true,
+            )
+            .clicked
+            {
+                toggle_proactive = Some(!proactive_on);
+            }
+            if row_ui(
+                ui,
+                fonts,
+                "Quiet hours",
+                Some(&proactive_quiet_note),
+                Some(Icon::Bell),
+                Trailing::Chevron,
+                false,
+                false,
+                true,
+            )
+            .clicked
+            {
+                open_quiet_hours = true;
+            }
+            if row_ui(
+                ui,
+                fonts,
+                "Help log",
+                Some("See why Nexus spoke"),
+                Some(Icon::Doc),
+                Trailing::Chevron,
+                false,
+                false,
+                true,
+            )
+            .clicked
+            {
+                open_proactive_log = true;
             }
 
             section_label(ui, fonts, "Privacy", false);
@@ -2150,6 +2488,17 @@ impl Screens {
         if theme_open {
             self.modal = Some(Modal::Theme);
         }
+        if open_mic_picker {
+            self.mic_sources = crate::recognizer::list_input_sources();
+            self.mic_sources_at = Some(Instant::now());
+            self.modal = Some(Modal::Microphone);
+        }
+        if open_language_picker {
+            self.modal = Some(Modal::VoiceLanguage);
+        }
+        if open_app_language_picker {
+            self.modal = Some(Modal::AppLanguage);
+        }
         if let Some(value) = toggle_iroh {
             self.settings.iroh_reach = value;
             self.save_state_toggle("irohReach", value);
@@ -2161,6 +2510,24 @@ impl Screens {
         if let Some(value) = toggle_chat_sync {
             self.settings.chat_sync_enabled = value;
             self.save_state_toggle("chatSyncEnabled", value);
+        }
+        if let Some(value) = toggle_pc_listen {
+            self.settings.pc_listening = value;
+            self.save_state_toggle("pcListening", value);
+        }
+        if let Some(value) = toggle_pc_mic {
+            self.settings.pc_microphone = value;
+            self.save_state_toggle("pcMicrophone", value);
+        }
+        if let Some(value) = toggle_proactive {
+            self.settings.proactive_help = value;
+            self.save_state_toggle("proactiveHelp", value);
+        }
+        if open_quiet_hours {
+            self.modal = Some(Modal::ProactiveQuiet);
+        }
+        if open_proactive_log {
+            self.modal = Some(Modal::ProactiveLog);
         }
         if let Some(value) = toggle_advanced {
             self.advanced = value;
@@ -2291,7 +2658,7 @@ impl Screens {
 
             section_label(ui, fonts, "Paired device (PC stage)", false);
             if peers.is_empty() {
-                padded_paragraph(ui, fonts, "No paired devices yet. Pair the PC first.", p_text_muted(), 8.0);
+                padded_paragraph(ui, fonts, "No paired devices yet. Pair a device first.", p_text_muted(), 8.0);
             } else {
                 for peer in &peers {
                     let is_selected = selected.as_deref() == Some(peer.id.as_str());
@@ -2391,7 +2758,7 @@ impl Screens {
             padded_paragraph(
                 ui,
                 fonts,
-                "Phone: embedding + layers 0–7 · PC: layers 8–15, output + sampling.",
+                "Paired device: embedding + layers 0–7 · This PC: layers 8–15, output + sampling.",
                 p_text_muted(),
                 4.0,
             );
@@ -2401,7 +2768,7 @@ impl Screens {
                 if present {
                     "Llama 3.2 1B Q4_K_M is ready on this device (771 MB)."
                 } else {
-                    "Llama 3.2 1B Q4_K_M is not on this phone yet (771 MB)."
+                    "Llama 3.2 1B Q4_K_M is not on this device yet (771 MB)."
                 },
                 p_text_muted(),
                 4.0,
@@ -2578,8 +2945,8 @@ impl Screens {
         let mut toggle: Option<&'static str> = None;
         egui::ScrollArea::vertical()
             .id_salt("connections-scroll")
-            .max_height(430.0)
-            .min_scrolled_height(430.0)
+            .max_height((ui.ctx().content_rect().height() - 260.0).clamp(180.0, 430.0))
+            .min_scrolled_height((ui.ctx().content_rect().height() - 260.0).clamp(180.0, 430.0))
             .show(ui, |ui| {
                 section_label(ui, fonts, "Connectors", true);
                 for connector in &CONNECTORS {
@@ -2683,8 +3050,8 @@ impl Screens {
         let mut change: Option<(&str, &str)> = None;
         egui::ScrollArea::vertical()
             .id_salt("peer-requests-scroll")
-            .max_height(470.0)
-            .min_scrolled_height(470.0)
+            .max_height((ui.ctx().content_rect().height() - 260.0).clamp(180.0, 470.0))
+            .min_scrolled_height((ui.ctx().content_rect().height() - 260.0).clamp(180.0, 470.0))
             .show(ui, |ui| {
                 for (action, title) in CAPABILITIES {
                     let stored = map
@@ -2767,8 +3134,8 @@ impl Screens {
         let mut ask: Option<(String, String, String)> = None;
         egui::ScrollArea::vertical()
             .id_salt("permissions-scroll")
-            .max_height(480.0)
-            .min_scrolled_height(480.0)
+            .max_height((ui.ctx().content_rect().height() - 260.0).clamp(180.0, 480.0))
+            .min_scrolled_height((ui.ctx().content_rect().height() - 260.0).clamp(180.0, 480.0))
             .show(ui, |ui| {
                 if peers.is_empty() {
                     padded_paragraph(ui, fonts, "No paired devices yet.", p_text_muted(), 0.0);
@@ -2820,7 +3187,7 @@ impl Screens {
                         .collect();
                     if ordered.is_empty() {
                         ui.label(
-                            egui::RichText::new("Nothing granted yet.")
+                            egui::RichText::new(crate::i18n::tr("Nothing granted yet."))
                                 .font(font(fonts, false, 12.0))
                                 .color(p_text_muted()),
                         );
@@ -2930,8 +3297,8 @@ impl Screens {
         let active_run = self.agent_job.lock().unwrap().active.clone();
         egui::ScrollArea::vertical()
             .id_salt("automations-scroll")
-            .max_height(440.0)
-            .min_scrolled_height(440.0)
+            .max_height((ui.ctx().content_rect().height() - 260.0).clamp(180.0, 440.0))
+            .min_scrolled_height((ui.ctx().content_rect().height() - 260.0).clamp(180.0, 440.0))
             .show(ui, |ui| {
                 if halted {
                     let frame = egui::Frame::new()
@@ -2941,7 +3308,7 @@ impl Screens {
                     frame.show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            egui::RichText::new("Everything is halted")
+                            egui::RichText::new(crate::i18n::tr("Everything is halted"))
                                 .font(font(fonts, true, 14.5))
                                 .color(p_text_strong()),
                         );
@@ -3052,7 +3419,7 @@ impl Screens {
                             ui.horizontal(|ui| {
                                 ui.add(egui::Spinner::new().size(16.0));
                                 ui.label(
-                                    egui::RichText::new("Running…")
+                                    egui::RichText::new(crate::i18n::tr("Running…"))
                                         .font(font(fonts, true, 13.0))
                                         .color(p_text_muted()),
                                 );
@@ -3093,7 +3460,7 @@ impl Screens {
                 if outlined_button(ui, fonts, "New automation", Some(Icon::Plus), true) {
                     open_new = true;
                 }
-                if !halted {
+                if !halted && !agents.is_empty() {
                     ui.add_space(6.0);
                     if modal_action_row(ui, fonts, "Halt all", Icon::Lock, p_danger()) {
                         halt_clicked = true;
@@ -3171,12 +3538,12 @@ impl Screens {
         );
         egui::ScrollArea::vertical()
             .id_salt("new-automation-scroll")
-            .max_height(400.0)
-            .min_scrolled_height(400.0)
+            .max_height((ui.ctx().content_rect().height() - 260.0).clamp(180.0, 400.0))
+            .min_scrolled_height((ui.ctx().content_rect().height() - 260.0).clamp(180.0, 400.0))
             .show(ui, |ui| {
                 pair_field(ui, fonts, "Name", "Wi-Fi check", &mut self.agent_form.name);
                 ui.label(
-                    egui::RichText::new("What should it do?")
+                    egui::RichText::new(crate::i18n::tr("What should it do?"))
                         .font(font(fonts, true, 12.0))
                         .color(p_text_muted()),
                 );
@@ -3188,7 +3555,7 @@ impl Screens {
                     .show(ui, |ui| {
                         ui.add(
                             egui::TextEdit::multiline(&mut self.agent_form.goal)
-                                .hint_text("Check my Wi-Fi signal and speed")
+                                .hint_text(crate::i18n::tr("Check my Wi-Fi signal and speed"))
                                 .font(font(fonts, false, 13.0))
                                 .text_color(p_text_strong())
                                 .frame(egui::Frame::NONE)
@@ -3407,8 +3774,8 @@ impl Screens {
         let mut set_terminal: Option<bool> = None;
         egui::ScrollArea::vertical()
             .id_salt("server-agent-scroll")
-            .max_height(330.0)
-            .min_scrolled_height(330.0)
+            .max_height((ui.ctx().content_rect().height() - 260.0).clamp(200.0, 500.0))
+            .min_scrolled_height((ui.ctx().content_rect().height() - 260.0).clamp(200.0, 500.0))
             .show(ui, |ui| {
                 pair_field(
                     ui,
@@ -3419,7 +3786,7 @@ impl Screens {
                 );
                 pair_field(ui, fonts, "Username", "ubuntu", &mut self.server_user);
                 ui.label(
-                    egui::RichText::new("Password")
+                    egui::RichText::new(crate::i18n::tr("Password"))
                         .font(font(fonts, true, 12.0))
                         .color(p_text_muted()),
                 );
@@ -3432,7 +3799,7 @@ impl Screens {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.server_password)
                                 .password(true)
-                                .hint_text("Kept in memory only")
+                                .hint_text(crate::i18n::tr("Kept in memory only"))
                                 .font(font(fonts, false, 14.0))
                                 .text_color(p_text_strong())
                                 .frame(egui::Frame::NONE)
@@ -3583,7 +3950,7 @@ impl Screens {
             let response = ui.add_sized(
                 egui::vec2(field_width, 40.0),
                 egui::TextEdit::singleline(&mut self.server_composer)
-                    .hint_text("What do you want to build?")
+                    .hint_text(crate::i18n::tr("What do you want to build?"))
                     .font(font(fonts, false, 13.5))
                     .text_color(p_text_strong()),
             );
@@ -3815,6 +4182,58 @@ impl Screens {
         false
     }
 
+    /// Notice for a phone-shared item (fact, reminder, routine, phrase,
+    /// answer, rename). The PC never adopts it here: the owner only sees the
+    /// clean preview and dismisses it, one item at a time.
+    pub fn show_sync_notice_overlay(&mut self, ctx: &egui::Context, fonts: &Fonts) {
+        let Some(notice) = self.mesh.pending_sync_notice() else {
+            return;
+        };
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::new("nexus-sync-notice-banner"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_TOP, [0.0, 148.0])
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p_surface())
+                    .corner_radius(CornerRadius::same(14))
+                    .stroke(Stroke::new(1.0, p_hairline()))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_max_width(460.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} from {}",
+                                notice.kind, notice.peer_name
+                            ))
+                            .font(font(fonts, true, 13.0))
+                            .color(p_text_strong()),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(truncate_chars(&notice.preview, 180))
+                                    .font(font(fonts, false, 12.5))
+                                    .color(p_text_muted()),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("Shared from your phone. Review it on the phone; this PC never adds it silently.")
+                                .font(font(fonts, false, 11.0))
+                                .color(p_text_muted()),
+                        );
+                        ui.add_space(6.0);
+                        if compact_button(ui, fonts, "Dismiss", false, 88.0, true) {
+                            dismiss = true;
+                        }
+                    });
+            });
+        if dismiss {
+            self.mesh.dismiss_pending_sync_notice(&notice.id);
+        }
+    }
+
     /// Clipboard paste pill, shown over every tab when a peer pushes text.
     pub fn show_clipboard_overlay(&mut self, ctx: &egui::Context, fonts: &Fonts) {
         let Some(pending) = self.mesh.pending_clipboard() else {
@@ -3907,6 +4326,38 @@ impl Screens {
             Modal::SendPick { .. } | Modal::Transfer => 460.0,
             _ => 400.0,
         };
+        // Each modal keeps its own scroll position so opening one never
+        // inherits the scroll offset of the modal shown before it.
+        let modal_salt = match &modal {
+            Modal::Notice { .. } => "notice",
+            Modal::ConfirmUnpair { .. } => "confirm-unpair",
+            Modal::FileActions { .. } => "file-actions",
+            Modal::ConfirmDelete { .. } => "confirm-delete",
+            Modal::Theme => "theme",
+            Modal::Microphone => "microphone",
+            Modal::ProactiveQuiet => "proactive-quiet",
+            Modal::ProactiveLog => "proactive-log",
+            Modal::VoiceLanguage => "voice-language",
+            Modal::AppLanguage => "app-language",
+            Modal::Gallery => "gallery",
+            Modal::Pair => "pair",
+            Modal::Customization => "customization",
+            Modal::IconPicker => "icon-picker",
+            Modal::Privacy => "privacy",
+            Modal::Connections => "connections",
+            Modal::PeerRequests => "peer-requests",
+            Modal::Permissions => "permissions",
+            Modal::Automations => "automations",
+            Modal::NewAutomation => "new-automation",
+            Modal::ConfirmDeleteAgent { .. } => "confirm-delete-agent",
+            Modal::ConfirmHaltAll => "confirm-halt-all",
+            Modal::ServerAgent => "server-agent",
+            Modal::ConfirmServerPlaybook => "confirm-server-playbook",
+            Modal::SendPick { .. } => "send-pick",
+            Modal::Transfer => "transfer",
+            Modal::RemoteFiles => "remote-files",
+            Modal::UpdateAvailable { .. } => "update-available",
+        };
         let frame = egui::Frame::new()
             .fill(p_surface())
             .corner_radius(CornerRadius::same(20))
@@ -3916,8 +4367,14 @@ impl Screens {
             .frame(frame)
             .backdrop_color(Color32::from_black_alpha(120))
             .show(ctx, |ui| {
-                ui.set_width(modal_width);
-                match &modal {
+                let max_modal_h = (ui.ctx().content_rect().height() - 120.0).max(180.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(("nexus-modal-body", modal_salt))
+                    .max_height(max_modal_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(modal_width);
+                        match &modal {
                     Modal::Pair => {
                         if self.pair_modal_ui(ui, fonts) {
                             closed = true;
@@ -3948,7 +4405,7 @@ impl Screens {
                     }
                     Modal::ConfirmUnpair { id, name } => {
                         ui.label(
-                            egui::RichText::new("Unpair this device?")
+                            egui::RichText::new(crate::i18n::tr("Unpair this device?"))
                                 .font(font(fonts, true, 18.0))
                                 .color(p_text_strong()),
                         );
@@ -3996,7 +4453,7 @@ impl Screens {
                         );
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new("File actions")
+                            egui::RichText::new(crate::i18n::tr("File actions"))
                                 .font(font(fonts, false, 12.5))
                                 .color(p_text_muted()),
                         );
@@ -4061,13 +4518,13 @@ impl Screens {
                     }
                     Modal::Theme => {
                         ui.label(
-                            egui::RichText::new("Theme")
+                            egui::RichText::new(crate::i18n::tr("Theme"))
                                 .font(font(fonts, true, 18.0))
                                 .color(p_text_strong()),
                         );
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new("Choose theme")
+                            egui::RichText::new(crate::i18n::tr("Choose theme"))
                                 .font(font(fonts, false, 12.5))
                                 .color(p_text_muted()),
                         );
@@ -4093,9 +4550,291 @@ impl Screens {
                             closed = true;
                         }
                     }
+                    Modal::VoiceLanguage => {
+                        ui.label(
+                            egui::RichText::new(crate::i18n::tr("Language"))
+                                .font(font(fonts, true, 18.0))
+                                .color(p_text_strong()),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(crate::i18n::tr("Used for both listening and speaking on this PC."))
+                                .font(font(fonts, false, 12.5))
+                                .color(p_text_muted()),
+                        );
+                        ui.add_space(10.0);
+                        let current = crate::language::find_by_tag(&self.voice_language)
+                            .map(|language| language.tag)
+                            .unwrap_or("");
+                        for language in crate::language::LANGUAGES {
+                            let detail = format!("{} · {}", language.tag, language.english);
+                            if microphone_picker_row(
+                                ui,
+                                fonts,
+                                language.label,
+                                &detail,
+                                language.tag == current,
+                            ) {
+                                self.save_voice_language(language.tag);
+                                if self.modal.is_none() {
+                                    closed = true;
+                                } else {
+                                    replaced = true;
+                                    closed = true;
+                                }
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm {
+                            closed = true;
+                        }
+                    }
+                    Modal::AppLanguage => {
+                        ui.label(
+                            egui::RichText::new(crate::i18n::tr("App language"))
+                                .font(font(fonts, true, 18.0))
+                                .color(p_text_strong()),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(crate::i18n::tr(
+                                "Used for the text on this PC's screens.",
+                            ))
+                            .font(font(fonts, false, 12.5))
+                            .color(p_text_muted()),
+                        );
+                        ui.add_space(10.0);
+                        let current = crate::language::find_by_tag(&self.app_language)
+                            .map(|language| language.tag)
+                            .unwrap_or("");
+                        for language in crate::language::LANGUAGES {
+                            let detail = format!("{} · {}", language.tag, language.english);
+                            if microphone_picker_row(
+                                ui,
+                                fonts,
+                                language.label,
+                                &detail,
+                                language.tag == current,
+                            ) {
+                                self.save_app_language(language.tag);
+                                if self.modal.is_none() {
+                                    closed = true;
+                                } else {
+                                    replaced = true;
+                                    closed = true;
+                                }
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm {
+                            closed = true;
+                        }
+                    }
+                    Modal::ProactiveQuiet => {
+                        ui.label(
+                            egui::RichText::new(crate::i18n::tr("Quiet hours"))
+                                .font(font(fonts, true, 18.0))
+                                .color(p_text_strong()),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(crate::i18n::tr(
+                                "No proactive offers in this time. Local time on this PC.",
+                            ))
+                            .font(font(fonts, false, 12.5))
+                            .color(p_text_muted()),
+                        );
+                        ui.add_space(12.0);
+                        let mut start = self.settings.proactive_quiet_start;
+                        let mut end = self.settings.proactive_quiet_end;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(crate::i18n::tr("Start"))
+                                    .font(font(fonts, true, 13.5))
+                                    .color(p_text_strong()),
+                            );
+                            ui.add_space(8.0);
+                            if ui.button("−").clicked() {
+                                let next = (start + 23) % 24;
+                                if next != end {
+                                    start = next;
+                                }
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("{start:02}:00"))
+                                    .font(font(fonts, true, 14.0))
+                                    .color(p_text_strong()),
+                            );
+                            if ui.button("+").clicked() {
+                                let next = (start + 1) % 24;
+                                if next != end {
+                                    start = next;
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(crate::i18n::tr("End"))
+                                    .font(font(fonts, true, 13.5))
+                                    .color(p_text_strong()),
+                            );
+                            ui.add_space(8.0);
+                            if ui.button("−").clicked() {
+                                let next = (end + 23) % 24;
+                                if next != start {
+                                    end = next;
+                                }
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("{end:02}:00"))
+                                    .font(font(fonts, true, 14.0))
+                                    .color(p_text_strong()),
+                            );
+                            if ui.button("+").clicked() {
+                                let next = (end + 1) % 24;
+                                if next != start {
+                                    end = next;
+                                }
+                            }
+                        });
+                        if start != self.settings.proactive_quiet_start {
+                            self.settings.proactive_quiet_start = start;
+                            self.save_state_int("proactiveQuietStart", start as u64);
+                        }
+                        if end != self.settings.proactive_quiet_end {
+                            self.settings.proactive_quiet_end = end;
+                            self.save_state_int("proactiveQuietEnd", end as u64);
+                        }
+                        ui.add_space(14.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}: {start:02}:00 to {end:02}:00",
+                                crate::i18n::tr("Quiet hours now")
+                            ))
+                            .font(font(fonts, false, 12.5))
+                            .color(p_text_muted()),
+                        );
+                        ui.add_space(8.0);
+                        if modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm {
+                            closed = true;
+                        }
+                    }
+                    Modal::ProactiveLog => {
+                        ui.label(
+                            egui::RichText::new(crate::i18n::tr("Proactive help log"))
+                                .font(font(fonts, true, 18.0))
+                                .color(p_text_strong()),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(crate::i18n::tr(
+                                "Each offer, yes and no is saved with its reason.",
+                            ))
+                            .font(font(fonts, false, 12.5))
+                            .color(p_text_muted()),
+                        );
+                        ui.add_space(12.0);
+                        let engine = crate::proactive::ProactiveEngine::new(
+                            crate::proactive::ProactiveEngine::default_log_path(),
+                        );
+                        let lines = engine.recent_log_lines(40);
+                        if lines.is_empty() {
+                            ui.label(
+                                egui::RichText::new(crate::i18n::tr(
+                                    "No proactive help events yet.",
+                                ))
+                                .font(font(fonts, false, 12.5))
+                                .color(p_text_muted()),
+                            );
+                        } else {
+                            for line in lines {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(line)
+                                            .font(font(fonts, false, 11.5))
+                                            .color(p_text_muted()),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(4.0);
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm {
+                            closed = true;
+                        }
+                    }
+                    Modal::Microphone => {
+                        ui.label(
+                            egui::RichText::new(crate::i18n::tr("Voice microphone on this PC"))
+                                .font(font(fonts, true, 18.0))
+                                .color(p_text_strong()),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(crate::i18n::tr("Choose the input source for the voice listener on this PC."))
+                                .font(font(fonts, false, 12.5))
+                                .color(p_text_muted()),
+                        );
+                        ui.add_space(10.0);
+                        let current = self.settings.pc_microphone_source.trim().to_string();
+                        if microphone_picker_row(
+                            ui,
+                            fonts,
+                            crate::recognizer::AUTO_SOURCE_LABEL,
+                            "Use whatever microphone the system picks",
+                            current.is_empty(),
+                        ) {
+                            self.settings.pc_microphone_source.clear();
+                            self.save_state_string(
+                                crate::recognizer::PC_MIC_SOURCE_KEY,
+                                "",
+                            );
+                            if self.modal.is_none() {
+                                closed = true;
+                            } else {
+                                replaced = true;
+                                closed = true;
+                            }
+                        }
+                        let sources = self.mic_sources.clone();
+                        for source in &sources {
+                            if microphone_picker_row(
+                                ui,
+                                fonts,
+                                &source.label,
+                                &crate::recognizer::source_detail(&source.id),
+                                current == source.id,
+                            ) {
+                                self.settings.pc_microphone_source = source.id.clone();
+                                self.save_state_string(
+                                    crate::recognizer::PC_MIC_SOURCE_KEY,
+                                    &source.id,
+                                );
+                                if self.modal.is_none() {
+                                    closed = true;
+                                } else {
+                                    replaced = true;
+                                    closed = true;
+                                }
+                            }
+                        }
+                        if sources.is_empty() {
+                            ui.label(
+                                egui::RichText::new(crate::i18n::tr("No microphone sources found on the system audio stack."))
+                                    .font(font(fonts, false, 12.5))
+                                    .color(p_text_muted()),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        if modal_buttons(ui, fonts, "Close", false, None) == ModalChoice::Confirm {
+                            closed = true;
+                        }
+                    }
                     Modal::Gallery => {
                         ui.label(
-                            egui::RichText::new("Model gallery")
+                            egui::RichText::new(crate::i18n::tr("Model gallery"))
                                 .font(font(fonts, true, 18.0))
                                 .color(p_text_strong()),
                         );
@@ -4111,7 +4850,7 @@ impl Screens {
                         ui.add_space(10.0);
                         if !models_loaded {
                             ui.label(
-                                egui::RichText::new("Checking…")
+                                egui::RichText::new(crate::i18n::tr("Checking…"))
                                     .font(font(fonts, false, 13.0))
                                     .color(p_text_muted()),
                             );
@@ -4214,7 +4953,7 @@ impl Screens {
                         ui.add_space(8.0);
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new("Install now?")
+                                egui::RichText::new(crate::i18n::tr("Install now?"))
                                     .font(font(fonts, false, 13.5))
                                     .color(p_text_strong()),
                             )
@@ -4268,6 +5007,7 @@ impl Screens {
                         }
                     }
                 }
+                    });
             });
         let is_pair = matches!(modal, Modal::Pair);
         if modal_response.should_close() {
@@ -4292,13 +5032,13 @@ impl Screens {
     fn pair_modal_ui(&mut self, ui: &mut egui::Ui, fonts: &Fonts) -> bool {
         let mut closed = false;
         ui.label(
-            egui::RichText::new("Pair a device")
+            egui::RichText::new(crate::i18n::tr("Pair a device"))
                 .font(font(fonts, true, 18.0))
                 .color(p_text_strong()),
         );
         ui.add_space(2.0);
         ui.label(
-            egui::RichText::new("Two devices, one code. Nothing leaves the room.")
+            egui::RichText::new(crate::i18n::tr("Two devices, one code. Nothing leaves the room."))
                 .font(font(fonts, false, 12.5))
                 .color(p_text_muted()),
         );
@@ -4336,7 +5076,7 @@ impl Screens {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(
-                            "Mesh pairing is off. No device can pair with this one until you turn it on.",
+                            "Mesh pairing is off. Turn it on before another device can pair.",
                         )
                         .font(font(fonts, false, 13.0))
                         .color(p_text_muted()),
@@ -4411,7 +5151,7 @@ impl Screens {
                 );
                 ui.add_space(2.0);
                 ui.label(
-                    egui::RichText::new("This code pairs this device for five minutes.")
+                    egui::RichText::new(crate::i18n::tr("This code pairs this device for five minutes."))
                         .font(font(fonts, false, 12.0))
                         .color(p_text_muted()),
                 );
@@ -4545,6 +5285,8 @@ fn tab_header(
     trailing: Option<Icon>,
     salt: &str,
 ) -> bool {
+    let title = crate::i18n::tr(title);
+    let subtitle = subtitle.map(|text| crate::i18n::tr(text));
     let width = ui.available_width();
     let height = if subtitle.is_some() { 76.0 } else { 64.0 };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
@@ -4601,6 +5343,7 @@ fn tab_header(
 }
 
 fn back_header(ui: &mut egui::Ui, fonts: &Fonts, title: &str, salt: &str) -> bool {
+    let title = crate::i18n::tr(title);
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 64.0), Sense::hover());
     let painter = ui.painter().clone();
@@ -4662,6 +5405,7 @@ fn tab_body(ui: &mut egui::Ui, salt: &str, add_contents: impl FnOnce(&mut egui::
 }
 
 fn section_label(ui: &mut egui::Ui, fonts: &Fonts, text: &str, first: bool) {
+    let text = crate::i18n::tr(text).to_uppercase();
     if !first {
         ui.add_space(18.0);
     }
@@ -4670,7 +5414,7 @@ fn section_label(ui: &mut egui::Ui, fonts: &Fonts, text: &str, first: bool) {
     ui.painter().text(
         Pos2::new(rect.left() + 4.0, rect.center().y),
         Align2::LEFT_CENTER,
-        text.to_uppercase(),
+        text,
         font(fonts, true, 12.0),
         p_text_muted(),
     );
@@ -4678,6 +5422,7 @@ fn section_label(ui: &mut egui::Ui, fonts: &Fonts, text: &str, first: bool) {
 }
 
 fn padded_paragraph(ui: &mut egui::Ui, fonts: &Fonts, text: &str, color: Color32, horizontal: f32) {
+    let text = crate::i18n::tr(text);
     let width = (ui.available_width() - 2.0 * horizontal).max(40.0);
     let galley = ui
         .painter()
@@ -4745,6 +5490,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
 
 struct RowOut {
     clicked: bool,
+    switch_clicked: bool,
 }
 
 fn row_ui(
@@ -4758,7 +5504,10 @@ fn row_ui(
     danger: bool,
     enabled: bool,
 ) -> RowOut {
+    let title = crate::i18n::tr(title);
+    let subtitle = subtitle.map(|text| crate::i18n::tr(text));
     let width = ui.available_width().max(40.0);
+    let is_switch = matches!(&trailing, Trailing::Switch(_));
     let painter = ui.painter().clone();
     let title_color = if danger {
         p_danger()
@@ -4882,8 +5631,96 @@ fn row_ui(
             );
         }
     }
+    let clicked = response.clicked() && enabled;
+    let switch_clicked = clicked
+        && is_switch
+        && response
+            .interact_pointer_pos()
+            .map(|pos| pos.x >= rect.right() - 60.0)
+            .unwrap_or(false);
     RowOut {
-        clicked: response.clicked() && enabled,
+        clicked,
+        switch_clicked,
+    }
+}
+
+fn microphone_picker_row(
+    ui: &mut egui::Ui,
+    fonts: &Fonts,
+    title: &str,
+    detail: &str,
+    selected: bool,
+) -> bool {
+    let title = crate::i18n::tr(title);
+    let detail = crate::i18n::tr(detail);
+    let width = ui.available_width().max(40.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 54.0), Sense::click());
+    let painter = ui.painter().clone();
+    if response.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(12), p_raised().gamma_multiply(0.4));
+    }
+    let title = truncate_chars(&title, 38);
+    let detail = truncate_chars(&detail, 58);
+    painter.text(
+        Pos2::new(rect.left() + 4.0, rect.top() + 8.0),
+        Align2::LEFT_TOP,
+        title,
+        font(fonts, true, 14.5),
+        p_text_strong(),
+    );
+    painter.text(
+        Pos2::new(rect.left() + 4.0, rect.top() + 28.0),
+        Align2::LEFT_TOP,
+        detail,
+        font(fonts, false, 11.5),
+        p_text_muted(),
+    );
+    if selected {
+        draw_icon(
+            &painter,
+            Rect::from_center_size(
+                Pos2::new(rect.right() - 16.0, rect.center().y),
+                egui::vec2(20.0, 20.0),
+            ),
+            Icon::Check,
+            p_accent(),
+        );
+    }
+    response.clicked()
+}
+
+/// Small live input-level bar under the microphone row in Settings.
+fn mic_level_row(ui: &mut egui::Ui, fonts: &Fonts, level: f32, listener_on: bool) {
+    ui.ctx().request_repaint_after(Duration::from_millis(50));
+    let width = ui.available_width().max(40.0);
+    let height = 30.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+    let painter = ui.painter().clone();
+    let label = if listener_on {
+        "Input check — speak to test"
+    } else {
+        "Input check — mic is off"
+    };
+    painter.text(
+        Pos2::new(rect.left() + 4.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font(fonts, false, 11.5),
+        p_text_muted(),
+    );
+    let bar_left = rect.left() + (width * 0.45).max(150.0).min(width - 120.0);
+    let bar_rect = Rect::from_min_max(
+        Pos2::new(bar_left, rect.center().y - 5.0),
+        Pos2::new(rect.right() - 4.0, rect.center().y + 5.0),
+    );
+    if bar_rect.width() > 20.0 {
+        painter.rect_filled(bar_rect, CornerRadius::same(5), p_raised());
+        let clamped = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+        if clamped > 0.01 {
+            let fill_w = (bar_rect.width() * clamped).max(4.0);
+            let fill = Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_rect.height()));
+            painter.rect_filled(fill, CornerRadius::same(5), p_accent());
+        }
     }
 }
 
@@ -4895,6 +5732,7 @@ fn filled_button(
     height: f32,
     enabled: bool,
 ) -> bool {
+    let label = crate::i18n::tr(label);
     let width = ui.available_width().max(40.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     let fill = if !enabled {
@@ -4937,6 +5775,7 @@ pub(crate) fn compact_button(
     width: f32,
     enabled: bool,
 ) -> bool {
+    let label = crate::i18n::tr(label);
     let height = 36.0;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     let painter = ui.painter().clone();
@@ -4983,6 +5822,7 @@ fn outlined_button(
     icon: Option<Icon>,
     enabled: bool,
 ) -> bool {
+    let label = crate::i18n::tr(label);
     let width = ui.available_width().max(40.0);
     let height = 44.0;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
@@ -5100,7 +5940,7 @@ fn files_sort_header(ui: &mut egui::Ui, fonts: &Fonts, newest_first: bool) -> bo
     painter.text(
         Pos2::new(rect.left() + 4.0, rect.center().y),
         Align2::LEFT_CENTER,
-        "LOCAL FILES",
+        crate::i18n::tr("LOCAL FILES"),
         font(fonts, true, 11.5),
         p_text_muted(),
     );
@@ -5433,7 +6273,7 @@ fn device_card(
             painter.text(
                 Pos2::new(button.left() + 8.0 + 16.0 + 4.0, button.center().y),
                 Align2::LEFT_CENTER,
-                "Unpair",
+                crate::i18n::tr("Unpair"),
                 font(fonts, false, 12.5),
                 p_danger(),
             );
@@ -5459,7 +6299,7 @@ fn device_card(
                 painter.text(
                     Pos2::new(line.left() + 6.0 + 14.0, line.center().y),
                     Align2::LEFT_CENTER,
-                    "Not connected · pair again",
+                    crate::i18n::tr("Not connected · pair again"),
                     font(fonts, true, 11.5),
                     p_accent(),
                 );
@@ -5587,7 +6427,7 @@ fn theme_row(ui: &mut egui::Ui, fonts: &Fonts, theme: &ThemeSpec, kind: &str) ->
     painter.text(
         Pos2::new(text_x, rect.center().y - 11.0),
         Align2::LEFT_CENTER,
-        "Theme",
+        crate::i18n::tr("Theme"),
         font(fonts, true, 15.0),
         p_text_strong(),
     );
@@ -5639,10 +6479,10 @@ fn system_prompt_block(
     let tile = Rect::from_min_size(Pos2::new(header.left() + 4.0, header.center().y - 20.0), egui::vec2(40.0, 40.0));
     paint_tile(&painter, tile, Icon::Doc, 20.0);
     let text_x = tile.right() + 12.0;
-    let title_galley = painter.layout_no_wrap("System prompt".to_string(), font(fonts, true, 15.0), p_text_strong());
+    let title_galley = painter.layout_no_wrap(crate::i18n::tr("System prompt").to_string(), font(fonts, true, 15.0), p_text_strong());
     let title_h = title_galley.size().y;
     let desc = painter.layout(
-        "Applies to every chat. Example: “The user’s name is TVCraft. Always answer in French.”".to_string(),
+        crate::i18n::tr("Applies to every chat. Example: “The user’s name is TVCraft. Always answer in French.”").to_string(),
         font(fonts, false, 12.5),
         p_text_muted(),
         (width - 4.0 - 52.0).max(40.0),
@@ -5661,7 +6501,7 @@ fn system_prompt_block(
     frame.show(ui, |ui| {
         let response = ui.add(
             egui::TextEdit::multiline(prompt)
-                .hint_text("Custom instructions for Nexus")
+                .hint_text(crate::i18n::tr("Custom instructions for Nexus"))
                 .font(font(fonts, false, 14.0))
                 .text_color(p_text_strong())
                 .frame(egui::Frame::NONE)
@@ -5705,6 +6545,8 @@ fn modal_buttons(
     danger: bool,
     cancel_label: Option<&str>,
 ) -> ModalChoice {
+    let confirm_label = crate::i18n::tr(confirm_label).into_owned();
+    let cancel_label = cancel_label.map(|label| crate::i18n::tr(label).into_owned());
     let width = ui.available_width().max(40.0);
     let height = 38.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
@@ -5717,6 +6559,7 @@ fn modal_buttons(
         + 40.0)
         .max(96.0);
     let cancel_w = cancel_label
+        .as_deref()
         .map(|label| {
             (painter
                 .layout_no_wrap(label.to_string(), font(fonts, true, 14.0), p_text_strong())
@@ -5730,7 +6573,7 @@ fn modal_buttons(
     let confirm_filled = cancel_label.is_some() || danger;
     let confirm_x = rect.right() - confirm_w;
     let confirm_rect = Rect::from_min_size(Pos2::new(confirm_x, rect.top()), egui::vec2(confirm_w, height));
-    if let Some(cancel) = cancel_label {
+    if let Some(cancel) = cancel_label.as_deref() {
         let cancel_rect = Rect::from_min_size(
             Pos2::new(confirm_x - gap - cancel_w, rect.top()),
             egui::vec2(cancel_w, height),
@@ -5858,6 +6701,7 @@ fn pair_field(ui: &mut egui::Ui, fonts: &Fonts, label: &str, hint: &str, value: 
 }
 
 fn modal_action_row(ui: &mut egui::Ui, fonts: &Fonts, label: &str, icon: Icon, color: Color32) -> bool {
+    let label = crate::i18n::tr(label);
     let width = ui.available_width().max(40.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 44.0), Sense::click());
     let painter = ui.painter().clone();
@@ -5899,7 +6743,7 @@ fn theme_picker_row(ui: &mut egui::Ui, fonts: &Fonts, theme: &ThemeSpec, selecte
     painter.text(
         Pos2::new(swatch.right() + 12.0, rect.center().y + 10.0),
         Align2::LEFT_CENTER,
-        "Built-in",
+        crate::i18n::tr("Built-in"),
         font(fonts, false, 12.0),
         p_text_muted(),
     );

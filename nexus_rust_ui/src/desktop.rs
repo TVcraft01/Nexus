@@ -72,14 +72,32 @@ pub(crate) fn norm_text(text: &str) -> String {
     out.trim().to_string()
 }
 
+/// Where the user asked an action to land. Resolution to a concrete window is
+/// shared and backend-neutral (see `desktop_action::select_window`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowTarget {
+    /// The most recently focused window on the active workspace.
+    Active,
+    /// A window on any workspace other than the active one.
+    OtherWorkspace,
+    /// A window on a named/numbered workspace, e.g. "3".
+    Workspace(String),
+    /// A window whose title or app/class matches this name.
+    Window(String),
+}
+
 /// One top-level window the action can target, in logical screen coordinates.
+/// Coordinates are absolute desktop coordinates for the window's own workspace.
 #[derive(Clone, Debug)]
 pub struct WindowInfo {
+    pub address: String,
     pub title: String,
     pub app: String,
     pub at: (i32, i32),
     pub size: (i32, i32),
     pub workspace: String,
+    pub workspace_id: i64,
+    pub focus_history: i64,
 }
 
 impl WindowInfo {
@@ -107,6 +125,18 @@ pub trait PointerBackend: Send + Sync {
 
     /// Send `ticks` wheel notches at (x, y), positive down, negative up.
     fn scroll_at(&self, x: i32, y: i32, ticks: i32, handle: &Handle) -> Result<(), String>;
+
+    /// Type text at (x, y). Backends that have no keyboard injection yet keep
+    /// this clear error instead of guessing.
+    fn type_text_at(
+        &self,
+        _x: i32,
+        _y: i32,
+        _text: &str,
+        _handle: &Handle,
+    ) -> Result<(), String> {
+        Err("Typing into a desktop window is not available with this backend yet.".to_string())
+    }
 }
 
 /// Desktop/session operations needed by the shared action layer.
@@ -114,15 +144,28 @@ pub trait DesktopBackend: Send + Sync {
     /// The pointer backend for this session.
     fn pointer(&self) -> &dyn PointerBackend;
 
-    /// The most recently focused window of another process on the active
-    /// workspace (or visible screen).
-    fn target_window(&self) -> Result<WindowInfo, String>;
+    /// Every open window of another process, on every workspace.
+    fn windows(&self) -> Result<Vec<WindowInfo>, String>;
 
-    /// Check that the target window is visible, not on a hidden workspace.
-    fn ensure_on_screen(&self, win: &WindowInfo) -> Result<(), String>;
+    /// Stable name of the workspace the user is looking at now.
+    fn active_workspace(&self) -> Result<String, String>;
 
-    /// True when Nexus's own window covers the logical point (x, y).
-    fn covered_by_nexus(&self, x: i32, y: i32) -> bool;
+    /// Focus a window, switching to its workspace when the backend has to.
+    fn focus_window(&self, win: &WindowInfo) -> Result<(), String>;
+
+    /// Return the user's view to a saved workspace name.
+    fn focus_workspace(&self, workspace: &str) -> Result<(), String>;
+
+    /// True only when this backend can send pointer/typing events to a window
+    /// on another workspace without changing the user's active workspace.
+    /// Hyprland cannot do that safely, so its backend returns false.
+    fn can_reach_hidden_window(&self) -> bool {
+        false
+    }
+
+    /// True when Nexus's own window covers the point for this target's
+    /// workspace (another workspace's Nexus window does not cover it).
+    fn covered_by_nexus(&self, win: &WindowInfo, x: i32, y: i32) -> bool;
 
     /// Save a PNG of the window at `path` and return its pixel size.
     fn capture(&self, win: &WindowInfo, path: &Path) -> Result<(u32, u32), String>;
@@ -132,10 +175,16 @@ pub trait DesktopBackend: Send + Sync {
 }
 
 #[cfg(target_os = "linux")]
+mod linux_generic;
+#[cfg(target_os = "linux")]
 mod linux_hyprland;
 #[cfg(target_os = "linux")]
 pub fn backend() -> &'static dyn DesktopBackend {
-    linux_hyprland::backend()
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        linux_hyprland::backend()
+    } else {
+        linux_generic::backend()
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

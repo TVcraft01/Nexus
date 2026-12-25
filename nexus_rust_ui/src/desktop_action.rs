@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::command_router::{self, Verdict};
 use crate::desktop::{
-    self, norm_text, DesktopBackend, PointerBackend, WindowInfo,
+    self, norm_text, DesktopBackend, PointerBackend, WindowInfo, WindowTarget,
 };
 
 pub use crate::desktop::{Decision, Handle};
@@ -50,31 +50,132 @@ pub enum DesktopEvent {
 // public entry points
 // --------------------------------------------------------------------------
 
-pub fn start_scroll(tx: Sender<DesktopEvent>, handle: Arc<Handle>, down: bool) {
+pub fn start_scroll(
+    tx: Sender<DesktopEvent>,
+    handle: Arc<Handle>,
+    ticks: i32,
+    target: WindowTarget,
+) {
     thread::spawn(move || {
-        let res = (|| -> Result<String, String> {
+        let outcome = (|| -> Result<(String, bool), String> {
             let be = desktop::backend();
-            let win = be.target_window()?;
-            be.ensure_on_screen(&win)?;
+            let windows = be.windows()?;
+            let active = be.active_workspace()?;
+            let win = select_window(&windows, &target, &active)?;
+            let access = access_window(be, &win)?;
+            let switched = access.switched;
             let (x, y) = uncovered_point(be, &win)?;
             if !travel_to(be.pointer(), x, y, &handle) {
                 return Err(STOPPED.to_string());
             }
-            let ticks = if down {
-                command_router::SCROLL_TICKS
-            } else {
-                -command_router::SCROLL_TICKS
-            };
             be.pointer().scroll_at(x, y, ticks, &handle)?;
-            Ok(if down {
-                format!("Scrolled down in {}.", win.label())
-            } else {
-                format!("Scrolled up in {}.", win.label())
-            })
+            let direction = if ticks >= 0 { "down" } else { "up" };
+            let text = format!(
+                "Scrolled {} in {}{}.",
+                direction,
+                win.label(),
+                access.report()
+            );
+            drop(access);
+            Ok((text, switched))
         })();
-        match res {
+        match outcome {
+            Ok((text, switched)) => {
+                desktop::backend()
+                    .pointer()
+                    .hide_pointer_later(if switched { 0 } else { 1200 });
+                let _ = tx.send(DesktopEvent::Done { text, ok: true, keep_card: false });
+            }
+            Err(text) => {
+                desktop::backend().pointer().hide_pointer_later(0);
+                let ok = text == STOPPED;
+                let _ = tx.send(DesktopEvent::Done { text, ok, keep_card: false });
+            }
+        }
+    });
+}
+
+/// Scroll the target window all the way to its top or bottom edge. The
+/// existing pointer backend clamps one call to 20 notches, so this sends
+/// several batches until the edge is reached or Stop is pressed.
+pub fn start_scroll_edge(
+    tx: Sender<DesktopEvent>,
+    handle: Arc<Handle>,
+    top: bool,
+    target: WindowTarget,
+) {
+    thread::spawn(move || {
+        let outcome = (|| -> Result<(String, bool), String> {
+            let be = desktop::backend();
+            let windows = be.windows()?;
+            let active = be.active_workspace()?;
+            let win = select_window(&windows, &target, &active)?;
+            let access = access_window(be, &win)?;
+            let switched = access.switched;
+            let (x, y) = uncovered_point(be, &win)?;
+            if !travel_to(be.pointer(), x, y, &handle) {
+                return Err(STOPPED.to_string());
+            }
+            // Positive ticks scroll down in the Wayland backend, so top is
+            // sent as negative ticks and bottom as positive ticks.
+            let batch = if top { -20 } else { 20 };
+            for _ in 0..10 {
+                if handle.stopped() {
+                    return Err(STOPPED.to_string());
+                }
+                be.pointer().scroll_at(x, y, batch, &handle)?;
+            }
+            let where_to = if top { "top" } else { "bottom" };
+            let text = format!(
+                "Scrolled to the {} in {}{}.",
+                where_to,
+                win.label(),
+                access.report()
+            );
+            drop(access);
+            Ok((text, switched))
+        })();
+        match outcome {
+            Ok((text, switched)) => {
+                desktop::backend()
+                    .pointer()
+                    .hide_pointer_later(if switched { 0 } else { 1200 });
+                let _ = tx.send(DesktopEvent::Done { text, ok: true, keep_card: false });
+            }
+            Err(text) => {
+                desktop::backend().pointer().hide_pointer_later(0);
+                let ok = text == STOPPED;
+                let _ = tx.send(DesktopEvent::Done { text, ok, keep_card: false });
+            }
+        }
+    });
+}
+
+pub fn start_type(
+    tx: Sender<DesktopEvent>,
+    handle: Arc<Handle>,
+    text: String,
+    target: WindowTarget,
+) {
+    thread::spawn(move || {
+        let outcome = (|| -> Result<String, String> {
+            let be = desktop::backend();
+            let windows = be.windows()?;
+            let active = be.active_workspace()?;
+            let win = select_window(&windows, &target, &active)?;
+            let access = access_window(be, &win)?;
+            let (x, y) = uncovered_point(be, &win)?;
+            if !travel_to(be.pointer(), x, y, &handle) {
+                return Err(STOPPED.to_string());
+            }
+            be.pointer().type_text_at(x, y, &text, &handle)?;
+            let line = format!("Typed in {}{}.", win.label(), access.report());
+            drop(access);
+            Ok(line)
+        })();
+        match outcome {
             Ok(text) => {
-                desktop::backend().pointer().hide_pointer_later(1200);
+                desktop::backend().pointer().hide_pointer_later(0);
                 let _ = tx.send(DesktopEvent::Done { text, ok: true, keep_card: false });
             }
             Err(text) => {
@@ -104,15 +205,248 @@ pub fn start_open(tx: Sender<DesktopEvent>, handle: Arc<Handle>, app: String) {
     });
 }
 
-pub fn start_find(tx: Sender<DesktopEvent>, handle: Arc<Handle>, query: String, click: bool) {
-    thread::spawn(move || run_find(&tx, &handle, &query, click));
+pub fn start_find(
+    tx: Sender<DesktopEvent>,
+    handle: Arc<Handle>,
+    query: String,
+    click: bool,
+    target: WindowTarget,
+) {
+    thread::spawn(move || run_find(&tx, &handle, &query, click, target));
+}
+
+// --------------------------------------------------------------------------
+// shared window selection and temporary workspace focusing
+// --------------------------------------------------------------------------
+
+/// Resolves a spoken target against the backend's full window list. Works even
+/// when the window is on another workspace. Ambiguous or missing targets ask
+/// which window instead of guessing.
+pub fn select_window(
+    windows: &[WindowInfo],
+    target: &WindowTarget,
+    active: &str,
+) -> Result<WindowInfo, String> {
+    match target {
+        WindowTarget::Active => {
+            let mut list: Vec<&WindowInfo> = windows
+                .iter()
+                .filter(|w| w.workspace == active)
+                .collect();
+            if list.is_empty() {
+                return Err(
+                    "I found no other open window on this workspace. Which window did you mean?"
+                        .to_string(),
+                );
+            }
+            list.sort_by_key(|w| w.focus_history);
+            Ok(list[0].clone())
+        }
+        WindowTarget::OtherWorkspace => {
+            let list: Vec<&WindowInfo> = windows
+                .iter()
+                .filter(|w| w.workspace != active)
+                .collect();
+            pick_one(
+                list,
+                "another workspace",
+                "Which window on another workspace do you mean?",
+            )
+        }
+        WindowTarget::Workspace(ws) => {
+            let want = ws.trim().to_ascii_lowercase();
+            let list: Vec<&WindowInfo> = windows
+                .iter()
+                .filter(|w| {
+                    w.workspace.to_ascii_lowercase() == want
+                        || w.workspace_id.to_string() == want
+                })
+                .collect();
+            pick_one(
+                list,
+                &format!("workspace {ws}"),
+                &format!("Which window on workspace {ws} do you mean?"),
+            )
+        }
+        WindowTarget::Window(name) => {
+            let want = norm_text(name);
+            if want.is_empty() {
+                return Err("Which window do you mean?".to_string());
+            }
+            let mut best = 0u8;
+            let mut matches: Vec<&WindowInfo> = Vec::new();
+            for w in windows {
+                let title = norm_text(&w.title);
+                let app = norm_text(&w.app);
+                let score = if title == want || app == want {
+                    3
+                } else if title.starts_with(&want) || app.starts_with(&want) {
+                    2
+                } else if want.len() >= 3 && (title.contains(&want) || app.contains(&want)) {
+                    2
+                } else {
+                    0
+                };
+                if score > best {
+                    best = score;
+                    matches = vec![w];
+                } else if score > 0 && score == best {
+                    matches.push(w);
+                }
+            }
+            if best == 0 {
+                return Err(format!(
+                    "I found no window named '{name}'. Which window did you mean?"
+                ));
+            }
+            if matches.len() == 1 {
+                return Ok(matches[0].clone());
+            }
+            Err(format!(
+                "I found several windows matching '{name}': {}. Which one do you mean?",
+                window_names(&matches)
+            ))
+        }
+    }
+}
+
+fn pick_one(list: Vec<&WindowInfo>, place: &str, question: &str) -> Result<WindowInfo, String> {
+    match list.len() {
+        0 => Err(format!("I found no window on {place}. {question}")),
+        1 => Ok(list[0].clone()),
+        _ => Err(format!(
+            "I found several windows on {place}: {}. {question}",
+            window_names(&list)
+        )),
+    }
+}
+
+fn window_names(list: &[&WindowInfo]) -> String {
+    list.iter()
+        .take(5)
+        .map(|w| w.label())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Keeps the user's workspace restored even when an action errors or Stop is
+/// pressed. Dropping this guard re-focuses the workspace that was active when
+/// the action began.
+struct WorkspaceAccess<'a> {
+    be: &'a dyn DesktopBackend,
+    previous: Option<String>,
+    target: String,
+    switched: bool,
+}
+
+impl WorkspaceAccess<'_> {
+    fn report(&self) -> String {
+        if self.switched {
+            format!(
+                " Focused workspace {} for the action, then restored workspace {}.",
+                self.target,
+                self.previous.as_deref().unwrap_or("?")
+            )
+        } else {
+            " No workspace switch was needed.".to_string()
+        }
+    }
+}
+
+impl Drop for WorkspaceAccess<'_> {
+    fn drop(&mut self) {
+        if self.switched {
+            if let Some(previous) = self.previous.as_deref() {
+                if let Err(error) = self.be.focus_workspace(previous) {
+                    eprintln!("NEXUS desktop: could not restore workspace {previous}: {error}");
+                }
+            }
+        }
+    }
+}
+
+fn access_window<'a>(
+    be: &'a dyn DesktopBackend,
+    win: &WindowInfo,
+) -> Result<WorkspaceAccess<'a>, String> {
+    let active = be.active_workspace()?;
+    if win.workspace == active || be.can_reach_hidden_window() {
+        return Ok(WorkspaceAccess {
+            be,
+            previous: None,
+            target: win.workspace.clone(),
+            switched: false,
+        });
+    }
+        let guard = WorkspaceAccess {
+        be,
+        previous: Some(active),
+        target: win.workspace.clone(),
+        switched: true,
+    };
+    be.focus_window(win)?;
+    let mut reached = false;
+    for _ in 0..15 {
+        if be.active_workspace().ok().as_deref() == Some(win.workspace.as_str()) {
+            reached = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    if !reached {
+        be.focus_workspace(&win.workspace)?;
+        for _ in 0..15 {
+            if be.active_workspace().ok().as_deref() == Some(win.workspace.as_str()) {
+                reached = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    if !reached {
+        return Err(format!(
+            "Could not focus workspace {} for '{}'.",
+            win.workspace,
+            win.label()
+        ));
+    }
+    // Let the compositor draw the target workspace before capture/travel.
+    // Hyprland 0.57 still shows the previous workspace for a moment after the
+    // focus dispatch returns, so a shorter wait makes grim capture the wrong
+    // screen.
+    thread::sleep(Duration::from_millis(320));
+    Ok(guard)
+}
+
+fn click_window_center(
+    be: &dyn DesktopBackend,
+    win: &WindowInfo,
+    label: &str,
+    handle: &Handle,
+) -> Result<(String, bool), String> {
+    let access = access_window(be, win)?;
+    let switched = access.switched;
+    let (x, y) = uncovered_point(be, win)?;
+    if !travel_to(be.pointer(), x, y, handle) {
+        return Err(STOPPED.to_string());
+    }
+    be.pointer().click_at(x, y, handle)?;
+    let text = format!("Clicked {}{}.", label, access.report());
+    drop(access);
+    Ok((text, switched))
 }
 
 // --------------------------------------------------------------------------
 // find + OCR + safety on the matched label
 // --------------------------------------------------------------------------
 
-fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click: bool) {
+fn run_find(
+    tx: &Sender<DesktopEvent>,
+    handle: &Arc<Handle>,
+    query: &str,
+    click: bool,
+    target: WindowTarget,
+) {
     let fail = |text: String| {
         let _ = tx.send(DesktopEvent::Done { text, ok: false, keep_card: false });
     };
@@ -125,14 +459,40 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
         return;
     }
     let be = desktop::backend();
-    let win = match be.target_window() {
+    let windows = match be.windows() {
+        Ok(windows) => windows,
+        Err(error) => return fail(error),
+    };
+    let active = match be.active_workspace() {
+        Ok(active) => active,
+        Err(error) => return fail(error),
+    };
+    let win = match select_window(&windows, &target, &active) {
         Ok(win) => win,
         Err(error) => return fail(error),
     };
-    let target = win.label();
-    if let Err(error) = be.ensure_on_screen(&win) {
-        return fail(error);
+    let target_label = win.label();
+    if click && query.trim().is_empty() {
+        match click_window_center(be, &win, &target_label, handle) {
+            Ok((text, switched)) => {
+                be.pointer()
+                    .hide_pointer_later(if switched { 0 } else { 1200 });
+                let _ = tx.send(DesktopEvent::Done { text, ok: true, keep_card: false });
+            }
+            Err(error) => {
+                be.pointer().hide_pointer_later(0);
+                let ok = error == STOPPED;
+                let _ = tx.send(DesktopEvent::Done { text: error, ok, keep_card: false });
+            }
+        }
+        return;
     }
+    let access = match access_window(be, &win) {
+        Ok(access) => access,
+        Err(error) => return fail(error),
+    };
+    let switched = access.switched;
+    let target = target_label.clone();
     let path = preview_path();
     let dims = match be.capture(&win, &path) {
         Ok(dims) => dims,
@@ -142,6 +502,41 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
         Ok(Some(hit)) => hit,
         Ok(None) => {
             let _ = fs::remove_file(&path);
+            if click {
+                // "click <window name>": if no control has that label in the
+                // first window, a unique window with that name is clicked in
+                // its safe uncovered centre. Missing/ambiguous names ask.
+                let active_now = be.active_workspace().unwrap_or_else(|_| active.clone());
+                if let Ok(named) = select_window(
+                    &windows,
+                    &WindowTarget::Window(query.to_string()),
+                    &active_now,
+                ) {
+                    drop(access);
+                    let label = format!("'{}' in {}", query, named.label());
+                    match click_window_center(be, &named, &label, handle) {
+                        Ok((text, did_switch)) => {
+                            be.pointer()
+                                .hide_pointer_later(if did_switch { 0 } else { 1200 });
+                            let _ = tx.send(DesktopEvent::Done {
+                                text,
+                                ok: true,
+                                keep_card: false,
+                            });
+                        }
+                        Err(error) => {
+                            be.pointer().hide_pointer_later(0);
+                            let ok = error == STOPPED;
+                            let _ = tx.send(DesktopEvent::Done {
+                                text: error,
+                                ok,
+                                keep_card: false,
+                            });
+                        }
+                    }
+                    return;
+                }
+            }
             let _ = tx.send(DesktopEvent::NoMatch {
                 query: query.to_string(),
                 window: target,
@@ -169,7 +564,7 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
     let cy = (hit.y0 + hit.y1) as f32 / 2.0;
     let px = win.at.0 + (cx / sx.max(0.1)).round() as i32;
     let py = win.at.1 + (cy / sy.max(0.1)).round() as i32;
-    if be.covered_by_nexus(px, py) {
+    if be.covered_by_nexus(&win, px, py) {
         let _ = fs::remove_file(&path);
         return fail("Nexus covers that control. Move this window aside and try again.".to_string());
     }
@@ -202,9 +597,16 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
         return;
     }
     if !click {
-        be.pointer().hide_pointer_later(1200);
+        let text = format!(
+            "Found '{}' in {}{}. Highlighted.",
+            matched,
+            target,
+            access.report()
+        );
+        drop(access);
+        be.pointer().hide_pointer_later(if switched { 0 } else { 1200 });
         let _ = tx.send(DesktopEvent::Done {
-            text: format!("Found '{matched}' in {target}. Highlighted."),
+            text,
             ok: true,
             keep_card: true,
         });
@@ -252,15 +654,23 @@ fn run_find(tx: &Sender<DesktopEvent>, handle: &Arc<Handle>, query: &str, click:
     match be.pointer().click_at(px, py, handle) {
         Ok(()) => {
             let _ = fs::remove_file(&path);
-            be.pointer().hide_pointer_later(1200);
+            let text = format!(
+                "Clicked '{}' in {}{}.",
+                matched,
+                target,
+                access.report()
+            );
+            drop(access);
+            be.pointer().hide_pointer_later(if switched { 0 } else { 1200 });
             let _ = tx.send(DesktopEvent::Done {
-                text: format!("Clicked '{matched}' in {target}."),
+                text,
                 ok: true,
                 keep_card: false,
             });
         }
         Err(error) => {
             let _ = fs::remove_file(&path);
+            drop(access);
             be.pointer().hide_pointer_later(0);
             let ok = error == STOPPED;
             let _ = tx.send(DesktopEvent::Done { text: error, ok, keep_card: false });
@@ -277,7 +687,7 @@ fn uncovered_point(be: &dyn DesktopBackend, win: &WindowInfo) -> Result<(i32, i3
     for (fx, fy) in [(0.5, 0.5), (0.25, 0.5), (0.75, 0.5), (0.5, 0.25), (0.5, 0.75)] {
         let x = win.at.0 + (win.size.0 as f32 * fx) as i32;
         let y = win.at.1 + (win.size.1 as f32 * fy) as i32;
-        if !be.covered_by_nexus(x, y) {
+        if !be.covered_by_nexus(win, x, y) {
             return Ok((x, y));
         }
     }
@@ -460,5 +870,122 @@ fn wait_arrive(rx: &Receiver<()>, handle: &Handle) -> bool {
             }
             Err(RecvTimeoutError::Disconnected) => return !handle.stopped(),
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(address: &str, title: &str, app: &str, ws: i64, focus: i64) -> WindowInfo {
+        WindowInfo {
+            address: address.to_string(),
+            title: title.to_string(),
+            app: app.to_string(),
+            at: (10, 45),
+            size: (800, 600),
+            workspace: ws.to_string(),
+            workspace_id: ws,
+            focus_history: focus,
+        }
+    }
+
+    #[test]
+    fn active_target_picks_most_recent_window_on_active_workspace() {
+        let list = vec![
+            win("0x1", "Older", "app", 1, 3),
+            win("0x2", "Newer", "app", 1, 0),
+            win("0x3", "Other desktop", "app", 3, 1),
+        ];
+        let got = select_window(&list, &WindowTarget::Active, "1").unwrap();
+        assert_eq!(got.address, "0x2");
+    }
+
+    #[test]
+    fn target_window_can_be_on_an_inactive_workspace() {
+        let list = vec![
+            win("0x1", "Current", "app", 1, 0),
+            win("0x3", "NexusWS Probe", "Tk", 3, 1),
+        ];
+        let got = select_window(
+            &list,
+            &WindowTarget::Workspace("3".to_string()),
+            "1",
+        )
+        .unwrap();
+        assert_eq!(got.address, "0x3");
+        assert_eq!(got.workspace, "3");
+
+        let other = select_window(&list, &WindowTarget::OtherWorkspace, "1").unwrap();
+        assert_eq!(other.address, "0x3");
+    }
+
+    #[test]
+    fn named_target_matches_title_or_app_and_asks_when_ambiguous_or_missing() {
+        let list = vec![
+            win("0x1", "Firefox - News", "firefox", 2, 0),
+            win("0x2", "Files", "org.gnome.Nautilus", 3, 1),
+        ];
+        assert_eq!(
+            select_window(&list, &WindowTarget::Window("Firefox".into()), "1")
+                .unwrap()
+                .address,
+            "0x1"
+        );
+        assert_eq!(
+            select_window(&list, &WindowTarget::Window("Nautilus".into()), "1")
+                .unwrap()
+                .address,
+            "0x2"
+        );
+        let missing = select_window(&list, &WindowTarget::Window("Slack".into()), "1")
+            .unwrap_err();
+        assert!(missing.contains("no window named 'Slack'"), "{missing}");
+        assert!(missing.contains("Which window"), "{missing}");
+
+        let ambiguous = vec![
+            win("0x1", "Firefox - News", "firefox", 2, 0),
+            win("0x2", "Firefox - Mail", "firefox", 3, 1),
+        ];
+        let err = select_window(
+            &ambiguous,
+            &WindowTarget::Window("Firefox".into()),
+            "1",
+        )
+        .unwrap_err();
+        assert!(err.contains("several windows"), "{err}");
+        assert!(err.contains("Which one"), "{err}");
+    }
+
+    #[test]
+    fn other_workspace_or_workspace_without_a_window_asks_which_one() {
+        let list = vec![win("0x1", "Current", "app", 1, 0)];
+        let err = select_window(&list, &WindowTarget::OtherWorkspace, "1").unwrap_err();
+        assert!(err.contains("no window on another workspace"), "{err}");
+        assert!(err.contains("Which window"), "{err}");
+
+        let err = select_window(
+            &list,
+            &WindowTarget::Workspace("9".to_string()),
+            "1",
+        )
+        .unwrap_err();
+        assert!(err.contains("no window on workspace 9"), "{err}");
+        assert!(err.contains("Which window"), "{err}");
+    }
+
+    #[test]
+    fn several_windows_on_other_workspace_ask_which_one_instead_of_guessing() {
+        let list = vec![
+            win("0x1", "Current", "app", 1, 0),
+            win("0x2", "Probe", "Tk", 3, 1),
+            win("0x3", "Editor", "code", 4, 2),
+        ];
+        let err = select_window(&list, &WindowTarget::OtherWorkspace, "1").unwrap_err();
+        assert!(err.contains("several windows on another workspace"), "{err}");
+        assert!(err.contains("Probe"), "{err}");
+        assert!(err.contains("Editor"), "{err}");
+        assert!(err.contains("Which window"), "{err}");
     }
 }

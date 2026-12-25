@@ -5,16 +5,25 @@
 //! run now, must it ask first, or is it refused ([`check`]); and what does a
 //! matched on-screen label mean for safety ([`label_verdict`]).
 
+use crate::desktop::WindowTarget;
+
 /// A fixed amount of wheel notches per scroll command.
 pub const SCROLL_TICKS: i32 = 5;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
-    /// Positive ticks scroll up, negative scroll down.
-    Scroll { ticks: i32 },
+    /// Positive ticks scroll down, negative scroll up.
+    Scroll { ticks: i32, target: WindowTarget },
+    /// Scroll the target window all the way to its top edge.
+    ScrollTop { target: WindowTarget },
+    /// Scroll the target window all the way to its bottom edge.
+    ScrollBottom { target: WindowTarget },
     Open { app: String },
-    Click { text: String },
-    Find { text: String },
+    /// `text` is the control label to find. Empty text means click the named
+    /// window itself (its safe uncovered centre).
+    Click { text: String, target: WindowTarget },
+    Find { text: String, target: WindowTarget },
+    Type { text: String, target: WindowTarget },
     Stop,
 }
 
@@ -31,6 +40,7 @@ pub enum Verdict {
 /// Parse one line of typed text. Anything that is not one of the supported
 /// commands returns `None`, so the normal model path handles it.
 pub fn route(input: &str) -> Option<Command> {
+    let input = input.trim().trim_end_matches(['.', '?', '!']);
     let words: Vec<&str> = input.split_whitespace().collect();
     let first = words.first()?.to_ascii_lowercase();
     let rest = words[1..].join(" ");
@@ -43,24 +53,141 @@ pub fn route(input: &str) -> Option<Command> {
                 None
             }
         }
-        "scroll" => match rest.to_ascii_lowercase().as_str() {
-            "up" => Some(Command::Scroll { ticks: SCROLL_TICKS }),
-            "down" => Some(Command::Scroll { ticks: -SCROLL_TICKS }),
-            _ => None,
-        },
+        "scroll" if !rest.is_empty() => {
+            let (body, target) = extract_target(&rest);
+            let lower = body.to_ascii_lowercase();
+            let trimmed = lower.trim();
+            let direction = if let Some(rest) = trimmed.strip_prefix("the window") {
+                rest.trim()
+            } else if let Some(rest) = trimmed.strip_prefix("window") {
+                rest.trim()
+            } else {
+                trimmed
+            };
+            // Accept the short spoken and typed forms of top and bottom.
+            let direction = direction
+                .strip_prefix("to the ")
+                .or_else(|| direction.strip_prefix("to "))
+                .unwrap_or(direction)
+                .trim();
+            match direction {
+                "up" => Some(Command::Scroll { ticks: -SCROLL_TICKS, target }),
+                "down" | "" => Some(Command::Scroll { ticks: SCROLL_TICKS, target }),
+                "top" | "the top" => Some(Command::ScrollTop { target }),
+                "bottom" | "the bottom" => Some(Command::ScrollBottom { target }),
+                _ => None,
+            }
+        }
         "open" if !rest.is_empty() => Some(Command::Open { app: rest }),
-        "click" if !rest.is_empty() => Some(Command::Click { text: rest }),
-        "find" if !rest.is_empty() => Some(Command::Find { text: rest }),
+        "click" if !rest.is_empty() => {
+            let (body, target) = extract_target(&rest);
+            Some(Command::Click { text: clean_label(&body), target })
+        }
+        "find" if !rest.is_empty() => {
+            let (body, target) = extract_target(&rest);
+            Some(Command::Find { text: clean_label(&body), target })
+        }
+        "type" if !rest.is_empty() => {
+            let (body, target) = extract_target(&rest);
+            Some(Command::Type { text: body.trim().to_string(), target })
+        }
         _ => None,
     }
+}
+
+/// Splits a trailing target phrase from the action's own words:
+///
+/// - `the button on the other desktop` -> (`the button`, OtherWorkspace)
+/// - `the button on workspace 3` -> (`the button`, Workspace("3"))
+/// - `the button in the Firefox window` -> (`the button`, Window("Firefox"))
+/// - `window Firefox` / `Firefox window` -> (``, Window("Firefox"))
+fn extract_target(rest: &str) -> (String, WindowTarget) {
+    let body = rest.trim();
+    let lower = body.to_ascii_lowercase();
+    for marker in [
+        " on the other desktop",
+        " on another desktop",
+        " on the other workspace",
+        " on another workspace",
+        " on the other screen",
+    ] {
+        if lower.ends_with(marker) {
+            let head = &body[..body.len() - marker.len()];
+            return (head.trim().to_string(), WindowTarget::OtherWorkspace);
+        }
+    }
+    let marker = " on workspace ";
+    if let Some(pos) = lower.rfind(marker) {
+        let tail = body[pos + marker.len()..].trim();
+        if !tail.is_empty() && !tail.chars().any(char::is_whitespace) {
+            return (
+                body[..pos].trim().to_string(),
+                WindowTarget::Workspace(tail.to_ascii_lowercase()),
+            );
+        }
+    }
+    if let Some(pos) = lower.rfind(" in ") {
+        let tail = body[pos + 4..].trim();
+        let name = strip_article(&strip_window_word(tail));
+        if !name.is_empty() {
+            return (body[..pos].trim().to_string(), WindowTarget::Window(name.to_string()));
+        }
+    }
+    if lower.ends_with(" window") {
+        let name = strip_article(&strip_window_word(body));
+        if !name.is_empty() {
+            return (String::new(), WindowTarget::Window(name.to_string()));
+        }
+    }
+    if let Some(tail) = lower.strip_prefix("window ") {
+        let original_tail = &body[body.len() - tail.len()..];
+        let name = strip_article(original_tail.trim());
+        if !name.is_empty() {
+            return (String::new(), WindowTarget::Window(name.to_string()));
+        }
+    }
+    (body.to_string(), WindowTarget::Active)
+}
+
+fn strip_article(text: &str) -> String {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["the ", "a ", "an "] {
+        if lower.starts_with(prefix) {
+            let rest = trimmed[prefix.len()..].trim();
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn strip_window_word(text: &str) -> String {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(" window") {
+        trimmed[..trimmed.len() - " window".len()].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn clean_label(body: &str) -> String {
+    strip_article(body.trim())
 }
 
 /// The safety verdict for a whole command, checked before any desktop work.
 pub fn check(command: &Command) -> Verdict {
     match command {
-        Command::Scroll { .. } | Command::Open { .. } | Command::Stop => Verdict::Safe,
-        Command::Click { text } => label_verdict(text),
-        Command::Find { text } => match label_verdict(text) {
+        Command::Scroll { .. }
+        | Command::ScrollTop { .. }
+        | Command::ScrollBottom { .. }
+        | Command::Open { .. }
+        | Command::Type { .. }
+        | Command::Stop => Verdict::Safe,
+        Command::Click { text, .. } => label_verdict(text),
+        Command::Find { text, .. } => match label_verdict(text) {
             Verdict::Forbidden(reason) => Verdict::Forbidden(reason),
             _ => Verdict::Safe,
         },
@@ -180,8 +307,14 @@ mod tests {
 
     #[test]
     fn parses_scroll_commands_with_a_fixed_amount() {
-        assert_eq!(route("scroll up"), Some(Command::Scroll { ticks: SCROLL_TICKS }));
-        assert_eq!(route("  Scroll   DOWN "), Some(Command::Scroll { ticks: -SCROLL_TICKS }));
+        assert_eq!(
+            route("scroll up"),
+            Some(Command::Scroll { ticks: -SCROLL_TICKS, target: WindowTarget::Active })
+        );
+        assert_eq!(
+            route("  Scroll   DOWN "),
+            Some(Command::Scroll { ticks: SCROLL_TICKS, target: WindowTarget::Active })
+        );
         assert_eq!(SCROLL_TICKS, 5);
     }
 
@@ -189,11 +322,96 @@ mod tests {
     fn parses_open_click_find_and_stop() {
         assert_eq!(route("open calculator"), Some(Command::Open { app: "calculator".into() }));
         assert_eq!(route("open Text Editor"), Some(Command::Open { app: "Text Editor".into() }));
-        assert_eq!(route("click Save"), Some(Command::Click { text: "Save".into() }));
-        assert_eq!(route("find Send message"), Some(Command::Find { text: "Send message".into() }));
+        assert_eq!(
+            route("click Save"),
+            Some(Command::Click { text: "Save".into(), target: WindowTarget::Active })
+        );
+        assert_eq!(
+            route("find Send message"),
+            Some(Command::Find { text: "Send message".into(), target: WindowTarget::Active })
+        );
         assert_eq!(route("stop"), Some(Command::Stop));
         assert_eq!(route("STOP NOW"), Some(Command::Stop));
         assert_eq!(route("cancel"), Some(Command::Stop));
+    }
+
+    #[test]
+    fn parses_off_desktop_and_window_targets() {
+        assert_eq!(
+            route("click the button on the other desktop"),
+            Some(Command::Click {
+                text: "button".into(),
+                target: WindowTarget::OtherWorkspace,
+            })
+        );
+        assert_eq!(
+            route("click Save on workspace 3"),
+            Some(Command::Click {
+                text: "Save".into(),
+                target: WindowTarget::Workspace("3".into()),
+            })
+        );
+        assert_eq!(
+            route("click the button in the Firefox window"),
+            Some(Command::Click {
+                text: "button".into(),
+                target: WindowTarget::Window("Firefox".into()),
+            })
+        );
+        assert_eq!(
+            route("click window Firefox"),
+            Some(Command::Click {
+                text: String::new(),
+                target: WindowTarget::Window("Firefox".into()),
+            })
+        );
+        assert_eq!(
+            route("click Firefox window"),
+            Some(Command::Click {
+                text: String::new(),
+                target: WindowTarget::Window("Firefox".into()),
+            })
+        );
+        assert_eq!(
+            route("scroll the window on workspace 3"),
+            Some(Command::Scroll {
+                ticks: SCROLL_TICKS,
+                target: WindowTarget::Workspace("3".into()),
+            })
+        );
+        assert_eq!(
+            route("scroll up on the other desktop"),
+            Some(Command::Scroll {
+                ticks: -SCROLL_TICKS,
+                target: WindowTarget::OtherWorkspace,
+            })
+        );
+        assert_eq!(
+            route("click the button on the other desktop."),
+            Some(Command::Click {
+                text: "button".into(),
+                target: WindowTarget::OtherWorkspace,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_scroll_top_bottom_type_and_safety() {
+        assert_eq!(route("scroll to the top"), Some(Command::ScrollTop { target: WindowTarget::Active }));
+        assert_eq!(route("scroll to top"), Some(Command::ScrollTop { target: WindowTarget::Active }));
+        assert_eq!(route("scroll the window to the top"), Some(Command::ScrollTop { target: WindowTarget::Active }));
+        assert_eq!(route("scroll to the bottom"), Some(Command::ScrollBottom { target: WindowTarget::Active }));
+        assert_eq!(route("scroll down on workspace 3"), Some(Command::Scroll { ticks: SCROLL_TICKS, target: WindowTarget::Workspace("3".into()) }));
+        assert_eq!(
+            route("type hello world"),
+            Some(Command::Type { text: "hello world".into(), target: WindowTarget::Active })
+        );
+        assert_eq!(check(&Command::ScrollTop { target: WindowTarget::Active }), Verdict::Safe);
+        assert_eq!(check(&Command::ScrollBottom { target: WindowTarget::Active }), Verdict::Safe);
+        assert_eq!(
+            check(&Command::Click { text: "Delete".into(), target: WindowTarget::Active }),
+            Verdict::NeedsAllow("delete or clear something".to_string())
+        );
     }
 
     #[test]
@@ -212,9 +430,9 @@ mod tests {
         for label in ["Save", "Settings", "Files", "Home", "Open", "Next", "Zoom in"] {
             assert_eq!(label_verdict(label), Verdict::Safe, "{label}");
         }
-        assert_eq!(check(&Command::Scroll { ticks: 5 }), Verdict::Safe);
+        assert_eq!(check(&Command::Scroll { ticks: 5, target: WindowTarget::Active }), Verdict::Safe);
         assert_eq!(check(&Command::Open { app: "calculator".into() }), Verdict::Safe);
-        assert_eq!(check(&Command::Find { text: "Send".into() }), Verdict::Safe);
+        assert_eq!(check(&Command::Find { text: "Send".into(), target: WindowTarget::Active }), Verdict::Safe);
     }
 
     #[test]
@@ -240,7 +458,7 @@ mod tests {
             ("OK", "confirm or press Return"),
         ];
         for (label, reason) in cases {
-            let verdict = check(&Command::Click { text: label.into() });
+            let verdict = check(&Command::Click { text: label.into(), target: WindowTarget::Active });
             assert_eq!(verdict, Verdict::NeedsAllow(reason.to_string()), "{label}");
             assert_eq!(label_verdict(label), Verdict::NeedsAllow(reason.to_string()), "{label}");
         }
@@ -255,11 +473,11 @@ mod tests {
                 "{label}"
             );
             assert!(
-                matches!(check(&Command::Click { text: label.into() }), Verdict::Forbidden(_)),
+                matches!(check(&Command::Click { text: label.into(), target: WindowTarget::Active }), Verdict::Forbidden(_)),
                 "{label}"
             );
             assert!(
-                matches!(check(&Command::Find { text: label.into() }), Verdict::Forbidden(_)),
+                matches!(check(&Command::Find { text: label.into(), target: WindowTarget::Active }), Verdict::Forbidden(_)),
                 "{label}"
             );
         }

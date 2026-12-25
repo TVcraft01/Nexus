@@ -27,48 +27,68 @@ impl DesktopBackend for Hyprland {
         self
     }
 
-    fn target_window(&self) -> Result<WindowInfo, String> {
+    fn windows(&self) -> Result<Vec<WindowInfo>, String> {
         let me = std::process::id() as i32;
-        let active = active_workspace_name().unwrap_or_default();
-        let mut list: Vec<Win> = clients()
+        Ok(clients()
             .into_iter()
             .filter(|w| {
                 w.pid > 0
                     && w.pid != me
                     && w.size.0 > 0
                     && w.size.1 > 0
-                    && w.workspace == active
+                    && !w.address.is_empty()
             })
-            .collect();
-        list.sort_by_key(|w| w.focus);
-        let win = list
-            .into_iter()
-            .next()
-            .ok_or_else(|| "I found no other open window to act on.".to_string())?;
-        Ok(WindowInfo {
-            title: win.title,
-            app: win.class,
-            at: win.at,
-            size: win.size,
-            workspace: win.workspace,
-        })
+            .map(|w| WindowInfo {
+                address: w.address,
+                title: w.title,
+                app: w.class,
+                at: w.at,
+                size: w.size,
+                workspace: w.workspace,
+                workspace_id: w.workspace_id,
+                focus_history: w.focus,
+            })
+            .collect())
     }
 
-    fn ensure_on_screen(&self, win: &WindowInfo) -> Result<(), String> {
-        let active = active_workspace_name()?;
-        if win.workspace != active {
-            return Err(format!(
-                "'{}' is on another workspace. Show that window first.",
-                win.label()
-            ));
+    fn active_workspace(&self) -> Result<String, String> {
+        active_workspace_name()
+    }
+
+    fn focus_window(&self, win: &WindowInfo) -> Result<(), String> {
+        if win.address.is_empty() {
+            return Err("That window has no compositor address.".to_string());
         }
-        Ok(())
+        let target = format!("address:{}", win.address);
+        let lua = format!(
+            "hl.dsp.focus({{ window = \"{}\" }})",
+            escape_lua(&target)
+        );
+        hypr_dispatch(&["focuswindow", &target], &lua)
     }
 
-    fn covered_by_nexus(&self, x: i32, y: i32) -> bool {
-        own_rect()
-            .map(|(rx, ry, rw, rh)| x >= rx && x < rx + rw && y >= ry && y < ry + rh)
-            .unwrap_or(false)
+    fn focus_workspace(&self, workspace: &str) -> Result<(), String> {
+        if workspace.trim().is_empty() {
+            return Err("No workspace to restore.".to_string());
+        }
+        let lua = format!(
+            "hl.dsp.focus({{ workspace = \"{}\" }})",
+            escape_lua(workspace)
+        );
+        hypr_dispatch(&["workspace", workspace], &lua)
+    }
+
+    fn covered_by_nexus(&self, win: &WindowInfo, x: i32, y: i32) -> bool {
+        let me = std::process::id() as i32;
+        let Some((rx, ry, rw, rh, ws)) = own_rect() else {
+            return false;
+        };
+        // Nexus on another workspace does not cover this target's coordinates.
+        if ws != win.workspace {
+            return false;
+        }
+        let _ = me;
+        x >= rx && x < rx + rw && y >= ry && y < ry + rh
     }
 
     fn capture(&self, win: &WindowInfo, path: &Path) -> Result<(u32, u32), String> {
@@ -205,12 +225,14 @@ impl PointerBackend for Hyprland {
 
 #[derive(Clone, Debug)]
 struct Win {
+    address: String,
     pid: i32,
     class: String,
     title: String,
     at: (i32, i32),
     size: (i32, i32),
     workspace: String,
+    workspace_id: i64,
     focus: i64,
 }
 
@@ -233,7 +255,13 @@ fn clients() -> Vec<Win> {
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0) as i32
             };
+            let ws = item.get("workspace");
             Win {
+                address: item
+                    .get("address")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 pid: item.get("pid").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
                 class: item
                     .get("class")
@@ -247,8 +275,7 @@ fn clients() -> Vec<Win> {
                     .to_string(),
                 at: (num(at, 0), num(at, 1)),
                 size: (num(size, 0), num(size, 1)),
-                workspace: item
-                    .get("workspace")
+                workspace: ws
                     .and_then(|w| {
                         w.get("name")
                             .and_then(|v| v.as_str())
@@ -256,6 +283,7 @@ fn clients() -> Vec<Win> {
                     })
                     .unwrap_or("")
                     .to_string(),
+                workspace_id: ws.and_then(|w| w.get("id")).and_then(|v| v.as_i64()).unwrap_or(-1),
                 focus: item
                     .get("focusHistoryID")
                     .and_then(|v| v.as_i64())
@@ -263,6 +291,53 @@ fn clients() -> Vec<Win> {
             }
         })
         .collect()
+}
+
+/// Hyprland 0.57 replaced the classic dispatcher command language with Lua
+/// (`hl.dsp.*`). Older Hyprland still accepts `workspace`/`focuswindow`.
+/// Try the classic form first, then the Lua form, and report a real error if
+/// both fail.
+fn hypr_dispatch(classic: &[&str], lua: &str) -> Result<(), String> {
+    if !classic.is_empty() {
+        if let Ok(output) = Proc::new("hyprctl").arg("dispatch").args(classic).output() {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let lower = text.to_lowercase();
+            if output.status.success()
+                && !lower.contains("error")
+                && !lower.contains("invalid")
+                && !lower.contains("expected")
+            {
+                return Ok(());
+            }
+        }
+    }
+    let output = Proc::new("hyprctl")
+        .arg("dispatch")
+        .arg(lua)
+        .output()
+        .map_err(|e| format!("No compositor reply ({e})."))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lower = text.to_lowercase();
+    if output.status.success()
+        && !lower.contains("error")
+        && !lower.contains("invalid")
+        && !lower.contains("expected")
+    {
+        return Ok(());
+    }
+    Err(format!("Hyprland did not accept the command: {}", text.trim()))
+}
+
+fn escape_lua(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn active_workspace_name() -> Result<String, String> {
@@ -280,10 +355,10 @@ fn active_workspace_name() -> Result<String, String> {
         .ok_or_else(|| "No compositor reply.".to_string())
 }
 
-fn own_rect() -> Option<(i32, i32, i32, i32)> {
+fn own_rect() -> Option<(i32, i32, i32, i32, String)> {
     let me = std::process::id() as i32;
     clients()
         .into_iter()
         .find(|w| w.pid == me)
-        .map(|w| (w.at.0, w.at.1, w.size.0, w.size.1))
+        .map(|w| (w.at.0, w.at.1, w.size.0, w.size.1, w.workspace))
 }
