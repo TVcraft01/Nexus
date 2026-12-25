@@ -10,6 +10,9 @@ machines, and never asks you to make an account.
 
 Version **1.0.1**.
 
+Notes kept from three earlier attempts, before their repos were deleted, are in
+[docs/archive/old-attempts](docs/archive/old-attempts/).
+
 ## Features
 
 ### On-Device AI
