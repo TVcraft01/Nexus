@@ -103,6 +103,7 @@ import 'core/device_capabilities.dart';
 import 'core/device_memory.dart';
 import 'core/device_permissions.dart';
 import 'core/fast_path.dart';
+import 'core/wake_command.dart';
 import 'core/file_link.dart';
 import 'core/llama_cpp_backend.dart';
 import 'core/llm.dart' show LlmModel;
@@ -156,7 +157,7 @@ import 'core/agent/agent_store.dart';
 import 'core/agent/risk.dart';
 import 'core/agent/rollback.dart';
 import 'core/agent/tool.dart';
-import 'core/device_actions.dart' show ActionResult, DeviceActionBackend;
+import 'core/device_actions.dart' show ActionResult, DeviceActionBackend, gapAnswer;
 import 'core/phone_actions.dart' show PhoneActionBackend;
 import 'core/store.dart' show AgentPolicy, ControlPath;
 import 'core/pair_bridge.dart';
@@ -214,6 +215,7 @@ import 'ui/trackpad_page.dart';
 import 'core/speech.dart';
 import 'core/system_actions.dart';
 import 'mesh/updater.dart';
+import 'mesh/wake_word.dart';
 import 'core/capability.dart';
 
 // The shell's screens, split into part files: one library (so the private
@@ -2125,6 +2127,7 @@ class _NexusBootGround extends StatelessWidget {
 const Key kNexusWelcomeDownload = Key('nexus-welcome-download');
 const Key kNexusWelcomeSkip = Key('nexus-welcome-skip');
 const Key kNexusWelcomeProgress = Key('nexus-welcome-progress');
+const Key kNexusWelcomeProgressLabel = Key('nexus-welcome-progress-label');
 
 /// The first-run screen: one question — which model — answered for the user by
 /// the only fact that predicts it, and answered *with* them rather than behind
@@ -2503,8 +2506,10 @@ class _WelcomeViewState extends State<WelcomeView> {
                       ),
                       const SizedBox(height: 6),
                       Text(
+                        key: kNexusWelcomeProgressLabel,
                         'Downloading ${choice.label} — ${(_progress * 100).round()}% '
-                        'of ${choice.megabytes} MB',
+                        '(${(_progress * choice.megabytes).round()} of '
+                        '${choice.megabytes} MB)',
                         style: NexusType.rowMeta(c),
                       ),
                     ],
@@ -2779,6 +2784,14 @@ class _NexusShellState extends State<NexusShell> {
   /// Where Home lives, for the same reason.
   static const int _homeIndex = 0;
 
+  /// The wake word fired: close any page pushed over the tabs and show Home,
+  /// where the listening state opens.
+  void _showHomeForWake() {
+    if (!mounted) return;
+    Navigator.maybeOf(context)?.popUntil((Route<dynamic> r) => r.isFirst);
+    _select(_homeIndex);
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
@@ -2872,6 +2885,7 @@ class _NexusShellState extends State<NexusShell> {
           wide: hasSidebar,
           cramped: crampedByKeyboard,
           onOpenSettings: () => _select(_settingsIndex),
+          onWake: _showHomeForWake,
           mesh: widget.mesh,
           splitLab: widget.services?.splitLab,
         ),
@@ -4688,7 +4702,7 @@ String _tidyProse(String text) {
 /// No mode ever sends, and only the *gesture* that opened a session can end it:
 /// a tap's session is closed by a tap, a hold's by its release, and a live turn
 /// by its recognizer or by the overlay closing.
-enum _MicMode { continuous, oneShot, live }
+enum _MicMode { continuous, oneShot, live, wake }
 
 /// The menu button that opens the conversation drawer, and the drawer's own
 /// two actions. Keyed because a drawer that cannot be reached is the same as a

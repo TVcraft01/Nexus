@@ -17,6 +17,7 @@ class HomeTab extends StatefulWidget {
     this.wide = false,
     this.cramped = false,
     this.onOpenSettings,
+    this.onWake,
     this.mesh,
     this.splitLab,
   });
@@ -52,6 +53,10 @@ class HomeTab extends StatefulWidget {
   /// lock dialog a small model shows. Null in a widget test that pumps this tab
   /// on its own, and the dialog then offers only the way out.
   final VoidCallback? onOpenSettings;
+
+  /// Called when the wake word fires, so the shell can show Home and close any
+  /// pushed page before the listening state opens here.
+  final VoidCallback? onWake;
 
   /// The mesh this app runs with, so reminders can be stored and shared. Null
   /// in a widget test that pumps this tab on its own.
@@ -297,6 +302,28 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// Why the microphone is not usable, when it is not. Set exactly when the ask
   /// came back refused, and shown wherever the button can carry a sentence.
   String? _micRefusal;
+
+  /// How long the post-wake phrase may take. Four seconds is enough for one
+  /// short desktop command and short enough that an unanswered wake costs
+  /// little battery on a phone nobody is talking to.
+  static const Duration _wakeCommandWindow = Duration(seconds: 4);
+
+  /// How long a silence after speech ends the post-wake phrase early. The
+  /// recognizer's own end-of-speech usually arrives first; this is the guard
+  /// for a recognizer that keeps the microphone open after the words stop.
+  static const Duration _wakeSilenceGap = Duration(milliseconds: 1200);
+
+  /// The interim words heard since the wake fired, kept out of the composer:
+  /// this phrase is a command or a message to send, not a draft to edit.
+  String _wakeHeard = '';
+
+  /// True once the post-wake phrase had a voice in it (a word or a loud
+  /// reading), so a quiet room alone never counts as "speech ended".
+  bool _wakeVoice = false;
+
+  /// Counts the quiet after speech in the post-wake phrase; fires once and
+  /// asks the recognizer for its transcript.
+  Timer? _wakeQuiet;
 
   /// True while the finger is down on the mic button.
   ///
@@ -713,6 +740,217 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // recognizer running behind a backgrounded app as a violation, and this app
     // has no business listening to a room it was not asked about.
     WidgetsBinding.instance.addObserver(this);
+    // The wake word belongs to the app, not to this tab, but Home is the screen
+    // that opens the listening state, so the callbacks live here. The setting
+    // is restored at launch: when it was on last time, the native loop starts
+    // again with no trip to Settings.
+    if (widget.mesh != null && WakeWord.supported) {
+      final WakeWordController wake = WakeWord.ensure();
+      wake.onWake = _onWakeWord;
+      wake.onSilenceTimeout = _onWakeSilence;
+      if (widget.mesh!.store.wakeWord) unawaited(WakeWord.startIfSupported());
+    }
+  }
+
+  /// Whether a wake that arrived just before the app returned to the front is
+  /// still waiting to open the microphone.
+  bool _wakePending = false;
+
+  /// The wake word fired: bring Nexus forward, switch to Home, and open the
+  /// microphone through the same path the mic button uses. The 5-second window
+  /// closes it again if nobody speaks.
+  void _onWakeWord() {
+    if (!mounted) return;
+    widget.onWake?.call();
+    // Only ask Android to raise the app when it is not already in front:
+    // relaunching our own launcher activity while it is resumed makes the
+    // lifecycle flicker inactive, which closes the mic we are about to open.
+    final bool inFront = _inForeground;
+    if (!inFront) {
+      unawaited(WakeWord.ensure().platform.bringToFront());
+    }
+    if (_listening || _liveOpen) return;
+    WakeWord.ensure().beginUtteranceWindow();
+    if (inFront) {
+      unawaited(_startWakeListening());
+    } else {
+      _wakePending = true;
+    }
+  }
+
+  Future<void> _startWakeListening() async {
+    if (!mounted || _listening || _liveOpen) return;
+    if (!_inForeground) {
+      _wakePending = true;
+      return;
+    }
+    if (!_micUsable) {
+      if (_micRefusal != null) _offerMicSettings();
+      return;
+    }
+    if (!await _ensureMicAllowed()) {
+      _offerMicSettings();
+      return;
+    }
+    if (!mounted || _listening || _liveOpen) return;
+    await _listenForWakeCommand();
+  }
+
+  /// After a wake: one short phrase, transcribed on the phone, then either a
+  /// desktop command sent over the signed control path or a normal Nexus chat
+  /// message. Four seconds at most, cut short when speech goes quiet.
+  Future<void> _listenForWakeCommand() async {
+    if (!mounted || _listening || _liveOpen) return;
+    if (!_inForeground) {
+      _wakePending = true;
+      return;
+    }
+    final SpeechInput speech = SpeechInput.current;
+    if (!speech.available) return;
+    _focus.unfocus();
+    final int session = ++_micSessions;
+    _wakeHeard = '';
+    _wakeVoice = false;
+    setState(() {
+      _micSession = session;
+      _micMode = _MicMode.wake;
+    });
+    _logMic('mic:start ${_stamp()} mode=wake');
+    unawaited(speech.setLanguage(VoiceSettings.instance.language));
+    _watchPartials(session);
+    _watchLevel(session);
+    _syncLive();
+    final Timer window = Timer(_wakeCommandWindow, () {
+      _logMic('mic: wake command window closed');
+      // finish keeps the words heard so far; a room with no words yet still
+      // answers null when the recognizer has nothing to hand over.
+      unawaited(speech.finish());
+    });
+    final Timer hardStop = Timer(
+      _wakeCommandWindow + const Duration(seconds: 2),
+      () => unawaited(speech.stop()),
+    );
+    try {
+      String? heard;
+      try {
+        heard = await speech
+            .listen()
+            .timeout(_wakeCommandWindow + const Duration(seconds: 2));
+      } catch (_) {
+        heard = null;
+      }
+      window.cancel();
+      hardStop.cancel();
+      _wakeQuiet?.cancel();
+      _wakeQuiet = null;
+      final String text = heard?.trim() ?? '';
+      final String partial = _wakeHeard.trim();
+      final String finalText = text.isNotEmpty ? text : partial;
+      final bool ended = _endMic(session, finalText.isEmpty ? 'empty' : 'final');
+      if (!ended || !mounted) return;
+      if (finalText.isEmpty) return;
+      _voiceTurn = true;
+      await _handleWakeTranscript(finalText);
+    } finally {
+      window.cancel();
+      hardStop.cancel();
+      if (_micSession == session) _endMic(session, 'error');
+    }
+  }
+
+  /// A loud or quiet reading in the post-wake phrase: words prove there is a
+  /// voice, then the quiet after them ends the phrase early.
+  void _noteWakeSound(double db) {
+    if (!mounted || _micMode != _MicMode.wake) return;
+    if (db >= kSpeechVoiceDb) {
+      _wakeVoice = true;
+      _armWakeQuiet();
+      return;
+    }
+    if (_wakeVoice && db < kSpeechQuietDb) _armWakeQuiet();
+  }
+
+  /// Restarts the pause that asks for the transcript once the room is quiet.
+  void _armWakeQuiet() {
+    _wakeVoice = true;
+    _wakeQuiet?.cancel();
+    final int session = _micSession ?? -1;
+    _wakeQuiet = Timer(_wakeSilenceGap, () {
+      if (!mounted || _micSession != session || _micMode != _MicMode.wake) {
+        return;
+      }
+      _logMic('mic: wake silence, asking for the transcript');
+      unawaited(SpeechInput.current.finish());
+    });
+  }
+
+  /// What the post-wake phrase means: a desktop command goes to the paired PC
+  /// over the signed control path; anything else is sent as a normal Nexus
+  /// chat message. The phone says what it heard and what it is doing.
+  Future<void> _handleWakeTranscript(String text) async {
+    final WakeCommand? command = parseWakeCommand(text);
+    if (command == null) {
+      _say('Heard "$text"');
+      _message.text = text;
+      _send();
+      return;
+    }
+    final PairedDevice? pc = _wakePc();
+    if (pc == null) {
+      _say(
+        'Heard "${command.text}" — no paired PC. Nothing was sent.',
+        error: true,
+      );
+      return;
+    }
+    _say('Heard "${command.text}" — sending to ${pc.name}…');
+    final NexusRequestResult result = await FileTransferService.instance
+        .sendAction(pc, command.text);
+    if (!mounted) return;
+    _say(
+      'Heard "${command.text}" — ${result.message}',
+      error: !result.ok,
+    );
+  }
+
+  /// The paired PC a spoken desktop command may act on, or null when none is
+  /// paired with an address. An online desktop wins over a record of one.
+  PairedDevice? _wakePc() {
+    PairedDevice? fallback;
+    for (final PairedDevice device in PairedDevices.instance.devices) {
+      if (device.isThisDevice || !_wakeIsDesktop(device)) continue;
+      if (device.addresses.isEmpty) continue;
+      if (device.online) return device;
+      fallback ??= device;
+    }
+    return fallback;
+  }
+
+  /// Whether [device] is a desktop, the only peer a spoken desktop command
+  /// can act on. Same rule as the trackpad card: platform first, then the name.
+  bool _wakeIsDesktop(PairedDevice device) {
+    switch (device.platform) {
+      case 'linux':
+      case 'windows':
+      case 'macos':
+        return true;
+      case 'android':
+      case 'ios':
+        return false;
+    }
+    final String words = '${device.name} ${device.detail}'.toLowerCase();
+    return words.contains('desktop') ||
+        words.contains('laptop') ||
+        words.contains('pc') ||
+        words.contains('linux') ||
+        words.contains('windows') ||
+        words.contains('mac');
+  }
+
+  /// The wake window expired with no speech: release the microphone quietly.
+  void _onWakeSilence() {
+    _wakePending = false;
+    if (_listening) _stopListening();
   }
 
   /// The screen left the foreground, or came back to it.
@@ -729,6 +967,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       // that was on another Wi-Fi, has changed. Re-reading the route here is
       // what lets the chip and the one-time banner be true without a poll.
       unawaited(_readBrain());
+      if (_wakePending) {
+        _wakePending = false;
+        if (!_listening && !_liveOpen) unawaited(_startWakeListening());
+      }
       if (!_liveOpen) return;
       // Back from an action's own app (the clock, the music player): the page
       // that was live is still the page, and the conversation continues.
@@ -850,6 +1092,9 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     _liveActionGuard?.cancel();
     _liveActionGuard = null;
     if (_speaking) unawaited(SpeechOutput.current.stop());
+    WakeWord.current
+      ?..onWake = null
+      ..onSilenceTimeout = null;
     _live.dispose();
     _micLevel.dispose();
     WidgetsBinding.instance.removeObserver(this);
@@ -894,18 +1139,15 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// speaker button is a deliberate press and is not gated by this.
   bool get _maySpeak => VoiceSettings.instance.speakReplies;
 
-  /// Puts one of the empty screen's suggestions into the field.
+  /// Sends one of the empty screen's suggestions, like a typed message.
   ///
-  /// Fills the draft rather than sending it: the suggestion is a sentence the
-  /// user can finish or edit ("Turn on the flashlight … in the kitchen" is not
-  /// the same request), and a tap that fired an action immediately would be a
-  /// one-tap way to turn the torch on by accident.
+  /// A chip is a sentence the user picked to send: filling the field and
+  /// waiting for a second tap on Send left them to finish a job they had
+  /// already started.
   void _useSuggestion(String text) {
-    setState(() {
-      _message.text = text;
-      _message.selection = TextSelection.collapsed(offset: text.length);
-    });
-    _focus.requestFocus();
+    _message.text = text;
+    _message.selection = TextSelection.collapsed(offset: text.length);
+    _send();
   }
 
   /// Applies memory tags the user typed, and shows the pill for each change.
@@ -2544,11 +2786,17 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       if (!mounted || _micSession != session) return;
       final String text = heard.trim();
       if (text.isEmpty) return;
+      WakeWord.current?.heardSpeech();
       _logMic('mic:partial $text');
       // Words the recognizer produced are what make the next send a spoken
       // turn. Set here rather than when the microphone opened, so a session
       // that heard nothing cannot speak for the message the user then types.
       if (_micMode != _MicMode.live) _voiceTurn = true;
+      if (_micMode == _MicMode.wake) {
+        _wakeHeard = text;
+        _armWakeQuiet();
+        return;
+      }
       if (_micMode == _MicMode.live) {
         // While the monitor is open under the answer, a transcript is the
         // assistant's own voice coming back: showing it would make the page
@@ -2584,6 +2832,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       if (!mounted || _micSession != session) return;
       _micLevel.value = rmsToLevel(db);
       if (_micMode == _MicMode.live) _noteLiveSound(session, db);
+      if (_micMode == _MicMode.wake) _noteWakeSound(db);
     });
   }
 
@@ -2837,7 +3086,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     });
     _syncLive();
     _pushLive();
-    unawaited(_liveTurn());
+    // The permission dialog made the app inactive a moment before it answered.
+    // A turn started while still inactive would close the page it just opened;
+    // the resumed event starts the turn when the app is back in front.
+    if (_inForeground) unawaited(_liveTurn());
   }
 
   /// One turn of live conversation: listen, and let the recognizer decide when
@@ -2849,10 +3101,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// turn, the close of the overlay) is [_onLiveHeard].
   Future<void> _liveTurn() async {
     if (!_liveOpen || _listening) return;
-    if (!_inForeground) {
-      _closeLive(reason: 'background');
-      return;
-    }
+    // Not in front yet (the permission dialog's inactive moment): wait for the
+    // resumed event, which starts this turn. A page the app really left is
+    // closed by the lifecycle observer itself.
+    if (!_inForeground) return;
     // Every route back to a live microphone passes through here, and the state
     // of the last turn is cleared on the way: the next turn is one the user
     // asked for, it starts with nothing said, and any answer still in flight
@@ -3776,6 +4028,9 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     _liveQuiet?.cancel();
     _liveQuiet = null;
     _liveVoice = false;
+    _wakeQuiet?.cancel();
+    _wakeQuiet = null;
+    _wakeVoice = false;
     if (mounted) _micLevel.value = 0;
     // The X throws the words away in either dictation mode — that is the whole
     // difference between it and the stop square. The guard does the same only for
@@ -3871,7 +4126,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                       ? null
                       : () => _homeScaffold.currentState?.openDrawer(),
                 ),
-              if (!cramped) const _ChatSyncChip(),
+              if (!cramped) _ChatSyncChip(mesh: widget.mesh),
               if (!cramped && _hiveBanner)
                 _PcConnectedBanner(
                   onDismiss: () => setState(() => _hiveBanner = false),
@@ -4648,11 +4903,17 @@ class _HiveChip extends StatelessWidget {
 /// answer to "will this conversation sync?" even weeks after the switch was
 /// set.
 class _ChatSyncChip extends StatelessWidget {
-  const _ChatSyncChip();
+  const _ChatSyncChip({this.mesh});
+
+  /// The running mesh, when there is one. A device paired through the mesh has
+  /// no shell row of its own, so the mesh's list is the other half of "is
+  /// anything paired with this device".
+  final MeshService? mesh;
 
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
+    final MeshService? mesh = this.mesh;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
       child: Align(
@@ -4660,9 +4921,18 @@ class _ChatSyncChip extends StatelessWidget {
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: NexusLayout.content),
           child: ListenableBuilder(
-            listenable: ChatLog.instance,
+            listenable: Listenable.merge(<Listenable>[
+              ChatLog.instance,
+              PairedDevices.instance,
+              if (mesh != null) mesh,
+            ]),
             builder: (BuildContext context, Widget? _) {
               final ChatSession? session = ChatLog.instance.activeSession;
+              final bool hasPairedDevice =
+                  PairedDevices.instance.devices.any(
+                    (PairedDevice d) => !d.isThisDevice,
+                  ) ||
+                  (mesh?.pairedDevices.isNotEmpty ?? false);
               return ValueListenableBuilder<bool>(
                 valueListenable: ChatSyncBridge.enabled,
                 builder: (BuildContext context, bool syncOn, Widget? _) {
@@ -4685,6 +4955,13 @@ class _ChatSyncChip extends StatelessWidget {
                   } else if (!syncOn) {
                     icon = Icons.cloud_off_rounded;
                     label = 'Sync off';
+                    ink = c.textMuted;
+                    bg = c.raised;
+                  } else if (!hasPairedDevice) {
+                    // Nothing is paired, so no other copy exists yet. "Synced"
+                    // would claim a copy the user does not have.
+                    icon = Icons.cloud_queue_rounded;
+                    label = 'Sync on';
                     ink = c.textMuted;
                     bg = c.raised;
                   } else {
@@ -4759,7 +5036,7 @@ class _ChatSyncChip extends StatelessWidget {
 ///
 /// The screen draws three, chosen at random, rather than the same three every
 /// launch — a first screen that never changes stops being a suggestion and
-/// becomes furniture. Tapping one fills the field; it never sends.
+/// becomes furniture. Tapping one sends it, like typing it and tapping Send.
 /// The commands the empty screen may offer, each tied to the registry id it
 /// needs. The id is what makes the list platform-correct: `flashlight` is
 /// Android-only in `capability.dart`, so this one list drops it on a computer
@@ -4831,8 +5108,8 @@ class _Welcome extends StatelessWidget {
     this.suggestions = const <(String, String)>[],
   });
 
-  /// Called with the sentence a chip stands for: the screen puts it in the
-  /// draft, and the user decides whether to send it.
+  /// Called with the sentence a chip stands for: the screen sends it as the
+  /// user's message.
   final ValueChanged<String> onSuggestion;
 
   /// The three (or, in a test that passes the pool, five) sentences to show.

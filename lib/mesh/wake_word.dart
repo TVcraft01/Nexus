@@ -7,7 +7,7 @@ import 'package:open_wake_word/open_wake_word.dart';
 
 import '../core/device_capabilities.dart' show DeviceCapabilities;
 
-/// The wake word ("Hey Jarvis" placeholder; a trained `nexus.onnx` later).
+/// The wake word ("Nexus", trained locally with openWakeWord).
 ///
 /// Fully offline: audio is captured on the phone, scored on the phone by the
 /// openWakeWord ONNX engine, and discarded chunk by chunk. Nothing is
@@ -15,18 +15,16 @@ import '../core/device_capabilities.dart' show DeviceCapabilities;
 /// leaves this controller, as a callback.
 ///
 /// Asset layout: [melAsset], [embAsset], and [keywordAsset] name Flutter
-/// assets declared in pubspec.yaml. Swapping the placeholder for the custom
-/// model is a one-line change: point [keywordAsset] at `nexus.onnx`.
+/// assets declared in pubspec.yaml.
 class WakeWordModels {
   static const melAsset = 'assets/wake/melspectrogram.onnx';
   static const embAsset = 'assets/wake/embedding_model.onnx';
 
-  /// One-line swap path: replace with 'assets/wake/nexus.onnx' when the
-  /// custom model is trained. Everything else stays the same.
-  static const keywordAsset = 'assets/wake/hey_jarvis_v0.1.onnx';
+  /// Trained openWakeWord model for the word "Nexus".
+  static const keywordAsset = 'assets/wake/nexus.onnx';
 
-  /// What the Settings row names while the placeholder is in use.
-  static const keywordSpoken = 'Hey Jarvis';
+  /// What the Settings row names and the logs print.
+  static const keywordSpoken = 'Nexus';
 }
 
 /// The inference engine behind [WakeWordController], extracted so tests can
@@ -153,16 +151,21 @@ class WakeWordController {
       debugPrint('NEXUS wake: engine init failed');
       return false;
     }
-    final loop = await platform.start();
-    if (!loop) {
-      engine.destroy();
-      debugPrint('NEXUS wake: native audio loop refused');
-      return false;
-    }
+    // Listen before starting the native loop: the Kotlin side only opens the
+    // microphone once the EventChannel sink exists, so it refuses a start
+    // that arrives before Dart subscribes.
     _audioSub = platform.audioStream().listen(
       _onAudio,
       onError: (_) {},
     );
+    final loop = await platform.start();
+    if (!loop) {
+      await _audioSub?.cancel();
+      _audioSub = null;
+      engine.destroy();
+      debugPrint('NEXUS wake: native audio loop refused');
+      return false;
+    }
     _running = true;
     debugPrint('NEXUS wake: listening for "${WakeWordModels.keywordSpoken}"');
     return true;

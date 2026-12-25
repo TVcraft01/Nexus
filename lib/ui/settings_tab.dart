@@ -38,6 +38,9 @@ const Key kNexusSendClipboard = Key('nexus-send-clipboard');
 /// change a machine other than this one.
 const Key kNexusServerAgentRow = Key('nexus-server-agent-row');
 
+/// The switch that makes this phone listen for the wake word ("Nexus").
+const Key kNexusWakeWordToggle = Key('nexus-wake-word-toggle');
+
 /// The switch that offers the File manager tab. Off on a fresh install.
 const Key kNexusAdvancedRow = Key('nexus-advanced-row');
 
@@ -495,7 +498,8 @@ class _SettingsTabState extends State<SettingsTab> {
               trailing: const NexusChevron(),
               onTap: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
-                  builder: (routeContext) => const _VoiceSettingsPage(),
+                  builder: (routeContext) =>
+                    _VoiceSettingsPage(mesh: widget.mesh),
                 ),
               ),
             ),
@@ -1438,7 +1442,11 @@ class _IconPicker extends StatelessWidget {
 /// The one pushed page in the shell, so the back gesture has something real to
 /// do: the voice controls the Settings tab points at.
 class _VoiceSettingsPage extends StatefulWidget {
-  const _VoiceSettingsPage();
+  const _VoiceSettingsPage({this.mesh});
+
+  /// The running mesh owns the store where the choice is saved. Null only in
+  /// a widget test that pumps the page with no app services behind it.
+  final MeshService? mesh;
 
   @override
   State<_VoiceSettingsPage> createState() => _VoiceSettingsPageState();
@@ -1446,6 +1454,7 @@ class _VoiceSettingsPage extends StatefulWidget {
 
 class _VoiceSettingsPageState extends State<_VoiceSettingsPage> {
   late final VoiceSettings _voice = VoiceSettings.instance;
+  bool _wakeBusy = false;
 
   @override
   void initState() {
@@ -1468,9 +1477,82 @@ class _VoiceSettingsPageState extends State<_VoiceSettingsPage> {
     super.dispose();
   }
 
+  /// Turns the wake word on or off at once: the stored choice and the listening
+  /// loop move together. Turning it on asks for the microphone first, and a
+  /// refusal leaves the switch off with the reason on screen.
+  Future<void> _setWakeWord(bool on) async {
+    final MeshService? mesh = widget.mesh;
+    if (mesh == null || _wakeBusy || mesh.store.wakeWord == on) return;
+    if (!on) {
+      setState(() => _wakeBusy = true);
+      await WakeWord.current?.stop();
+      if (!mounted) return;
+      setState(() {
+        mesh.store.wakeWord = false;
+        _wakeBusy = false;
+      });
+      await mesh.store.save();
+      return;
+    }
+    setState(() => _wakeBusy = true);
+    final MicrophonePermissionResult permission =
+        await MicrophoneAccess.requestOnce();
+    if (!mounted) return;
+    if (!permission.granted) {
+      setState(() => _wakeBusy = false);
+      final bool permanently = MicrophoneAccess.permanentlyDenied;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              permission.message ??
+                  'Wake word needs the microphone. Allow it and try again.',
+            ),
+            action: permanently
+                ? SnackBarAction(
+                    label: 'Open Settings',
+                    onPressed: () =>
+                        unawaited(DeviceCapabilities.current.openAppSettings()),
+                  )
+                : null,
+          ),
+        );
+      return;
+    }
+    final bool started = await WakeWord.startIfSupported();
+    if (!mounted) return;
+    if (!started) {
+      setState(() => _wakeBusy = false);
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              WakeWord.supported
+                  ? 'Wake word could not start. Try again.'
+                  : gapAnswer(
+                      'listen for the wake word',
+                      'your Android phone',
+                    ),
+            ),
+          ),
+        );
+      return;
+    }
+    setState(() {
+      mesh.store.wakeWord = true;
+      _wakeBusy = false;
+    });
+    await mesh.store.save();
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
+    final MeshService? mesh = widget.mesh;
+    final bool supported = WakeWord.supported;
+    final bool wakeOn = mesh?.store.wakeWord ?? false;
     return Scaffold(
       backgroundColor: c.background,
       appBar: AppBar(title: const Text('Voice & speech')),
@@ -1484,11 +1566,30 @@ class _VoiceSettingsPageState extends State<_VoiceSettingsPage> {
           28 + MediaQuery.paddingOf(context).bottom,
         ),
         children: <Widget>[
-          // No wake-word row at all: the engine needs a foreground service
-          // this build does not run, so the row was a permanently dead switch
-          // — a control that promises an always-on microphone and then does
-          // nothing. "Speak replies" moved to the composer, where it is one tap
-          // from the conversation it changes.
+          // The wake word is a phone-only engine, so the row is drawn only
+          // where it can really listen. The gate is the platform capability,
+          // not an Android version: any Android this build installs on has
+          // the native audio loop behind it.
+          if (mesh != null && supported) ...<Widget>[
+            NexusRow(
+              key: kNexusWakeWordToggle,
+              title: 'Wake word',
+              subtitle: wakeOn
+                  ? 'Wake word is on. Say "Nexus".'
+                  : 'Listen for "Nexus" when Nexus is open. Off until you turn it on.',
+              leading: const NexusIconTile(Icons.hearing_rounded),
+              trailing: Switch.adaptive(
+                value: wakeOn,
+                onChanged: _wakeBusy
+                    ? null
+                    : (bool value) => unawaited(_setWakeWord(value)),
+              ),
+              onTap: _wakeBusy
+                  ? null
+                  : () => unawaited(_setWakeWord(!wakeOn)),
+            ),
+            const SizedBox(height: 8),
+          ],
           const _LanguageRow(),
           Padding(
             padding: const EdgeInsets.fromLTRB(4, 24, 4, 0),

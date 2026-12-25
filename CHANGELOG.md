@@ -5,6 +5,41 @@ it was added during the file-fetch sprint, so the oldest entry below is that
 sprint and earlier work is not listed. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.3.0] — 2026-12-20
+
+### Added
+
+- **The PC split stage now has a Rust core.** `nexus_core/` is a small Rust
+  crate (`nexus-core`) that owns the split wire protocol, HKDF/AES-GCM sealing,
+  the stage state machine, layer plans and the real Llama 3.2 1B layers 8–15
+  and full-model baseline through the existing `libnexus_split.so` helper. On
+  the PC it runs by default behind the same Flutter iroh endpoint and UDP
+  51823, so the phone sees the same protocol and needs no new format. Flutter
+  still owns every screen, pairing, permissions and the shared transport.
+- **Dart fallback stays.** If the Rust binary is missing, fails to start or
+  exits, the PC stage logs it and uses the original Dart stage. Set
+  `NEXUS_SPLIT_ENGINE=dart` to force the old path; `NEXUS_SPLIT_ENGINE=rust`
+  forces Rust and closes the split pipe if the binary is missing. Set
+  `NEXUS_CORE_BIN` to override the binary path. `tool/build_nexus_core.sh`
+  builds it into `build/nexus_core/nexus-core`; Linux CMake bundles it beside the
+  app when cargo is available.
+- **Tests:** 37 Rust unit tests (protocol, crypto, layer split, reference
+  hashes, stage, bridge), plus Dart tests for engine selection, binary lookup,
+  record framing, a real `nexus-core bridge` reference flow, default Rust use,
+  missing-binary fallback and forced Dart. On a Linux test host with the real
+  Llama 3.2 1B model, the Dart phone prefix and Rust PC suffix matched the Rust
+  full-model baseline token for token (8 tokens, same answer; in-memory link,
+  not a phone).
+
+### Notes
+
+- Real phone + PC split run on 1.3.0, the release APK/Linux build, install on
+  TV's devices and the before/after speed on TV's hardware are still pending:
+  the cloud workspace has no Android SDK/`adb`/GTK toolchain or phone link,
+  and PC desktop control was unavailable (screen locked). See
+  `docs/nexus-model-split.md` "Step 3" for the exact commands and the Linux
+  harness numbers.
+
 ## [1.2.0] — 2026-12-18
 
 ### Added

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart'
     show
@@ -10,7 +11,7 @@ import 'package:flutter/foundation.dart'
         debugPrint;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
-    show MethodCall, MethodChannel, SystemChannels;
+    show EventChannel, MethodCall, MethodChannel, SystemChannels;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:nexus/core/advanced_mode.dart';
@@ -52,8 +53,10 @@ import 'package:nexus/core/voice_settings.dart';
 import 'package:nexus/main_ui.dart';
 import 'package:nexus/ui/artifact_page.dart';
 import 'package:nexus/ui/text_file_page.dart';
+import 'package:nexus/mesh/chat_sync_bridge.dart';
 import 'package:nexus/mesh/mesh_service.dart' show MeshService;
 import 'package:nexus/mesh/updater.dart' show UpdateCheck, UpdateInfo;
+import 'package:nexus/mesh/wake_word.dart';
 import 'package:nexus/split/split_lab_service.dart';
 import 'package:nexus/split/split_protocol.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -417,6 +420,60 @@ class _UnavailableSpeechInput extends SpeechInput {
 
 /// The phone's answer to the one microphone ask, counting the asks so a test
 /// can prove there is only ever one.
+/// The wake-word controller with both halves faked: no ONNX engine, no
+/// microphone, and no platform channel.
+class _RecordingWake extends WakeWordController {
+  _RecordingWake()
+      : super(engine: _NoWakeEngine(), platform: _FakeWakePlatform());
+
+  int starts = 0;
+  int stops = 0;
+
+  _FakeWakePlatform get fakePlatform => platform as _FakeWakePlatform;
+
+  @override
+  Future<bool> start() async {
+    starts++;
+    return true;
+  }
+
+  @override
+  Future<void> stop() async {
+    stops++;
+    await super.stop();
+  }
+}
+
+class _FakeWakePlatform extends WakeWordPlatform {
+  _FakeWakePlatform()
+      : super(
+          channel: const MethodChannel('wake_ui_test'),
+          audio: const EventChannel('wake_ui_test_audio'),
+        );
+
+  int fronts = 0;
+
+  @override
+  Future<bool> bringToFront() async {
+    fronts++;
+    return true;
+  }
+}
+
+class _NoWakeEngine implements WakeWordEngine {
+  @override
+  Future<bool> init() async => true;
+
+  @override
+  void processAudio(Int16List chunk) {}
+
+  @override
+  bool get isActivated => false;
+
+  @override
+  void destroy() {}
+}
+
 class _FakeMicAsk {
   _FakeMicAsk.granted() : _granted = true, _message = null;
 
@@ -850,7 +907,7 @@ void main() {
     expect(sendButton(), findsNothing);
   });
 
-  testWidgets('the empty home offers three suggestions that fill the field', (
+  testWidgets('the empty home offers three suggestions that send when tapped', (
     tester,
   ) async {
     await pumpShell(tester);
@@ -864,7 +921,7 @@ void main() {
     // a chip only that platform offers used to go uncounted, so a screen
     // honestly drawing three could count two. The per-platform pools are held
     // by suggestion_platform_test.dart; what this test owns is that the screen
-    // draws three chips and that each one fills the field.
+    // draws three chips and that a tap sends the chip's sentence.
     final Finder chips = find.byWidgetPredicate(
       (Widget w) =>
           w is ActionChip &&
@@ -873,21 +930,83 @@ void main() {
     );
     expect(chips, findsNWidgets(3));
 
-    final List<String> labels = <String>[
-      for (final Widget chip in tester.widgetList(chips))
-        ((chip as ActionChip).label as Text).data!,
-    ];
-    for (final String label in labels) {
-      await tester.tap(find.byKey(ValueKey<String>('nexus-suggestion-$label')));
-      await tester.pumpAndSettle();
-      // Filled, not sent: the suggestion is a draft the user can finish, and
-      // every wish's prompt is the sentence on its chip.
-      expect(
-        tester.widget<TextField>(find.byType(TextField)).controller!.text,
-        label,
-      );
-      expect(ollama.prompts, isEmpty, reason: 'a chip is a draft, not a send');
-    }
+    final String label =
+        ((tester.widgetList(chips).first as ActionChip).label as Text).data!;
+    await tester.tap(find.byKey(ValueKey<String>('nexus-suggestion-$label')));
+    await tester.pumpAndSettle();
+
+    // Sent, not filled: one tap turns the chip into the user's message, the
+    // welcome and its chips go, and the field is empty again.
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      '',
+    );
+    expect(find.byType(ActionChip), findsNothing);
+    expect(find.text(label), findsOneWidget);
+  });
+
+  testWidgets('home does not say Synced when no device is paired', (
+    tester,
+  ) async {
+    ChatSyncBridge.enabled.value = true;
+    addTearDown(() => ChatSyncBridge.enabled.value = true);
+    final PairedDevices alone = PairedDevices(
+      store: MemoryPairedDevicesStore(),
+      seed: const <PairedDevice>[
+        PairedDevice(
+          id: 'this-device',
+          name: 'This Phone',
+          publicKey: '',
+          online: true,
+          isThisDevice: true,
+        ),
+      ],
+    );
+    PairedDevices.override = () => alone;
+    addTearDown(() {
+      PairedDevices.override = null;
+      PairedDevices.debugReset();
+    });
+
+    await pumpShell(tester);
+
+    // Sync is on, but there is no other device to sync with: the pill says so
+    // instead of claiming a copy that does not exist.
+    expect(find.text('Synced'), findsNothing);
+    expect(find.text('Sync on'), findsOneWidget);
+  });
+
+  testWidgets('home says Synced once a device is paired', (tester) async {
+    ChatSyncBridge.enabled.value = true;
+    addTearDown(() => ChatSyncBridge.enabled.value = true);
+    final PairedDevices paired = PairedDevices(
+      store: MemoryPairedDevicesStore(),
+      seed: const <PairedDevice>[
+        PairedDevice(
+          id: 'this-device',
+          name: 'This Phone',
+          publicKey: '',
+          online: true,
+          isThisDevice: true,
+        ),
+        PairedDevice(
+          id: 'pc-1',
+          name: 'My PC',
+          publicKey: 'pc-key',
+          online: true,
+        ),
+      ],
+    );
+    PairedDevices.override = () => paired;
+    addTearDown(() {
+      PairedDevices.override = null;
+      PairedDevices.debugReset();
+    });
+
+    await pumpShell(tester);
+
+    expect(find.text('Synced'), findsOneWidget);
+    expect(find.text('Sync on'), findsNothing);
   });
 
   testWidgets('the composer turns the mic into send, and posts the message', (
@@ -2655,17 +2774,214 @@ void main() {
     await tester.tap(find.text('Voice & speech'));
     await tester.pumpAndSettle();
 
-    // The language and nothing else: the wake-word switch is gone (its engine
-    // needs a foreground service this build does not run) and "Speak replies"
-    // moved to the composer, one tap from the conversation it changes.
+    // The language row is here on every platform, and "Speak replies" moved
+    // to the composer, one tap from the conversation it changes. This shell
+    // has no store behind it, so the wake-word row has its own tests below.
     expect(find.byKey(const Key('nexus-voice-language')), findsOneWidget);
-    expect(find.text('Wake word'), findsNothing);
     expect(find.text('Speak replies'), findsNothing);
 
     await tester.tap(find.byTooltip('Back'));
     await tester.pumpAndSettle();
     expect(find.text('Wake word'), findsNothing);
     expect(tester.widget<IndexedStack>(find.byType(IndexedStack)).index, 3);
+  });
+
+  /// A mesh with a real store on disk (a temp file) for the wake-word rows.
+  ({MeshService mesh, NexusStore store, Directory dir}) wakeMesh() {
+    final Directory dir = Directory.systemTemp.createTempSync('nexus_wake_ui');
+    addTearDown(() {
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    });
+    final NexusStore store = NexusStore(
+      explicitPath: '${dir.path}/store.json',
+    );
+    final MeshService mesh = MeshService(
+      identity: DeviceInfo(
+        id: 'phone-1',
+        name: 'Phone',
+        platform: 'android',
+      ),
+      store: store,
+    );
+    return (mesh: mesh, store: store, dir: dir);
+  }
+
+  Future<void> openWakeVoicePage(
+    WidgetTester tester,
+    MeshService mesh,
+  ) async {
+    tester.view.physicalSize = const Size(1170, 2532);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: NexusTheme.light(),
+        home: Scaffold(
+          body: SettingsTab(
+            darkMode: false,
+            onDarkModeChanged: (_) {},
+            mesh: mesh,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.text('Voice & speech'));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('the wake word switch saves, shows its state and stops at once', (
+    tester,
+  ) async {
+    DeviceCapabilities.override = () => const DeviceCapabilities(
+      platformOverride: TargetPlatform.android,
+      ramBytes: 8 * 1024 * 1024 * 1024,
+    );
+    addTearDown(() => DeviceCapabilities.override = null);
+    MicrophoneAccess.debugReset();
+    final _FakeMicAsk ask = _FakeMicAsk.granted();
+    MicrophoneAccess.debugRequestOverride = ask.call;
+    addTearDown(() => MicrophoneAccess.debugRequestOverride = null);
+    final _RecordingWake wake = _RecordingWake();
+    WakeWord.resetForTest();
+    WakeWord.debugSetCurrent(wake);
+    addTearDown(WakeWord.resetForTest);
+    final ({MeshService mesh, NexusStore store, Directory dir}) built =
+        wakeMesh();
+    await openWakeVoicePage(tester, built.mesh);
+
+    expect(find.text('Wake word'), findsOneWidget);
+    expect(find.text('Wake word is on. Say "Nexus".'), findsNothing);
+
+    await tester.tap(find.byKey(kNexusWakeWordToggle));
+    await tester.pumpAndSettle();
+    expect(built.store.wakeWord, isTrue);
+    expect(ask.asks, 1);
+    expect(wake.starts, 1);
+    expect(find.text('Wake word is on. Say "Nexus".'), findsOneWidget);
+
+    await tester.tap(find.byKey(kNexusWakeWordToggle));
+    await tester.pumpAndSettle();
+    expect(built.store.wakeWord, isFalse);
+    expect(wake.stops, 1);
+    expect(find.text('Wake word is on. Say "Nexus".'), findsNothing);
+  });
+
+  testWidgets('a refused microphone leaves the wake word off and says why', (
+    tester,
+  ) async {
+    DeviceCapabilities.override = () => const DeviceCapabilities(
+      platformOverride: TargetPlatform.android,
+      ramBytes: 8 * 1024 * 1024 * 1024,
+    );
+    addTearDown(() => DeviceCapabilities.override = null);
+    MicrophoneAccess.debugReset();
+    final _FakeMicAsk ask = _FakeMicAsk.refused(
+      'Microphone permission needed — allow it to use the wake word.',
+    );
+    MicrophoneAccess.debugRequestOverride = ask.call;
+    addTearDown(() => MicrophoneAccess.debugRequestOverride = null);
+    final _RecordingWake wake = _RecordingWake();
+    WakeWord.resetForTest();
+    WakeWord.debugSetCurrent(wake);
+    addTearDown(WakeWord.resetForTest);
+    final ({MeshService mesh, NexusStore store, Directory dir}) built =
+        wakeMesh();
+    await openWakeVoicePage(tester, built.mesh);
+
+    await tester.tap(find.byKey(kNexusWakeWordToggle));
+    await tester.pumpAndSettle();
+    expect(ask.asks, 1);
+    expect(wake.starts, 0);
+    expect(built.store.wakeWord, isFalse);
+    expect(
+      find.text('Microphone permission needed — allow it to use the wake word.'),
+      findsOneWidget,
+    );
+    expect(find.text('Wake word is on. Say "Nexus".'), findsNothing);
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('Home restarts the wake word when it is on, and a wake opens listening', (
+    tester,
+  ) async {
+    DeviceCapabilities.override = () => const DeviceCapabilities(
+      platformOverride: TargetPlatform.android,
+      ramBytes: 8 * 1024 * 1024 * 1024,
+    );
+    addTearDown(() => DeviceCapabilities.override = null);
+    MicrophoneAccess.debugReset();
+    final _FakeMicAsk ask = _FakeMicAsk.granted();
+    MicrophoneAccess.debugRequestOverride = ask.call;
+    addTearDown(() => MicrophoneAccess.debugRequestOverride = null);
+    final _FakeSpeechInput mic = _FakeSpeechInput();
+    SpeechInput.override = () => mic;
+    addTearDown(() => SpeechInput.override = null);
+    final _RecordingWake wake = _RecordingWake();
+    WakeWord.resetForTest();
+    WakeWord.debugSetCurrent(wake);
+    addTearDown(WakeWord.resetForTest);
+    final ({MeshService mesh, NexusStore store, Directory dir}) built =
+        wakeMesh();
+    built.store.wakeWord = true;
+    int woke = 0;
+
+    tester.view.physicalSize = const Size(1170, 2532);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: NexusTheme.light(),
+        home: Scaffold(
+          body: HomeTab(
+            mesh: built.mesh,
+            onWake: () => woke++,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(wake.starts, 1);
+    wake.fireWakeForTest();
+    await tester.pump();
+    await tester.pump();
+    expect(woke, 1);
+    // Already in front: no second launch of our own activity, which on the
+    // phone flickers the lifecycle and would close the mic just opened.
+    expect(wake.fakePlatform.fronts, 0);
+    expect(mic.listens, 1);
+    expect(find.byTooltip('Stop listening'), findsOneWidget);
+
+    // No speech in five seconds: the wake window closes the microphone. The
+    // button cross-fades back to the mic, so let that swap finish.
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(mic.stops, greaterThanOrEqualTo(1));
+    expect(find.byTooltip('Stop listening'), findsNothing);
+
+    // Behind another app: the wake does ask to come forward, and the mic opens
+    // when the app resumes.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    wake.fireWakeForTest();
+    await tester.pump();
+    expect(woke, 2);
+    expect(wake.fakePlatform.fronts, 1);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump();
+    expect(mic.listens, 2);
+    expect(find.byTooltip('Stop listening'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pump(const Duration(milliseconds: 300));
   });
 
   testWidgets('a new language is shown as soon as it is chosen', (
@@ -3627,6 +3943,55 @@ void main() {
   /// Android's `onRmsChanged` hands over. [db] of -2 is a silent room and +10 a
   /// raised voice ([rmsToLevel] owns that mapping), so a test can say "the user
   /// is speaking" without inventing numbers.
+
+  testWidgets(
+    'live conversation opens with the mic on after the permission answer',
+    (tester) async {
+      // The system dialog takes focus (inactive) and answers just before the
+      // app is resumed. The page must open on that first tap and listen at
+      // once, without a second tap.
+      final Completer<MicrophonePermissionResult> ask =
+          Completer<MicrophonePermissionResult>();
+      MicrophoneAccess.debugRequestOverride = () => ask.future;
+      addTearDown(() {
+        MicrophoneAccess.debugRequestOverride = null;
+        if (tester.binding.lifecycleState != AppLifecycleState.resumed) {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+        }
+      });
+      final mic = _FakeSpeechInput();
+      SpeechInput.override = () => mic;
+      addTearDown(() => SpeechInput.override = null);
+      await pumpShell(tester);
+
+      await tester.tap(liveButton());
+      await tester.pump();
+
+      // The dialog is up: the app is inactive while the user reads it.
+      tester.binding.handleAppLifecycleStateChanged(
+        AppLifecycleState.inactive,
+      );
+      await tester.pump();
+      // The user allows it; Android answers the permission before onResume.
+      ask.complete(const MicrophonePermissionResult(granted: true));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 320));
+
+      // The page is up, waiting for the app to come back in front.
+      expect(liveOverlay, findsOneWidget);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // First tap, one page, microphone on: the recognizer is listening now.
+      expect(liveOverlay, findsOneWidget);
+      expect(mic.listens, 1);
+      expect(liveText(tester), 'Listening…');
+    },
+  );
 
   testWidgets('dictation turns the composer into the listening layout', (
     tester,

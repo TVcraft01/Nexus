@@ -9,6 +9,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert' show jsonDecode, utf8;
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -21,6 +22,7 @@ import '../mesh/iroh_link.dart';
 import '../mesh/mesh_service.dart';
 import 'llama_split_engine.dart';
 import 'reference_model.dart';
+import 'rust_core_bridge.dart';
 import 'split_coordinator.dart';
 import 'split_messenger.dart';
 import 'split_metrics.dart';
@@ -392,6 +394,8 @@ class SplitLabService extends ChangeNotifier {
     this.freeMemoryOverride,
     this.realPrefixFactory,
     this.realSuffixFactory,
+    this.enginePreference,
+    this.rustCoreBinaryOverride,
   }) {
     if (enabled) _install();
   }
@@ -406,9 +410,42 @@ class SplitLabService extends ChangeNotifier {
   final SplitPrefixCompute Function()? realPrefixFactory;
   final SplitSuffixCompute Function()? realSuffixFactory;
 
+  /// Engine override for the PC stage. Null reads `NEXUS_SPLIT_ENGINE`.
+  final SplitEnginePreference? enginePreference;
+  final String? rustCoreBinaryOverride;
+
   final SplitMetrics metrics = SplitMetrics();
   final SplitMetrics realMetrics = SplitMetrics();
   final List<SplitStage> _stages = <SplitStage>[];
+
+  // Rust core bridge on the PC. The core owns the split protocol and the PC
+  // layers; Dart keeps pairing, permissions, iroh (UDP 51823) and the screen.
+  RustCoreBridge? _rustBridge;
+  Future<RustCoreBridge?>? _rustBridgeStarting;
+  bool _rustUnavailable = false;
+  bool _loggedDartStage = false;
+  StreamSubscription<RustCoreEvent>? _rustEventsSub;
+  int _nextRustConnection = 1;
+  final Map<int, IrohPipe> _rustPipes = <int, IrohPipe>{};
+  final Map<int, StreamSubscription<List<int>>> _rustSubs =
+      <int, StreamSubscription<List<int>>>{};
+  final Map<int, Map<String, bool>> _rustPermissions =
+      <int, Map<String, bool>>{};
+  final Set<int> _rustClosing = <int>{};
+
+  SplitEnginePreference get _enginePreference =>
+      enginePreference ?? splitEnginePreferenceFromEnvironment();
+
+  bool get _desktopHost =>
+      Platform.isLinux || Platform.isWindows || Platform.isMacOS;
+
+  bool get _hasModelTestSeams =>
+      realSuffixFactory != null || realPrefixFactory != null;
+
+  bool get _rustCoreWanted =>
+      _desktopHost &&
+      !_hasModelTestSeams &&
+      _enginePreference != SplitEnginePreference.dart;
 
   SplitRunResult? lastResult;
   SplitGateDecision? lastGate;
@@ -462,11 +499,12 @@ class SplitLabService extends ChangeNotifier {
 
   /// Serves one inbound connection as the stage for the paired peer whose key
   /// opens its first frame. Unpaired or plaintext frames close the pipe.
+  ///
+  /// On a desktop PC the Rust core serves the connection by default; if the
+  /// binary is missing or cannot start, the original Dart stage takes over.
   Future<void> _serveInbound(IrohPipe pipe) async {
-    final ReferenceModel model;
     final List<_KeyCandidate> candidates = <_KeyCandidate>[];
     try {
-      model = await ReferenceModel.load();
       for (final PairedDevice peer in mesh.pairedDevices) {
         if (peer.pairingSecret.isEmpty) continue;
         candidates.add(
@@ -485,6 +523,40 @@ class SplitLabService extends ChangeNotifier {
       return;
     }
     if (candidates.isEmpty) {
+      await pipe.close();
+      return;
+    }
+    if (_rustCoreWanted) {
+      final RustCoreBridge? bridge = await _ensureRustBridge();
+      if (bridge != null) {
+        if (!enabled || _disposed) {
+          await pipe.close();
+          return;
+        }
+        _serveRustInbound(pipe, candidates, bridge);
+        return;
+      }
+      if (_enginePreference == SplitEnginePreference.rust) {
+        debugPrint(
+          'NEXUS split: Rust core required but unavailable; closing the '
+          'split stage',
+        );
+        await pipe.close();
+        return;
+      }
+    }
+    if (!_loggedDartStage && _desktopHost && !_hasModelTestSeams) {
+      _loggedDartStage = true;
+      debugPrint(
+        _enginePreference == SplitEnginePreference.dart
+            ? 'NEXUS split: PC stage uses Dart (forced by NEXUS_SPLIT_ENGINE=dart)'
+            : 'NEXUS split: PC stage uses Dart fallback',
+      );
+    }
+    final ReferenceModel model;
+    try {
+      model = await ReferenceModel.load();
+    } catch (_) {
       await pipe.close();
       return;
     }
@@ -519,6 +591,159 @@ class SplitLabService extends ChangeNotifier {
       },
     );
     _stages.add(stage);
+  }
+
+  String? _rustBinaryPath() {
+    final String override = (rustCoreBinaryOverride ?? '').trim();
+    if (override.isNotEmpty) {
+      return File(override).existsSync() ? override : null;
+    }
+    return resolveRustCoreBinary();
+  }
+
+  Future<RustCoreBridge?> _ensureRustBridge() async {
+    final RustCoreBridge? existing = _rustBridge;
+    if (existing != null) return existing;
+    if (_rustUnavailable) return null;
+    final Future<RustCoreBridge?>? starting = _rustBridgeStarting;
+    if (starting != null) return starting;
+    final Future<RustCoreBridge?> future = _startRustBridge();
+    _rustBridgeStarting = future;
+    try {
+      return await future;
+    } finally {
+      _rustBridgeStarting = null;
+    }
+  }
+
+  Future<RustCoreBridge?> _startRustBridge() async {
+    final String? binary = _rustBinaryPath();
+    if (binary == null) {
+      _rustUnavailable = true;
+      debugPrint('NEXUS split: Rust core binary missing; using Dart stage');
+      return null;
+    }
+    try {
+      final String? modelPath = await _realModelPath();
+      final RustCoreBridge bridge = await RustCoreBridge.start(
+        binary: binary,
+        init: RustCoreInit(
+          modelPath: modelPath,
+          threads: realSplitThreads(),
+        ),
+      );
+      _rustEventsSub = bridge.events.listen(
+        _onRustCoreEvent,
+        onDone: _onRustCoreClosed,
+        onError: (Object _) => _onRustCoreClosed(),
+      );
+      _rustBridge = bridge;
+      debugPrint('NEXUS split: PC stage uses Rust core');
+      return bridge;
+    } catch (error) {
+      _rustUnavailable = true;
+      debugPrint(
+        'NEXUS split: Rust core did not start (${error.runtimeType}); '
+        'using Dart stage',
+      );
+      return null;
+    }
+  }
+
+  bool _canServePeer(String peerId) =>
+      enabled &&
+      !_disposed &&
+      mesh.hasPermission(peerId, NexusPermission.runSplitModels);
+
+  void _serveRustInbound(
+    IrohPipe pipe,
+    List<_KeyCandidate> candidates,
+    RustCoreBridge bridge,
+  ) {
+    final int connId = _nextRustConnection++;
+    final Map<String, bool> allowed = <String, bool>{};
+    final List<RustCoreCandidate> rustCandidates = <RustCoreCandidate>[];
+    for (final _KeyCandidate candidate in candidates) {
+      final bool can = _canServePeer(candidate.peerId);
+      allowed[candidate.peerId] = can;
+      rustCandidates.add(
+        RustCoreCandidate(
+          peerId: candidate.peerId,
+          key: candidate.key,
+          allowed: can,
+        ),
+      );
+    }
+    _rustPipes[connId] = pipe;
+    _rustPermissions[connId] = allowed;
+    bridge.sendOpen(connId, rustCandidates);
+    _rustSubs[connId] = pipe.incoming.listen(
+      (List<int> chunk) {
+        final RustCoreBridge? current = _rustBridge;
+        if (current == null || _rustClosing.contains(connId)) return;
+        _syncRustPermissions(connId, current, allowed);
+        current.sendData(connId, chunk);
+      },
+      onError: (Object _) => _closeRustConnection(connId),
+      onDone: () => _closeRustConnection(connId),
+      cancelOnError: false,
+    );
+  }
+
+  void _syncRustPermissions(
+    int connId,
+    RustCoreBridge bridge,
+    Map<String, bool> allowed,
+  ) {
+    for (final String peerId in allowed.keys.toList()) {
+      final bool now = _canServePeer(peerId);
+      if (allowed[peerId] != now) {
+        allowed[peerId] = now;
+        bridge.sendPermission(connId, peerId, now);
+      }
+    }
+  }
+
+  void _onRustCoreEvent(RustCoreEvent event) {
+    final IrohPipe? pipe = _rustPipes[event.connectionId];
+    if (pipe == null) return;
+    if (event.closed) {
+      _closeRustConnection(event.connectionId, notifyBridge: false);
+      return;
+    }
+    final Uint8List? data = event.data;
+    if (data == null || data.isEmpty) return;
+    unawaited(
+      pipe.write(data).catchError((Object _) {
+        _closeRustConnection(event.connectionId);
+      }),
+    );
+  }
+
+  void _onRustCoreClosed() {
+    if (_disposed) return;
+    final bool wasRunning = _rustBridge != null;
+    _rustBridge = null;
+    _rustUnavailable = true;
+    _rustEventsSub = null;
+    for (final int connId in _rustPipes.keys.toList()) {
+      _closeRustConnection(connId, notifyBridge: false);
+    }
+    if (wasRunning) {
+      debugPrint(
+        'NEXUS split: Rust core stopped; new connections use the Dart stage',
+      );
+    }
+  }
+
+  void _closeRustConnection(int connId, {bool notifyBridge = true}) {
+    if (!_rustClosing.add(connId)) return;
+    final StreamSubscription<List<int>>? sub = _rustSubs.remove(connId);
+    final IrohPipe? pipe = _rustPipes.remove(connId);
+    _rustPermissions.remove(connId);
+    if (notifyBridge) _rustBridge?.sendClose(connId);
+    unawaited(sub?.cancel());
+    if (pipe != null) unawaited(pipe.close());
   }
 
   Future<String?> _realModelPath() async {
@@ -981,6 +1206,15 @@ class SplitLabService extends ChangeNotifier {
     final Stopwatch loadWatch = Stopwatch()..start();
     int loadMs = 0;
     try {
+      final RealBaselineResult? rustBaseline = await _runRealBaselineRust(
+        path,
+        prompt,
+      );
+      if (rustBaseline != null) {
+        loadWatch.stop();
+        lastRealBaseline = rustBaseline;
+        return rustBaseline;
+      }
       LlamaSplitWorker? worker = _realFullWorker;
       if (worker == null) {
         worker = await LlamaSplitWorker.spawn();
@@ -1068,6 +1302,70 @@ class SplitLabService extends ChangeNotifier {
       realBusy = false;
       realPhase = '';
       if (!_disposed) notifyListeners();
+    }
+  }
+
+  /// Runs the PC-alone baseline through the Rust core when it is available.
+  /// Returns null so the caller falls back to the Dart worker, never silently
+  /// mixing the two.
+  Future<RealBaselineResult?> _runRealBaselineRust(
+    String path,
+    String prompt,
+  ) async {
+    if (!_rustCoreWanted) return null;
+    final String? binary = _rustBinaryPath();
+    if (binary == null) return null;
+    try {
+      final ProcessResult result = await Process.run(binary, <String>[
+        'baseline',
+        '--model',
+        path,
+        '--prompt',
+        prompt,
+        '--max-tokens',
+        '$kRealMaxTokens',
+        '--context',
+        '$kRealContextSize',
+        '--threads',
+        '${realSplitThreads()}',
+      ], stdoutEncoding: utf8, stderrEncoding: utf8).timeout(
+        const Duration(seconds: 180),
+      );
+      if (result.exitCode != 0) {
+        debugPrint('NEXUS split: Rust baseline failed; using Dart baseline');
+        return null;
+      }
+      final Object? decoded = jsonDecode(result.stdout as String);
+      if (decoded is! Map || decoded['ok'] != true) {
+        debugPrint('NEXUS split: Rust baseline returned no result; using Dart');
+        return null;
+      }
+      List<int> ints(Object? raw) => raw is List
+          ? raw.whereType<num>().map((num n) => n.toInt()).toList()
+          : <int>[];
+      int integer(Object? raw) => raw is num ? raw.toInt() : 0;
+      final RealBaselineResult baseline = RealBaselineResult(
+        tokens: ints(decoded['tokens']),
+        answer: decoded['answer'] is String
+            ? decoded['answer'] as String
+            : '',
+        loadMs: integer(decoded['loadMs']),
+        prefillMs: integer(decoded['prefillMs']),
+        firstTokenMs: integer(decoded['firstTokenMs']),
+        tokenIntervalsMs: ints(decoded['tokenIntervalsMs']),
+        stepRttMs: ints(decoded['stepRttMs']),
+        totalMs: integer(decoded['totalMs']),
+        modelBytes: integer(decoded['modelBytes']),
+        modelKvBytes: integer(decoded['modelKvBytes']),
+      );
+      debugPrint('NEXUS split: PC baseline uses Rust core');
+      return baseline;
+    } catch (error) {
+      debugPrint(
+        'NEXUS split: Rust baseline did not run (${error.runtimeType}); '
+        'using Dart baseline',
+      );
+      return null;
     }
   }
 
@@ -1208,6 +1506,14 @@ class SplitLabService extends ChangeNotifier {
       unawaited(stage.close());
     }
     _stages.clear();
+    for (final int connId in _rustPipes.keys.toList()) {
+      _closeRustConnection(connId, notifyBridge: false);
+    }
+    unawaited(_rustEventsSub?.cancel());
+    _rustEventsSub = null;
+    final RustCoreBridge? bridge = _rustBridge;
+    _rustBridge = null;
+    if (bridge != null) unawaited(bridge.dispose());
     final SplitPrefixCompute? prefix = _realPrefix;
     _realPrefix = null;
     if (prefix != null) unawaited(prefix.dispose());

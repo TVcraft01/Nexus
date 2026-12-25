@@ -31,6 +31,9 @@ fi
 if [ ! -f "$(dirname "$APP")/lib/libnexus_split.so" ] && [ -f "$ROOT/build/split_engine_linux/libnexus_split.so" ]; then
   cp "$ROOT/build/split_engine_linux/libnexus_split.so" "$(dirname "$APP")/lib/libnexus_split.so"
 fi
+if [ ! -x "$(dirname "$APP")/nexus-core" ] && [ -x "$ROOT/build/nexus_core/nexus-core" ]; then
+  cp "$ROOT/build/nexus_core/nexus-core" "$(dirname "$APP")/nexus-core"
+fi
 
 EVIDENCE_DIR="${2:-}"
 if [ -n "$EVIDENCE_DIR" ]; then
