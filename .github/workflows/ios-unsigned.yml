@@ -123,9 +123,10 @@ jobs:
           fi
           ls ios
 
-      # Flutter generates the Podfile with `platform :ios, '15.0'`. CocoaPods
-      # refuses to resolve a pod that needs more than that, so the floor is
-      # lifted here rather than left to fail obscurely at pod install.
+      # The project uses Swift Package Manager (all iOS plugins are Swift
+      # packages, and the Android-only open_wake_word pod is not used). There
+      # is no Podfile now; the deployment target still sets both the Xcode
+      # project and a Podfile if one is ever restored.
       - name: Set the deployment target
         run: |
           target="${TARGET:-15.0}"
