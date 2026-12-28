@@ -69,42 +69,44 @@ jobs:
           channel: stable
           flutter-version: ${{ inputs.flutter_version }}
 
-      # The wake word is Android-only in this build, but its three ONNX models
-      # are declared in pubspec.yaml, and Flutter applies asset declarations to
-      # every platform — there is no per-platform `assets:` block. So the lines
-      # are dropped here, before `pub get`, which keeps both the model files
-      # and the asset-manifest entries that point at them out of the iOS
-      # bundle. The files stay in the repo and Android still builds with them,
-      # because the APK job checks out the same commit and runs this file's
-      # sibling workflow instead.
+      # The wake word and speaker voiceprint models are Android-only in this
+      # build, but their ONNX files are declared in pubspec.yaml, and Flutter
+      # applies asset declarations to every platform — there is no per-platform
+      # `assets:` block. So the lines are dropped here, before `pub get`, which
+      # keeps both the model files and the asset-manifest entries that point at
+      # them out of the iOS bundle. The files stay in the repo and Android
+      # still builds with them, because the APK job checks out the same commit
+      # and runs this file's sibling workflow instead.
       #
       # The ONNX Runtime is not needed on iOS: the local open_wake_word
-      # plugin declares Android only, so CocoaPods does not pull the
+      # plugin declares Android only, so the iOS build does not pull the
       # `onnxruntime-c` pod (its 1.17.1 archive URL now returns 404). Android
       # still gets the plugin and its runtime from the same pubspec
       # dependency; Linux does not build the plugin.
-      - name: Drop the Android-only wake-word models
+      - name: Drop the Android-only ONNX models
         run: |
           python3 - <<'PY'
           import pathlib, re
           path = pathlib.Path("pubspec.yaml")
           before = path.read_text()
-          pattern = re.compile(r"[ \t]*-[ \t]+assets/wake/[^/\s]+\.onnx[ \t]*\n")
-          after, removed = pattern.subn("", before)
-          if removed != 3:
+          wake = re.compile(r"[ \t]*-[ \t]+assets/wake/[^/\s]+\.onnx[ \t]*\n")
+          voice = re.compile(r"[ \t]*-[ \t]+assets/voice/titanet_s_tuned\.onnx[ \t]*\n")
+          after, removed_wake = wake.subn("", before)
+          after, removed_voice = voice.subn("", after)
+          if removed_wake != 3 or removed_voice != 1:
               raise SystemExit(
-                  f"expected 3 wake-word asset lines, removed {removed} — "
-                  "pubspec.yaml changed shape, fix this step rather than "
-                  "shipping the models to iOS"
+                  f"expected 3 wake and 1 voice ONNX asset lines, removed "
+                  f"{removed_wake} and {removed_voice} — pubspec.yaml changed "
+                  "shape, fix this step rather than shipping the models to iOS"
               )
           path.write_text(after)
-          print(f"removed {removed} wake-word asset declarations")
+          print(f"removed {removed_wake} wake and {removed_voice} voice ONNX asset declarations")
           PY
-          if grep -q "assets/wake" pubspec.yaml; then
-            echo "::error::wake-word assets are still declared for this build"
+          if grep -qE "assets/wake|assets/voice/titanet" pubspec.yaml; then
+            echo "::error::Android-only ONNX assets are still declared for this build"
             exit 1
           fi
-          echo "no wake-word assets declared for this build"
+          echo "no Android-only ONNX assets declared for this build"
 
       - name: Get packages
         run: flutter pub get
