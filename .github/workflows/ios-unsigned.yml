@@ -76,9 +76,11 @@ jobs:
       # because the APK job checks out the same commit and runs this file's
       # sibling workflow instead.
       #
-      # The ONNX Runtime itself is *not* removed: it arrives through the
-      # `open_wake_word` pod and the shared `onnxruntime-c` dependency, and
-      # taking it out would mean dropping the dependency for Android too.
+      # The ONNX Runtime is not needed on iOS: the local open_wake_word
+      # plugin declares Android only, so CocoaPods does not pull the
+      # `onnxruntime-c` pod (its 1.17.1 archive URL now returns 404). Android
+      # still gets the plugin and its runtime from the same pubspec
+      # dependency; Linux does not build the plugin.
       - name: Drop the Android-only wake-word models
         run: |
           python3 - <<'PY'

@@ -41,9 +41,9 @@ flutter:
   # Please refer to README.md for a detailed explanation.
   plugin:
     platforms:
+      # Android only: the wake word is disabled on iOS, and the iOS build
+      # must not pull the unavailable onnxruntime-c pod archive.
       android:
-        ffiPlugin: true
-      ios:
         ffiPlugin: true
 
   # To add assets to your plugin package, add an assets section, like this:
