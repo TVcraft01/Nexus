@@ -48,7 +48,9 @@ permissions:
 jobs:
   unsigned-ipa:
     name: Build unsigned IPA
-    runs-on: macos-latest
+    # Intel runner: GitHub-hosted arm64 capacity can leave macos-latest queued
+    # until the runner acquisition times out. The iOS target is 15.0 either way.
+    runs-on: macos-15-intel
     env:
       # `|| '15.0'` is load-bearing, not belt-and-braces. A workflow_dispatch that
       # omits the input, or any other event that fires this file (a push to a
