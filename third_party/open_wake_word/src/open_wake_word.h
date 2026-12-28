@@ -31,8 +31,26 @@ OWW_EXPORT float oww_get_probability();
 // Return the current boolean activation state (threshold triggered).
 OWW_EXPORT bool oww_is_activated();
 
+// Set the probability threshold that triggers a detection.
+OWW_EXPORT void oww_set_threshold(float threshold);
+
 // Clean up and release the engine resources.
 OWW_EXPORT void oww_destroy();
+
+// Speaker embedding model (the Nexus voice check). Loads an ONNX model that
+// maps mono 16 kHz float32 audio [1, samples] (4000..160000 samples) to one
+// embedding vector [1, dim]. Returns 0 on success. Only one model is held at a
+// time; a second init replaces the first.
+OWW_EXPORT int oww_spk_init(const char* model_path);
+
+// Embedding size of the loaded speaker model, or 0 when none is loaded.
+OWW_EXPORT int oww_spk_dim();
+
+// Computes one embedding. Returns 0 on success, non-zero on error.
+OWW_EXPORT int oww_spk_embed(const float* samples, int length, float* out, int out_len);
+
+// Releases the speaker model.
+OWW_EXPORT int oww_spk_release();
 
 #ifdef __cplusplus
 }

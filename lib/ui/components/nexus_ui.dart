@@ -115,8 +115,8 @@ class NexusCupertinoTheme extends StatelessWidget {
     final palette = NexusPalette.of(context);
     return CupertinoTheme(
       data: CupertinoThemeData(
-        // The app ships dark; the light palette is data, not a second build.
-        brightness: Brightness.dark,
+        // Follow the app's brightness so Daylight gets light Cupertino sheets.
+        brightness: Theme.of(context).brightness,
         primaryColor: palette.accent,
         barBackgroundColor: palette.surface.withValues(alpha: 0.82),
         scaffoldBackgroundColor: palette.bg,

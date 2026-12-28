@@ -6,21 +6,28 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path_provider/path_provider.dart'
     show getApplicationDocumentsDirectory;
 
-import '../mesh/mesh_service.dart';
+import 'private_file.dart';
+import 'text_safety.dart';
 import 'watchdog_latch.dart';
 
 /// A temporary but honest record of everything the assistant is asked and
-/// how it answered, appended as JSON lines to shared storage so the raw
-/// questions can be read later — to improve matching and spot bugs without
-/// guessing. Buffered and size-capped so it stays easy on the battery.
+/// how it answered, appended as JSON lines to app-private documents storage
+/// so the raw questions can be read later — to improve matching and spot bugs
+/// without guessing. Buffered and size-capped so it stays easy on the battery.
 class QueryLog {
   QueryLog._();
   static final QueryLog i = QueryLog._();
 
   static const _maxBytes = 512 * 1024;
+  static const String fileName = 'assistant_log.jsonl';
   @visibleForTesting
   static Duration flushDelay = const Duration(seconds: 3);
+
+  /// Test seam: write the log in this folder instead of the platform folder.
+  @visibleForTesting
+  static Directory? directoryOverride;
   File? _file;
+  int _clearGeneration = 0;
   final List<String> _pending = [];
   Timer? _flushTimer;
   // The flush is a filesystem write. A write that never returns used to leave
@@ -31,8 +38,8 @@ class QueryLog {
   Future<File?> _resolve() async {
     final cached = _file;
     if (cached != null) return cached;
-    // Prefer a spot the user's PC file manager can see (all-files access);
-    // fall back to the app's own documents dir when that isn't granted yet.
+    // App-private documents storage only. Never use another folder: the
+    // questions are private and must not outlive an app data wipe.
     for (final dir in await _candidateDirs()) {
       try {
         await dir.create(recursive: true);
@@ -42,7 +49,9 @@ class QueryLog {
         // One rolling page: past the cap we start fresh (the .1 keeps the old).
         if (await f.exists() && await f.length() > _maxBytes) {
           await f.rename('${f.path}.1');
+          makePrivatePath('${f.path}.1');
         }
+        makePrivatePath(f.path);
         return _file = f;
       } catch (_) {
         // Try the next candidate — logging must never break the assistant.
@@ -52,13 +61,15 @@ class QueryLog {
   }
 
   Future<List<Directory>> _candidateDirs() async {
+    // Keep the raw question log in app-private storage only. Shared storage
+    // is readable by other apps with file access and survives app data wipe;
+    // the app's documents folder is excluded from backup and private.
     final out = <Directory>[];
-    try {
-      final shared = await MeshService.androidSharedRoot();
-      if (shared != null && shared.isNotEmpty) {
-        out.add(Directory('$shared/Nexus'));
-      }
-    } catch (_) {}
+    final Directory? forced = directoryOverride;
+    if (forced != null) {
+      out.add(forced);
+      return out;
+    }
     try {
       out.add(await getApplicationDocumentsDirectory());
     } catch (_) {}
@@ -67,15 +78,61 @@ class QueryLog {
 
   /// Records one event. Fire-and-forget by design.
   void write(String kind, Map<String, dynamic> data) {
+    // A URL is a pointer the user opened, not content for a diagnostic log:
+    // strip every URL token before the line reaches disk, including values
+    // inside nested maps/lists (remote action arguments, queries).
+    final Map<String, dynamic> safe =
+        redactUrlsInValue(data) as Map<String, dynamic>;
     _pending.add(
       jsonEncode({
         'ts': DateTime.now().toIso8601String(),
         'kind': kind,
-        ...data,
+        ...safe,
       }),
     );
     _flushTimer ??= Timer(flushDelay, _flush);
     if (_pending.length >= 8) unawaited(_flush());
+  }
+
+  /// Deletes the raw question log, its rotated page and anything still queued.
+  /// Used by Settings → Privacy's Delete everything.
+  Future<void> clear() async {
+    _clearGeneration++;
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    _pending.clear();
+    final List<File> files = <File>[];
+    final File? cached = _file;
+    if (cached != null) {
+      files.add(cached);
+    } else if (directoryOverride != null) {
+      files.add(
+        File(
+          '${directoryOverride!.path}${Platform.pathSeparator}assistant_log.jsonl',
+        ),
+      );
+    } else {
+      try {
+        final Directory dir = await getApplicationDocumentsDirectory().timeout(
+          const Duration(seconds: 1),
+        );
+        files.add(
+          File('${dir.path}${Platform.pathSeparator}assistant_log.jsonl'),
+        );
+      } catch (_) {}
+    }
+    for (final File file in files) {
+      await _deletePair(file);
+    }
+    _file = null;
+  }
+
+  Future<void> _deletePair(File file) async {
+    for (final File target in <File>[file, File('${file.path}.1')]) {
+      try {
+        if (await target.exists()) await target.delete();
+      } catch (_) {}
+    }
   }
 
   /// Cancels pending work so a test can end without dangling timers.
@@ -153,20 +210,62 @@ class QueryLog {
   Future<void> _flush() async {
     _flushTimer?.cancel();
     _flushTimer = null;
-    if (_pending.isEmpty || !_writeLatch.acquire()) return;
+    if (_pending.isEmpty) return;
+    if (!_writeLatch.acquire()) {
+      // Another flush is still in flight; try again shortly instead of
+      // leaving these lines with no timer.
+      _flushTimer ??= Timer(flushDelay, _flush);
+      return;
+    }
+    final int generation = _clearGeneration;
     final batch = List<String>.of(_pending);
     _pending.clear();
+    bool failed = false;
+    File? written;
     try {
       final f = await _resolve();
-      await f?.writeAsString(
-        '${batch.join('\n')}\n',
-        // no fsync per line — battery over durability here
-        mode: FileMode.append,
-      );
+      if (f == null) {
+        failed = true;
+      } else if (generation != _clearGeneration) {
+        // Delete everything ran while the file path was resolving. Drop this
+        // batch instead of recreating the raw log after the wipe.
+        _writeLatch.release();
+        return;
+      } else {
+        await f.writeAsString(
+          '${batch.join('\n')}\n',
+          // no fsync per line — battery over durability here
+          mode: FileMode.append,
+        );
+        makePrivatePath(f.path);
+        written = f;
+      }
     } catch (_) {
-      // Never crash or nag for logging.
+      // Never crash or nag for logging. Keep the batch to retry: a private
+      // file that is briefly unwritable must not silently drop questions.
+      failed = true;
+    }
+    if (failed) {
+      // Bounded so a permanently unwritable file cannot grow memory without
+      // limit. Newest lines win; put the failed batch back at the front.
+      const int maxPending = 256;
+      final List<String> retry = <String>[...batch, ..._pending];
+      _pending
+        ..clear()
+        ..addAll(
+          retry.length > maxPending
+              ? retry.sublist(retry.length - maxPending)
+              : retry,
+        );
+      _file = null;
     }
     _writeLatch.release();
+    if (generation != _clearGeneration) {
+      // A wipe started during the write: remove what the write put back.
+      if (written != null) await _deletePair(written);
+      _file = null;
+      return;
+    }
     if (_pending.isNotEmpty && _flushTimer == null) {
       _flushTimer = Timer(flushDelay, _flush);
     }

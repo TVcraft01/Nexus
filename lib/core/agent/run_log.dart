@@ -24,6 +24,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:path_provider/path_provider.dart';
 
+import '../text_safety.dart' show redactUrlsInText, redactUrlsInValue;
 import 'approval_gate.dart' show GateDecision;
 import 'risk.dart';
 
@@ -42,26 +43,28 @@ final RegExp _opaque = RegExp(r'^[A-Za-z0-9_\-+/=]{24,}$');
 
 /// [args] with anything secret-looking replaced by `[redacted]`.
 Map<String, Object?> redactArgs(Map<String, Object?> args) =>
-    <String, Object?>{
+    redactUrlsInValue(<String, Object?>{
       for (final entry in args.entries)
         entry.key: _secretKey.hasMatch(entry.key)
             ? '[redacted]'
             : redactValue(entry.value),
-    };
+    }) as Map<String, Object?>;
 
 /// One argument value, redacted. Exposed because a nested map is redacted the
 /// same way as the top level.
 Object? redactValue(Object? value) {
   if (value is String) {
-    if (_opaque.hasMatch(value)) return '[redacted]';
-    return value.length > 200 ? '${value.substring(0, 200)}…' : value;
+    final String safe = redactUrlsInText(value);
+    if (_opaque.hasMatch(safe)) return '[redacted]';
+    return safe.length > 200 ? '${safe.substring(0, 200)}…' : safe;
   }
   if (value is Map) {
     return redactArgs(<String, Object?>{
       for (final entry in value.entries) '${entry.key}': entry.value,
     });
   }
-  if (value is List) return <Object?>[for (final item in value) redactValue(item)];
+  if (value is List)
+    return <Object?>[for (final item in value) redactValue(item)];
   return value;
 }
 
@@ -104,14 +107,14 @@ class RunLogEntry {
 
   Map<String, Object?> toJson() => <String, Object?>{
     'at': at.toIso8601String(),
-    'agent': agent,
-    'tool': tool,
+    'agent': redactUrlsInText(agent),
+    'tool': redactUrlsInText(tool),
     'args': redactArgs(args),
     'risk': risk.name,
     'decision': decision.name,
-    'why': why,
-    'outcome': outcome,
-    'error': error,
+    'why': redactUrlsInText(why),
+    'outcome': redactUrlsInText(outcome),
+    'error': redactUrlsInText(error),
   };
 
   factory RunLogEntry.fromJson(Map<String, Object?> json) {
@@ -121,7 +124,9 @@ class RunLogEntry {
     }
 
     return RunLogEntry(
-      at: DateTime.tryParse(text('at')) ?? DateTime.fromMillisecondsSinceEpoch(0),
+      at:
+          DateTime.tryParse(text('at')) ??
+          DateTime.fromMillisecondsSinceEpoch(0),
       agent: text('agent'),
       tool: text('tool'),
       args: json['args'] is Map
@@ -141,8 +146,7 @@ class RunLogEntry {
   /// One line, as `program` output and the tests read it.
   String get line {
     String two(int value) => value.toString().padLeft(2, '0');
-    final String clock =
-        '${two(at.hour)}:${two(at.minute)}:${two(at.second)}';
+    final String clock = '${two(at.hour)}:${two(at.minute)}:${two(at.second)}';
     final String who = agent.isEmpty ? '' : ' $agent';
     // `$this.why` would interpolate `this` and leave a literal ".why" behind;
     // the braces are what make the field itself the thing that is printed.
@@ -183,23 +187,26 @@ class RunLog {
 
   Future<void> load() async {
     final File? file = await _resolve();
-    if (file == null || !await file.exists()) return;
+    if (file == null) return;
+    try {
+      final File stale = File('${file.path}.tmp');
+      if (await stale.exists()) await stale.delete();
+    } catch (_) {}
+    if (!await file.exists()) return;
     try {
       final List<RunLogEntry> read = <RunLogEntry>[];
       for (final line in await file.readAsLines()) {
         if (line.trim().isEmpty) continue;
         final Object? decoded = jsonDecode(line);
         if (decoded is! Map) continue;
-        read.add(
-          RunLogEntry.fromJson(Map<String, Object?>.from(decoded)),
-        );
+        read.add(RunLogEntry.fromJson(Map<String, Object?>.from(decoded)));
       }
       _entries
         ..clear()
         ..addAll(read.reversed);
       _trim();
     } catch (error) {
-      debugPrint('NEXUS agents: could not read ${file.path}: $error');
+      debugPrint('NEXUS agents: could not read (${error.runtimeType})');
     }
   }
 
@@ -208,14 +215,14 @@ class RunLog {
   Future<void> record(RunLogEntry entry) async {
     final RunLogEntry redacted = RunLogEntry(
       at: entry.at,
-      agent: entry.agent,
-      tool: entry.tool,
+      agent: redactUrlsInText(entry.agent),
+      tool: redactUrlsInText(entry.tool),
       args: redactArgs(entry.args),
       risk: entry.risk,
       decision: entry.decision,
-      why: entry.why,
-      outcome: entry.outcome,
-      error: entry.error,
+      why: redactUrlsInText(entry.why),
+      outcome: redactUrlsInText(entry.outcome),
+      error: redactUrlsInText(entry.error),
     );
     _entries.insert(0, redacted);
     final File? file = await _resolve();
@@ -231,7 +238,7 @@ class RunLog {
         flush: true,
       );
     } catch (error) {
-      debugPrint('NEXUS agents: could not append to ${file.path}: $error');
+      debugPrint('NEXUS agents: could not append (${error.runtimeType})');
     }
     if (_entries.length > limit) await _rotate(file);
   }
@@ -246,6 +253,7 @@ class RunLog {
   /// file with the newest [limit] entries, oldest first.
   Future<void> _rotate(File file) async {
     _trim();
+    final File temp = File('${file.path}.tmp');
     try {
       final File archive = File('${file.path}.1');
       if (await file.exists()) {
@@ -255,11 +263,13 @@ class RunLog {
       final String body = <String>[
         for (final entry in _entries.reversed) jsonEncode(entry.toJson()),
       ].join('\n');
-      final File temp = File('${file.path}.tmp');
       await temp.writeAsString('$body\n', flush: true);
       await temp.rename(file.path);
     } catch (error) {
-      debugPrint('NEXUS agents: could not rotate ${file.path}: $error');
+      try {
+        if (await temp.exists()) await temp.delete();
+      } catch (_) {}
+      debugPrint('NEXUS agents: could not rotate (${error.runtimeType})');
     }
   }
 
@@ -272,7 +282,9 @@ class RunLog {
     }
     try {
       final Directory dir = await getApplicationSupportDirectory();
-      return _file = File('${dir.path}${Platform.pathSeparator}agent-runs.jsonl');
+      return _file = File(
+        '${dir.path}${Platform.pathSeparator}agent-runs.jsonl',
+      );
     } catch (_) {
       return null;
     }

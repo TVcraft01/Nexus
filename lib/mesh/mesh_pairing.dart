@@ -1,5 +1,16 @@
 part of 'mesh_service.dart';
 
+/// Reads the peer address without throwing when the socket closed while the
+/// pairing frame was being decoded. A short-lived scanner connection must not
+/// surface as an uncaught exception in the receive loop.
+String? _pairingSocketAddress(Socket socket) {
+  try {
+    return socket.remoteAddress.address;
+  } catch (_) {
+    return null;
+  }
+}
+
 /// Pairing: the code this device shows, the QR handshake, and the two
 /// sides that turn a matched secret into a paired device.
 ///
@@ -24,14 +35,139 @@ mixin _MeshPairing on _MeshBase {
   /// Single-use guard: pids already consumed (accepted, rejected, expired).
   final Set<String> _usedQrPids = {};
 
+  /// Per-source throttling for the phone-side pairing listener: 5 wrong
+  /// pairing frames in 60 s blocks that source for 60 s. The table is capped
+  /// so a flood of fake sources cannot grow it without bound.
+  static const int kPairMaxFailures = 5;
+  static const Duration kPairWindow = Duration(seconds: 60);
+  static const Duration kPairBlock = Duration(seconds: 60);
+  static const int kPairMaxSources = 1024;
+  final Map<String, _PairThrottle> _pairThrottle = <String, _PairThrottle>{};
+
+  @visibleForTesting
+  DateTime Function() debugPairNow = DateTime.now;
+
+  bool _pairSourceAllowed(String ip) {
+    final t = _pairThrottle[ip];
+    if (t == null) return true;
+    final now = debugPairNow();
+    if (t.blockedUntil != null && now.isBefore(t.blockedUntil!)) {
+      return false;
+    }
+    if (t.blockedUntil != null) {
+      // Block expired; start a fresh window.
+      _pairThrottle.remove(ip);
+      return true;
+    }
+    if (now.difference(t.windowStart) > kPairWindow) {
+      _pairThrottle.remove(ip);
+      return true;
+    }
+    return true;
+  }
+
+  void _pairRecordFailure(String ip) {
+    final now = debugPairNow();
+    var t = _pairThrottle[ip];
+    if (t == null) {
+      if (_pairThrottle.length >= kPairMaxSources) {
+        // Table full: refuse new sources instead of evicting a blocked entry
+        // or growing without limit.
+        return;
+      }
+      t = _PairThrottle(now);
+      _pairThrottle[ip] = t;
+    } else if (now.difference(t.windowStart) > kPairWindow) {
+      t.windowStart = now;
+      t.failures = 0;
+      t.blockedUntil = null;
+    }
+    t.failures++;
+    if (t.failures >= kPairMaxFailures) {
+      t.blockedUntil = now.add(kPairBlock);
+      debugPrint('NEXUS mesh: pairing source $ip blocked for 60s');
+    }
+  }
+
+  void _pairRecordSuccess(String ip) {
+    _pairThrottle.remove(ip);
+  }
+
+  /// A full source table refuses a new source until an entry expires; this
+  /// keeps the cap meaningful even without a failure from that source.
+  bool _pairTableFullForNewSource(String ip) =>
+      !_pairThrottle.containsKey(ip) && _pairThrottle.length >= kPairMaxSources;
+
+  @visibleForTesting
+  int debugPairThrottleCount() => _pairThrottle.length;
+
+  @visibleForTesting
+  void debugPairNoteSourceForTest(String ip) {
+    _pairRecordFailure(ip);
+    final t = _pairThrottle[ip];
+    if (t != null && t.blockedUntil == null) {
+      // Undo the failure count so the test can populate the table without
+      // starting with blocked entries; caller manages timing.
+      t.failures = 0;
+    }
+  }
+
+  bool _pairedIdentityKeyConflict(String peerId, String incomingLink) {
+    final PairedDevice? existing = _paired[peerId];
+    final String oldLink = existing?.linkCertFingerprint.trim() ?? '';
+    return oldLink.isNotEmpty && oldLink != incomingLink.trim();
+  }
+
+  static const String _identityKeyConflictMessage =
+      'That device id is already paired with a different device key. '
+      'Remove the old pairing first, then try again.';
+
+  Future<Map<String, String>> _pairingIdentityFields() async {
+    final LinkIdentity link = await LinkIdentity.current();
+    return <String, String>{
+      'linkCert': link.fingerprint,
+      // A phone does not sign PC update manifests; the field lets the same
+      // payload shape work in both directions.
+      'updatePublicKey': '',
+    };
+  }
+
   /// Inbound QR requests awaiting the shower's explicit tap (pid -> request).
   final Map<String, QrInboundRequest> _qrInbound = {};
 
   /// Inbound QR requests, newest last. The pair sheet renders this.
   List<QrInboundRequest> get pendingQrRequests {
-    final now = DateTime.now().millisecondsSinceEpoch;
-    _qrInbound.removeWhere((_, r) => now >= r.expiryMs);
+    final now = debugPairNow().millisecondsSinceEpoch;
+    final List<String> expired = <String>[
+      for (final MapEntry<String, QrInboundRequest> e in _qrInbound.entries)
+        if (now >= e.value.expiryMs) e.key,
+    ];
+    for (final String pid in expired) {
+      _expireQrRequest(pid);
+    }
     return _qrInbound.values.toList();
+  }
+
+  /// Expiry is permanent for a pid: a clock that moves back must not bring a
+  /// dead QR or staged request back to life.
+  void _expireQrRequest(String pid) {
+    _markQrUsed(pid);
+    _qrInbound.remove(pid);
+    _pendingQrAccept.remove(pid);
+    _qrMsgs.remove(pid);
+    _qrKeys.remove(pid);
+    final Socket? socket = _qrSockets.remove(pid);
+    if (socket != null) {
+      try {
+        socket.destroy();
+      } catch (_) {}
+    }
+  }
+
+  void _expireShownQr(QrPairingToken shown) {
+    _markQrUsed(shown.pairingId);
+    _expireQrRequest(shown.pairingId);
+    if (qrShown?.pairingId == shown.pairingId) qrShown = null;
   }
 
   /// A frame we could not decrypt with any paired device's key might be a
@@ -43,11 +179,16 @@ mixin _MeshPairing on _MeshBase {
   /// [_rejectPairing].
   @override
   Future<void> _tryPairingFrame(Socket socket, String enc) async {
+    final sourceIp = _pairingSocketAddress(socket);
+    if (sourceIp == null) return;
+    if (!_pairSourceAllowed(sourceIp) || _pairTableFullForNewSource(sourceIp)) {
+      return;
+    }
     // v2 QR handshake first: the shown token's pid|nonce key. A scan only
     // ever stages a request for explicit accept — never pairs on receipt.
     final shown = qrShown;
     if (shown != null &&
-        !shown.expired &&
+        _qrTokenLive(shown) &&
         !_usedQrPids.contains(shown.pairingId)) {
       try {
         final qrKey = await derivePairingKey(MeshService.qrSecretFor(shown));
@@ -89,6 +230,7 @@ mixin _MeshPairing on _MeshBase {
     try {
       clear = await decryptFromB64(enc, key);
     } catch (_) {
+      _pairRecordFailure(sourceIp);
       return;
     }
     NexusMessage msg;
@@ -116,7 +258,6 @@ mixin _MeshPairing on _MeshBase {
     }
   }
 
-
   // ---------------------------------------------------------------------
   // Pairing
   // ---------------------------------------------------------------------
@@ -128,7 +269,7 @@ mixin _MeshPairing on _MeshBase {
   PairingSession beginPairing() {
     final code = generatePairingCode();
     pendingCode = code;
-    pendingCodeExpiry = DateTime.now().add(const Duration(minutes: 5));
+    pendingCodeExpiry = debugPairNow().add(const Duration(minutes: 5));
     final ips = knownIps;
     return PairingSession(
       code: code,
@@ -182,11 +323,11 @@ mixin _MeshPairing on _MeshBase {
     final token = QrPairingToken.generate(
       address: ips.isNotEmpty ? ips.first : null,
       port: store.port,
+      nowMs: debugPairNow().millisecondsSinceEpoch,
     );
     qrShown = token;
     debugPrint(
-      'NEXUS mesh: qr-shown pid=${token.pairingId} '
-      'code=${token.code} exp=${token.expiryMs}',
+      'NEXUS mesh: qr-shown pid=${token.pairingId} exp=${token.expiryMs}',
     );
     // Audit-only, no save here: showing happens on the UI thread (and in
     // widget tests under a fake clock where real file I/O never lands),
@@ -201,35 +342,51 @@ mixin _MeshPairing on _MeshBase {
     );
   }
 
+  bool _qrTokenLive(QrPairingToken token) {
+    if (_usedQrPids.contains(token.pairingId)) return false;
+    if (debugPairNow().millisecondsSinceEpoch < token.expiryMs) return true;
+    _expireShownQr(token);
+    return false;
+  }
+
   bool get qrShownActive {
     final shown = qrShown;
     if (shown == null) return false;
-    if (shown.expired) return false;
+    if (!_qrTokenLive(shown)) return false;
     return !_usedQrPids.contains(shown.pairingId);
   }
 
-  /// Whether a pid may still be used (unexpired, unconsumed).
+  /// Whether a pid may still be used (unexpired, unconsumed). Expiry is
+  /// remembered, so moving the clock back cannot revive it.
   @visibleForTesting
   bool qrPidUsable(String pid, int expiryMs) {
     if (_usedQrPids.contains(pid)) return false;
-    return DateTime.now().millisecondsSinceEpoch < expiryMs;
+    if (debugPairNow().millisecondsSinceEpoch < expiryMs) return true;
+    _markQrUsed(pid);
+    return false;
   }
 
-  void _markQrUsed(String pid) => _usedQrPids.add(pid);
+  void _markQrUsed(String pid) {
+    _usedQrPids.add(pid);
+    // Bound the replay set; old pids are already far past expiry.
+    while (_usedQrPids.length > 4096) {
+      _usedQrPids.remove(_usedQrPids.first);
+    }
+  }
 
   /// Device A explicitly accepts an inbound QR request: the ONLY path that
   /// pairs from a QR scan. Marks the pid single-use, stores the peer,
   /// answers accept on the request socket's key, and audit-logs.
   Future<bool> acceptQrPairing(String pid) async {
     final req = _qrInbound[pid];
-    if (req == null || req.expired) {
-      _qrInbound.remove(pid);
+    if (req == null) return false;
+    if (debugPairNow().millisecondsSinceEpoch >= req.expiryMs) {
+      _expireQrRequest(pid);
       return false;
     }
     final shown = qrShown;
-    if (shown == null || shown.pairingId != pid || shown.expired) {
-      return false;
-    }
+    if (shown == null || shown.pairingId != pid) return false;
+    if (!_qrTokenLive(shown)) return false;
     final socket = _qrSockets[pid];
     final msg = _qrMsgs[pid];
     final key = _qrKeys[pid];
@@ -290,8 +447,7 @@ mixin _MeshPairing on _MeshBase {
   final Map<String, NexusMessage> _qrMsgs = {};
   final Map<String, Uint8List> _qrKeys = {};
 
-  String _qrSecret(QrPairingToken token) =>
-      MeshService.qrSecretFor(token);
+  String _qrSecret(QrPairingToken token) => MeshService.qrSecretFor(token);
 
   /// Test seam: stages an inbound QR request without sockets, so widget
   /// tests can prove the confirmation prompt without real I/O in a fake
@@ -327,7 +483,7 @@ mixin _MeshPairing on _MeshBase {
     final code = _spentCodeValue;
     final until = _spentCodeUntil;
     if (code == null || until == null) return null;
-    if (DateTime.now().isAfter(until)) return null;
+    if (debugPairNow().isAfter(until)) return null;
     return code;
   }
 
@@ -357,10 +513,17 @@ mixin _MeshPairing on _MeshBase {
   }
 
   bool get pendingCodeActive {
+    final code = pendingCode;
     final expiry = pendingCodeExpiry;
-    return pendingCode != null &&
-        expiry != null &&
-        DateTime.now().isBefore(expiry);
+    if (code == null || expiry == null) return false;
+    if (debugPairNow().isBefore(expiry)) return true;
+    // Once seen expired, the code is spent for good. Moving the clock back
+    // must not make the old code acceptable again.
+    _spentCodeValue = code;
+    _spentCodeUntil = expiry;
+    pendingCode = null;
+    pendingCodeExpiry = null;
+    return false;
   }
 
   /// A v2 QR request arrived on the shown token's key. Stage it for the
@@ -375,6 +538,16 @@ mixin _MeshPairing on _MeshBase {
     debugPrint(
       'NEXUS mesh: qr-request raw from=${msg.from} pid=${shown.pairingId}',
     );
+    if (!isValidDeviceId(msg.from) || msg.from == identity.id) {
+      debugPrint('NEXUS mesh: qr-request refused (invalid or own id)');
+      await _rejectPairing(
+        socket,
+        key,
+        msg.from,
+        'That device has the same identity as this one. Try again after it gets a different id.',
+      );
+      return;
+    }
     if (!store.pairingEnabled) {
       debugPrint('NEXUS mesh: qr-request refused (pairing off)');
       await _rejectPairing(
@@ -385,6 +558,27 @@ mixin _MeshPairing on _MeshBase {
       );
       return;
     }
+    final String incomingLink =
+        ((msg.payload['linkCert'] as String?) ?? '').trim();
+    if (_pairedIdentityKeyConflict(msg.from, incomingLink)) {
+      debugPrint('NEXUS mesh: qr-request refused (identity key conflict)');
+      await _rejectPairing(
+        socket,
+        key,
+        msg.from,
+        _identityKeyConflictMessage,
+      );
+      return;
+    }
+    if (_usedQrPids.contains(shown.pairingId)) {
+      await _rejectPairing(
+        socket,
+        key,
+        msg.from,
+        'That QR was already used. Show a fresh code and try again.',
+      );
+      return;
+    }
     final payload = msg.payload;
     if (payload['qrPid'] != shown.pairingId ||
         payload['qrNonce'] != shown.nonce ||
@@ -392,13 +586,24 @@ mixin _MeshPairing on _MeshBase {
       debugPrint('NEXUS mesh: qr-request pid/nonce/code mismatch — dropped');
       return;
     }
+    // One staged request per shown QR: a second socket cannot replace the
+    // pending request the owner is looking at.
+    if (_qrInbound.containsKey(shown.pairingId)) {
+      debugPrint('NEXUS mesh: qr-request duplicate pid dropped');
+      try {
+        socket.destroy();
+      } catch (_) {}
+      return;
+    }
     final peerPort = (payload['port'] as num?)?.toInt() ?? store.port;
+    final String? sourceAddress = _pairingSocketAddress(socket);
+    if (sourceAddress == null) return;
     final req = QrInboundRequest(
       pairingId: shown.pairingId,
       fromDeviceLabel: msg.from,
       code: shown.code,
       expiryMs: shown.expiryMs,
-      address: socket.remoteAddress.address,
+      address: sourceAddress,
       port: peerPort,
     );
     _qrInbound[shown.pairingId] = req;
@@ -407,8 +612,7 @@ mixin _MeshPairing on _MeshBase {
     _qrKeys[shown.pairingId] = key;
     _audit('qr-request-got', 'pid=${shown.pairingId} from=${msg.from}');
     debugPrint(
-      'NEXUS mesh: qr-request staged pid=${shown.pairingId} '
-      'code=${shown.code} awaiting-confirm',
+      'NEXUS mesh: qr-request staged pid=${shown.pairingId} awaiting-confirm',
     );
     // If A already tapped Allow before the socket arrived, complete now.
     final pre = _pendingQrAccept.remove(shown.pairingId);
@@ -429,29 +633,59 @@ mixin _MeshPairing on _MeshBase {
     QrPairingToken shown,
     Uint8List key,
   ) async {
+    final String? sourceAddress = _pairingSocketAddress(socket);
+    if (sourceAddress == null) return;
     _markQrUsed(shown.pairingId);
     _qrInbound.remove(shown.pairingId);
     _qrSockets.remove(shown.pairingId);
     _qrMsgs.remove(shown.pairingId);
     _qrKeys.remove(shown.pairingId);
     final payload = msg.payload;
-    final name = (payload['name'] as String?) ?? 'Paired device';
-    final platform = (payload['platform'] as String?) ?? 'other';
+    final String incomingLink = ((payload['linkCert'] as String?) ?? '').trim();
+    if (_pairedIdentityKeyConflict(msg.from, incomingLink)) {
+      final rejectKey = MeshService.qrSecretFor(shown);
+      await _rejectPairing(
+        socket,
+        await derivePairingKey(rejectKey),
+        msg.from,
+        _identityKeyConflictMessage,
+      );
+      return;
+    }
+    final name = sanitizeDeviceName(
+      (payload['name'] as String?) ?? 'Paired device',
+    );
+    final platform = sanitizePlatformToken(
+      (payload['platform'] as String?) ?? 'other',
+    );
     final peerPort = (payload['port'] as num?)?.toInt() ?? store.port;
     final secret = MeshService.qrSecretFor(shown);
+    // Always mint a fresh pairing id on the accepting side: a replayed or
+    // attacker-chosen old id from the request must never select old scopes.
+    final String scopePid = generateDeviceId();
     final peer = PairedDevice(
       id: msg.from,
       name: name,
       platform: platform,
-      address: socket.remoteAddress.address,
+      address: sourceAddress,
       port: peerPort,
       pairingSecret: secret,
+      transferToken: (payload['transferToken'] as String?)?.trim() ?? '',
       lastVerified: DateTime.now(),
+      linkCertFingerprint: (payload['linkCert'] as String?)?.trim() ?? '',
+      updatePublicKey: (payload['updatePublicKey'] as String?)?.trim() ?? '',
     );
     _paired[peer.id] = peer;
     _forgetSessionKey(peer.id);
+    _forgetChatSyncPeer(peer.id);
+    _pairRecordSuccess(sourceAddress);
+    await SecureSecrets.setPeerPairingSecret(peer.id, peer.pairingSecret);
+    await SecureSecrets.setPeerTransferToken(peer.id, peer.transferToken);
     store.upsertPaired(peer.toJson());
+    await store.initDeviceScope(peer.id, pairingId: scopePid, source: 'pairing');
     await store.save();
+    final Future<void> Function(MeshService, String)? hook = debugAfterPairHook;
+    if (hook != null) await hook(this as MeshService, peer.id);
     qrShown = null;
     _noteSeen(peer.id, verified: true);
     _audit('paired', 'pid=${shown.pairingId} peer=${peer.id}');
@@ -465,6 +699,9 @@ mixin _MeshPairing on _MeshBase {
         'platform': identity.platform,
         'port': store.port,
         'qrPid': shown.pairingId,
+        'scopePairingId': scopePid,
+        'transferToken': await PairToken.current(),
+        ...await _pairingIdentityFields(),
       },
       id: _newId(),
       ts: DateTime.now().millisecondsSinceEpoch,
@@ -492,6 +729,10 @@ mixin _MeshPairing on _MeshBase {
       debugPrint('NEXUS mesh: refused unproven pair-request <- ${msg.from}');
       return;
     }
+    if (!isValidDeviceId(msg.from) || msg.from == identity.id) {
+      debugPrint('NEXUS mesh: refused pair-request with invalid or own id');
+      return;
+    }
     if (!store.pairingEnabled) {
       debugPrint('NEXUS mesh: pair-request refused (pairing off)');
       return;
@@ -501,34 +742,73 @@ mixin _MeshPairing on _MeshBase {
       // guard anyway.
       return;
     }
-    final code = pendingCode!;
+    final String? pendingValue = pendingCode;
+    final DateTime? pendingUntil = pendingCodeExpiry;
+    if (pendingValue == null || pendingUntil == null) return;
+    final String? sourceAddress = _pairingSocketAddress(socket);
+    if (sourceAddress == null) return;
+    final String incomingLink =
+        ((msg.payload['linkCert'] as String?) ?? '').trim();
+    final String keyFromCode = pendingValue;
+    if (_pairedIdentityKeyConflict(msg.from, incomingLink)) {
+      debugPrint('NEXUS mesh: pair-request refused (identity key conflict)');
+      final rejectKey = await derivePairingKey(keyFromCode);
+      await _rejectPairing(
+        socket,
+        rejectKey,
+        msg.from,
+        _identityKeyConflictMessage,
+      );
+      return;
+    }
+    // Consume the code before the first await, so two simultaneous requests
+    // cannot both pass the active check and pair.
+    pendingCode = null;
+    pendingCodeExpiry = null;
+    _spentCodeValue = pendingValue;
+    _spentCodeUntil = pendingUntil;
+    _pairRecordSuccess(sourceAddress);
+    final code = pendingValue;
     final key = await derivePairingKey(code);
     final payload = msg.payload;
-    final name = (payload['name'] as String?) ?? 'Unknown device';
-    final platform = (payload['platform'] as String?) ?? 'other';
+    final name = sanitizeDeviceName(
+      (payload['name'] as String?) ?? 'Unknown device',
+    );
+    final platform = sanitizePlatformToken(
+      (payload['platform'] as String?) ?? 'other',
+    );
     final peerPort = (payload['port'] as num?)?.toInt();
+    // Always mint a fresh pairing id here too (see _completeQrAccept).
+    final String scopePid = generateDeviceId();
 
     final peer = PairedDevice(
       id: msg.from,
       name: name,
       platform: platform,
-      address: socket.remoteAddress.address,
+      address: sourceAddress,
       port: peerPort ?? store.port,
       pairingSecret: code,
+      transferToken: (payload['transferToken'] as String?)?.trim() ?? '',
       lastVerified: DateTime.now(),
+      linkCertFingerprint: (payload['linkCert'] as String?)?.trim() ?? '',
+      updatePublicKey: (payload['updatePublicKey'] as String?)?.trim() ?? '',
     );
     _paired[peer.id] = peer;
     // The secret we just stored replaces whatever this device was paired with
     // before, so the key derived from the old one must not outlive it.
     _forgetSessionKey(peer.id);
+    _forgetChatSyncPeer(peer.id);
+    await SecureSecrets.setPeerPairingSecret(peer.id, peer.pairingSecret);
+    await SecureSecrets.setPeerTransferToken(peer.id, peer.transferToken);
     store.upsertPaired(peer.toJson());
+    await store.initDeviceScope(peer.id, pairingId: scopePid, source: 'pairing');
     await store.save();
+    final Future<void> Function(MeshService, String)? hook = debugAfterPairHook;
+    if (hook != null) await hook(this as MeshService, peer.id);
     // Remember that this code is spent (until its own expiry) so the next
     // device to scan the same code is refused with a reason, not silence.
     _spentCodeValue = code;
-    _spentCodeUntil = pendingCodeExpiry;
-    pendingCode = null;
-    pendingCodeExpiry = null;
+    _spentCodeUntil = pendingUntil;
     _noteSeen(peer.id, verified: true);
     _audit('paired', 'code peer=${peer.id}');
 
@@ -541,6 +821,9 @@ mixin _MeshPairing on _MeshBase {
         'name': identity.name,
         'platform': identity.platform,
         'port': store.port,
+        'scopePairingId': scopePid,
+        'transferToken': await PairToken.current(),
+        ...await _pairingIdentityFields(),
       },
       id: _newId(),
       ts: DateTime.now().millisecondsSinceEpoch,
@@ -608,7 +891,14 @@ mixin _MeshPairing on _MeshBase {
         'Pairing is off on this device. Turn on Mesh pairing in Settings to pair.',
       );
     }
-    if (token.expired) {
+    if (_usedQrPids.contains(token.pairingId)) {
+      return PairResult.failure(
+        'That QR was already used. Ask for a fresh one.',
+        reached: true,
+      );
+    }
+    if (debugPairNow().millisecondsSinceEpoch >= token.expiryMs) {
+      _markQrUsed(token.pairingId);
       _audit('qr-expired', 'pid=${token.pairingId}');
       return PairResult.failure(
         'That QR expired. Ask the other device to show a fresh code.',
@@ -646,7 +936,14 @@ mixin _MeshPairing on _MeshBase {
         'Pairing is off on this device. Turn on Mesh pairing in Settings to pair.',
       );
     }
-    if (token.expired) {
+    if (_usedQrPids.contains(token.pairingId)) {
+      return PairResult.failure(
+        'That QR was already used. Ask for a fresh one.',
+        reached: true,
+      );
+    }
+    if (debugPairNow().millisecondsSinceEpoch >= token.expiryMs) {
+      _markQrUsed(token.pairingId);
       _audit('qr-expired', 'pid=${token.pairingId}');
       return PairResult.failure(
         'That QR expired. Ask the other device to show a fresh code.',
@@ -654,7 +951,7 @@ mixin _MeshPairing on _MeshBase {
     }
     debugPrint(
       'NEXUS mesh: qr-request -> $address:${token.port} '
-      'pid=${token.pairingId} code=${token.code}',
+      'pid=${token.pairingId}',
     );
     final key = await derivePairingKey(MeshService.qrSecretFor(token));
     Socket socket;
@@ -671,6 +968,7 @@ mixin _MeshPairing on _MeshBase {
       );
     }
     final completer = Completer<PairResult>();
+    final String scopePid = generateDeviceId();
     final request = NexusMessage(
       type: NexusMessage.pairRequest,
       from: identity.id,
@@ -682,6 +980,9 @@ mixin _MeshPairing on _MeshBase {
         'qrPub': token.publicKey,
         'qrNonce': token.nonce,
         'qrCode': token.code,
+        'scopePairingId': scopePid,
+        'transferToken': await PairToken.current(),
+        ...await _pairingIdentityFields(),
       },
       id: _newId(),
       ts: DateTime.now().millisecondsSinceEpoch,
@@ -725,19 +1026,75 @@ mixin _MeshPairing on _MeshBase {
             debugPrint(
               'NEXUS mesh: qr-accept <- ${msg.from} pid=${token.pairingId}',
             );
+            if (!isValidDeviceId(msg.from) || msg.from == identity.id) {
+              if (!completer.isCompleted) {
+                completer.complete(
+                  PairResult.failure(
+                    'The other device answered with an invalid identity.',
+                    reached: true,
+                  ),
+                );
+              }
+              return;
+            }
+            final String incomingLink =
+                ((msg.payload['linkCert'] as String?) ?? '').trim();
+            if (_pairedIdentityKeyConflict(msg.from, incomingLink)) {
+              if (!completer.isCompleted) {
+                completer.complete(
+                  PairResult.failure(
+                    _identityKeyConflictMessage,
+                    reached: true,
+                  ),
+                );
+              }
+              return;
+            }
             if (!completer.isCompleted) {
               _paired[msg.from] = PairedDevice(
                 id: msg.from,
-                name: (msg.payload['name'] as String?) ?? 'Paired device',
-                platform: (msg.payload['platform'] as String?) ?? 'other',
+                name: sanitizeDeviceName(
+                  (msg.payload['name'] as String?) ?? 'Paired device',
+                ),
+                platform: sanitizePlatformToken(
+                  (msg.payload['platform'] as String?) ?? 'other',
+                ),
                 address: address,
                 port: token.port,
                 pairingSecret: MeshService.qrSecretFor(token),
+                transferToken:
+                    (msg.payload['transferToken'] as String?)?.trim() ?? '',
                 lastVerified: DateTime.now(),
+                linkCertFingerprint:
+                    (msg.payload['linkCert'] as String?)?.trim() ?? '',
+                updatePublicKey:
+                    (msg.payload['updatePublicKey'] as String?)?.trim() ?? '',
               );
               _forgetSessionKey(msg.from);
+              _forgetChatSyncPeer(msg.from);
+              await SecureSecrets.setPeerPairingSecret(
+                msg.from,
+                _paired[msg.from]!.pairingSecret,
+              );
+              await SecureSecrets.setPeerTransferToken(
+                msg.from,
+                _paired[msg.from]!.transferToken,
+              );
+              final String rawPid =
+                  (msg.payload['scopePairingId'] as String?) ?? '';
+              final String acceptedPid = isValidDeviceId(rawPid)
+                  ? rawPid
+                  : scopePid;
               store.upsertPaired(_paired[msg.from]!.toJson());
+              await store.initDeviceScope(
+                msg.from,
+                pairingId: acceptedPid,
+                source: 'qr-pairing',
+              );
               await store.save();
+              final Future<void> Function(MeshService, String)? hook =
+                  debugAfterPairHook;
+              if (hook != null) await hook(this as MeshService, msg.from);
               _noteSeen(msg.from, verified: true);
               _audit('paired', 'pid=${token.pairingId} peer=${msg.from}');
               completer.complete(PairResult.ok(_paired[msg.from]!.name));
@@ -832,6 +1189,7 @@ mixin _MeshPairing on _MeshBase {
     }
 
     final completer = Completer<PairResult>();
+    final String scopePid = generateDeviceId();
     final request = NexusMessage(
       type: NexusMessage.pairRequest,
       from: identity.id,
@@ -839,6 +1197,9 @@ mixin _MeshPairing on _MeshBase {
         'name': identity.name,
         'platform': identity.platform,
         'port': store.port,
+        'scopePairingId': scopePid,
+        'transferToken': await PairToken.current(),
+        ...await _pairingIdentityFields(),
       },
       id: _newId(),
       ts: DateTime.now().millisecondsSinceEpoch,
@@ -882,11 +1243,39 @@ mixin _MeshPairing on _MeshBase {
           );
           if (msg.type == NexusMessage.pairAccept) {
             debugPrint('NEXUS mesh: pair-accept <- ${msg.from}');
+            if (!isValidDeviceId(msg.from) || msg.from == identity.id) {
+              if (!completer.isCompleted) {
+                completer.complete(
+                  PairResult.failure(
+                    'The other device answered with an invalid identity.',
+                    reached: true,
+                  ),
+                );
+              }
+              return;
+            }
+            final String incomingLink =
+                ((msg.payload['linkCert'] as String?) ?? '').trim();
+            if (_pairedIdentityKeyConflict(msg.from, incomingLink)) {
+              if (!completer.isCompleted) {
+                completer.complete(
+                  PairResult.failure(
+                    _identityKeyConflictMessage,
+                    reached: true,
+                  ),
+                );
+              }
+              return;
+            }
             if (!completer.isCompleted) {
               _paired[msg.from] = PairedDevice(
                 id: msg.from,
-                name: (msg.payload['name'] as String?) ?? 'Paired device',
-                platform: (msg.payload['platform'] as String?) ?? 'other',
+                name: sanitizeDeviceName(
+                  (msg.payload['name'] as String?) ?? 'Paired device',
+                ),
+                platform: sanitizePlatformToken(
+                  (msg.payload['platform'] as String?) ?? 'other',
+                ),
                 // The address/port we actually reached the peer through —
                 // when pairing over a tunnel (adb reverse) this differs
                 // from the port the peer announces, and reconnecting on
@@ -894,13 +1283,41 @@ mixin _MeshPairing on _MeshBase {
                 address: address,
                 port: port,
                 pairingSecret: cleanCode,
+                transferToken:
+                    (msg.payload['transferToken'] as String?)?.trim() ?? '',
                 lastVerified: DateTime.now(),
+                linkCertFingerprint:
+                    (msg.payload['linkCert'] as String?)?.trim() ?? '',
+                updatePublicKey:
+                    (msg.payload['updatePublicKey'] as String?)?.trim() ?? '',
               );
               // A re-pair mints a new secret; the key cached under the old one
               // would keep signing frames the peer can no longer read.
               _forgetSessionKey(msg.from);
+              _forgetChatSyncPeer(msg.from);
+              await SecureSecrets.setPeerPairingSecret(
+                msg.from,
+                _paired[msg.from]!.pairingSecret,
+              );
+              await SecureSecrets.setPeerTransferToken(
+                msg.from,
+                _paired[msg.from]!.transferToken,
+              );
+              final String rawPid =
+                  (msg.payload['scopePairingId'] as String?) ?? '';
+              final String acceptedPid = isValidDeviceId(rawPid)
+                  ? rawPid
+                  : scopePid;
               store.upsertPaired(_paired[msg.from]!.toJson());
+              await store.initDeviceScope(
+                msg.from,
+                pairingId: acceptedPid,
+                source: 'pairing',
+              );
               await store.save();
+              final Future<void> Function(MeshService, String)? hook =
+                  debugAfterPairHook;
+              if (hook != null) await hook(this as MeshService, msg.from);
               _noteSeen(msg.from, verified: true);
               completer.complete(PairResult.ok(_paired[msg.from]!.name));
             }
@@ -978,35 +1395,233 @@ mixin _MeshPairing on _MeshBase {
     // cached secret outliving the pairing is exactly the kind of leftover the
     // next pass would trust by accident.
     _controlKeys.remove(id);
+    _fileKeys.remove(id);
     _peerVersions.remove(id);
+    // Also drop the shell's paired row: a stale row would keep the device in
+    // the Devices list and keep legacy file-link trust alive after unpair.
+    PairedDevices.instance.forget(id);
     _clipboardDeliveredTo.remove(id);
     _clearPermissionState(id);
+    _forgetChatSyncPeer(id);
     _nearby.remove(id); // a forgotten device must not linger as a ghost
     _lastSeen.remove(id);
     _verified.remove(id);
+    await SecureSecrets.removePeerPairingSecret(id);
+    await SecureSecrets.removePeerTransferToken(id);
+    await store.removeDeviceScope(id, reason: 'forget');
     store.removePaired(id);
-    await store.save();
+    await _flushSave();
     notifyListeners();
   }
 
+  /// Last rename refusal in plain words, for a screen that wants to show it.
+  String? lastRenameError;
+
   Future<void> renameDevice(String name) async {
+    final Map<String, String> others = <String, String>{
+      for (final MapEntry<String, PairedDevice> e in _paired.entries)
+        e.key: e.value.name,
+    };
+    final String? error = validateDeviceName(name, otherNames: others);
+    if (error != null) {
+      lastRenameError = error;
+      store.logPairingEvent('rename-refused', 'self $error');
+      await store.save();
+      return;
+    }
+    lastRenameError = null;
     // Mutate the live identity (announcements and heartbeats read it every
     // few seconds) so the new name reaches every paired device without a
     // restart, then persist it.
-    identity.name = sanitizeDeviceName(name);
+    identity.name = cleanDeviceName(name);
     store.setIdentity(identity);
     await store.save();
+    for (final PairedDevice peer in _paired.values.toList()) {
+      await _sendEnc(
+        peer,
+        NexusMessage(
+          type: NexusMessage.deviceRename,
+          from: identity.id,
+          to: peer.id,
+          payload: <String, dynamic>{
+            'name': identity.name,
+            'scopePairingId': store.pairingIdFor(peer.id),
+            'targetId': identity.id,
+          },
+          id: _newId(),
+          ts: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+    }
     notifyListeners();
   }
 
-  Future<void> renamePairedDevice(String id, String name) async {
-    final device = _paired[id];
-    if (device == null) return;
-    device.name = sanitizeDeviceName(name);
+  /// Renames the paired row on this device. The name is validated (empty,
+  /// too short, invisible-only, duplicate/lookalike and instruction-like names
+  /// are refused) and the new name is sent to the other side so both show it.
+  Future<bool> renamePairedDevice(String id, String name) async {
+    final PairedDevice? device = _paired[id];
+    if (device == null) {
+      lastRenameError = 'That device is not paired on this device.';
+      return false;
+    }
+    final Map<String, String> others = <String, String>{
+      for (final MapEntry<String, PairedDevice> e in _paired.entries)
+        if (e.key != id) e.key: e.value.name,
+      '__self__': identity.name,
+    };
+    final String? error = validateDeviceName(
+      name,
+      exceptId: id,
+      otherNames: others,
+    );
+    if (error != null) {
+      lastRenameError = error;
+      store.logPairingEvent('rename-refused', 'id=$id $error');
+      await store.save();
+      return false;
+    }
+    lastRenameError = null;
+    device.name = cleanDeviceName(name);
     device.localName = true;
     store.upsertPaired(device.toJson());
+    await store.save();
+    store.logPairingEvent('renamed', 'id=$id name=${device.name}');
+    final bool sent = await _sendEnc(
+      device,
+      NexusMessage(
+        type: NexusMessage.deviceRename,
+        from: identity.id,
+        to: id,
+        payload: <String, dynamic>{
+          'name': device.name,
+          'scopePairingId': store.pairingIdFor(id),
+          'targetId': id,
+        },
+        id: _newId(),
+        ts: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+    if (sent) {
+      store.clearPendingRename(id);
+    } else {
+      // Keep the rename for delivery when the peer is next proven online.
+      store.setPendingRename(id, device.name);
+      await store.save();
+    }
+    notifyListeners();
+    return true;
+  }
 
+  @override
+  void _maybeSyncPendingRenames(String peerId) {
+    if (!_paired.containsKey(peerId)) return;
+    final String pending = store.pendingRenameFor(peerId);
+    if (pending.isEmpty) return;
+    final PairedDevice? peer = _paired[peerId];
+    if (peer == null) return;
+    unawaited(() async {
+      final bool sent = await _sendEnc(
+        peer,
+        NexusMessage(
+          type: NexusMessage.deviceRename,
+          from: identity.id,
+          to: peerId,
+          payload: <String, dynamic>{
+            'name': pending,
+            'scopePairingId': store.pairingIdFor(peerId),
+            'targetId': peerId,
+          },
+          id: _newId(),
+          ts: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+      if (sent) {
+        store.clearPendingRename(peerId);
+        await store.save();
+      }
+    }());
+  }
+
+  @override
+  Future<void> _handleDeviceRename(NexusMessage msg) async {
+    final PairedDevice? device = _paired[msg.from];
+    if (device == null) return;
+    final Object? rawName = msg.payload['name'];
+    if (rawName is! String) return;
+    final Object? rawPid = msg.payload['scopePairingId'];
+    final String expected = store.pairingIdFor(msg.from);
+    if (rawPid is! String ||
+        rawPid.isEmpty ||
+        expected.isEmpty ||
+        rawPid != expected) {
+      store.logPairingEvent('rename-refused', 'id=${msg.from} pairing-id');
+      await store.save();
+      return;
+    }
+    final Object? rawTarget = msg.payload['targetId'];
+    if (rawTarget is! String ||
+        (rawTarget != identity.id && rawTarget != msg.from)) {
+      store.logPairingEvent('rename-refused', 'id=${msg.from} target');
+      await store.save();
+      return;
+    }
+    if (rawTarget == identity.id) {
+      // The peer renamed this device. Check against every paired row because
+      // this device's own name must stay distinct from them.
+      final Map<String, String> others = <String, String>{
+        for (final MapEntry<String, PairedDevice> e in _paired.entries)
+          e.key: e.value.name,
+      };
+      final String? error = validateDeviceName(
+        rawName,
+        otherNames: others,
+      );
+      if (error != null) {
+        store.logPairingEvent('rename-refused', 'id=${msg.from} $error');
+        await store.save();
+        return;
+      }
+      final String clean = cleanDeviceName(rawName);
+      if (identity.name != clean) {
+        identity.name = clean;
+        store.setIdentity(identity);
+      }
+      store.logPairingEvent('renamed-self', 'id=${msg.from} name=$clean');
+      await store.save();
+      notifyListeners();
+      return;
+    }
+    // The peer renamed itself. Keep a local alias for the peer if one exists.
+    final Map<String, String> others = <String, String>{
+      for (final MapEntry<String, PairedDevice> e in _paired.entries)
+        if (e.key != msg.from) e.key: e.value.name,
+      '__self__': identity.name,
+    };
+    final String? error = validateDeviceName(
+      rawName,
+      exceptId: msg.from,
+      otherNames: others,
+    );
+    if (error != null) {
+      store.logPairingEvent('rename-refused', 'id=${msg.from} $error');
+      await store.save();
+      return;
+    }
+    final String clean = cleanDeviceName(rawName);
+    if (!device.localName && device.name != clean) {
+      device.name = clean;
+      store.upsertPaired(device.toJson());
+    }
+    store.logPairingEvent('renamed-remote', 'id=${msg.from} name=$clean');
     await store.save();
     notifyListeners();
   }
+}
+
+class _PairThrottle {
+  _PairThrottle(this.windowStart);
+  DateTime windowStart;
+  int failures = 0;
+  DateTime? blockedUntil;
 }

@@ -22,7 +22,7 @@ abstract final class NotificationSync {
       // A widget test and a desktop without the plugin simply have no stored
       // preference; the switch still works for the session.
       debugPrint(
-        'DEVICES: no preferences store for notification sync ($error)',
+        'DEVICES: no preferences store for notification sync (${error.runtimeType})',
       );
       return null;
     }
@@ -42,7 +42,7 @@ abstract final class NotificationSync {
     try {
       await prefs.setBool('$keyPrefix$deviceId', value);
     } catch (error) {
-      debugPrint('DEVICES: could not store notification sync ($error)');
+      debugPrint('DEVICES: could not store notification sync (${error.runtimeType})');
     }
   }
 }

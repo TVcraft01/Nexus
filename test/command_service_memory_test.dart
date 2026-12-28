@@ -59,9 +59,17 @@ void main() {
     final service = makeService();
     final ask = service.execute('set a timer').dispatch! as AgentClarification;
 
-    // "two minutes" is not a duration Nexus can parse — it re-asks rather
-    // than remembering a default that can never run.
-    final bad = service.execute('two minutes', answerTo: ask.key);
+    // Spoken number words are a real duration now: "two minutes" is 120 s.
+    final wordsService = makeService();
+    final wordsAsk =
+        wordsService.execute('set a timer').dispatch! as AgentClarification;
+    final words = wordsService.execute('two minutes', answerTo: wordsAsk.key);
+    expect(words.status, AgentResultStatus.succeeded);
+    expect((words.dispatch! as AgentMessage).arguments?['seconds'], 120);
+
+    // "soon" is not a duration Nexus can parse — it re-asks rather than
+    // remembering a default that can never run.
+    final bad = service.execute('soon', answerTo: ask.key);
     expect(bad.status, AgentResultStatus.needsInfo);
     expect((bad.dispatch! as AgentClarification).key, ask.key);
 

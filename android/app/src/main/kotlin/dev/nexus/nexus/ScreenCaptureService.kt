@@ -73,7 +73,7 @@ class ScreenCaptureService : Service() {
             try {
                 ContextCompat.startForegroundService(context, intent)
             } catch (e: Exception) {
-                Log.w(TAG, "foreground service start refused: ${e.message}")
+                Log.w(TAG, "foreground service start refused: ${e.javaClass.simpleName}")
                 finish(null, "The screenshot service could not start.")
             }
         }
@@ -149,7 +149,7 @@ class ScreenCaptureService : Service() {
         val granted: MediaProjection? = try {
             manager.getMediaProjection(resultCode, data)
         } catch (e: Exception) {
-            Log.e(TAG, "projection refused", e)
+            Log.e(TAG, "projection refused" + " ($e.javaClass.simpleName)")
             null
         }
         if (granted == null) {
@@ -170,7 +170,7 @@ class ScreenCaptureService : Service() {
         try {
             granted.registerCallback(callback, Handler(Looper.getMainLooper()))
         } catch (e: Exception) {
-            Log.e(TAG, "projection callback refused", e)
+            Log.e(TAG, "projection callback refused" + " ($e.javaClass.simpleName)")
             projectionCallback = null
             answer(null, "The screen could not be mirrored.")
             return
@@ -199,7 +199,7 @@ class ScreenCaptureService : Service() {
             val image = try {
                 source.acquireLatestImage()
             } catch (e: Exception) {
-                Log.e(TAG, "frame read failed", e)
+                Log.e(TAG, "frame read failed" + " ($e.javaClass.simpleName)")
                 null
             }
             val path = if (image == null) {
@@ -208,7 +208,7 @@ class ScreenCaptureService : Service() {
                 try {
                     save(image, width, height)
                 } catch (e: Exception) {
-                    Log.e(TAG, "frame save failed", e)
+                    Log.e(TAG, "frame save failed" + " ($e.javaClass.simpleName)")
                     null
                 } finally {
                     image.close()
@@ -230,7 +230,7 @@ class ScreenCaptureService : Service() {
                 handler,
             )
         } catch (e: Exception) {
-            Log.e(TAG, "virtual display refused", e)
+            Log.e(TAG, "virtual display refused" + " ($e.javaClass.simpleName)")
             null
         }
         if (display == null) {
@@ -264,7 +264,7 @@ class ScreenCaptureService : Service() {
         }
         if (bitmap !== padded) bitmap.recycle()
         padded.recycle()
-        Log.i(TAG, "screenshot saved: ${file.absolutePath} (${file.length()} bytes)")
+        Log.i(TAG, "screenshot saved (${file.length()} bytes)")
         return file.absolutePath
     }
 
@@ -273,26 +273,26 @@ class ScreenCaptureService : Service() {
         try {
             display?.release()
         } catch (e: Exception) {
-            Log.w(TAG, "display release failed: ${e.message}")
+            Log.w(TAG, "display release failed: ${e.javaClass.simpleName}")
         }
         display = null
         try {
             reader?.close()
         } catch (e: Exception) {
-            Log.w(TAG, "reader close failed: ${e.message}")
+            Log.w(TAG, "reader close failed: ${e.javaClass.simpleName}")
         }
         reader = null
         try {
             val callback = projectionCallback
             if (callback != null) projection?.unregisterCallback(callback)
         } catch (e: Exception) {
-            Log.w(TAG, "callback unregister failed: ${e.message}")
+            Log.w(TAG, "callback unregister failed: ${e.javaClass.simpleName}")
         }
         projectionCallback = null
         try {
             projection?.stop()
         } catch (e: Exception) {
-            Log.w(TAG, "projection stop failed: ${e.message}")
+            Log.w(TAG, "projection stop failed: ${e.javaClass.simpleName}")
         }
         projection = null
         thread?.quitSafely()
@@ -330,6 +330,7 @@ class ScreenCaptureService : Service() {
             Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("Taking a screenshot")
                 .setContentText("Nexus is saving one frame of your screen.")
+                .setVisibility(Notification.VISIBILITY_SECRET)
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
                 .setOngoing(true)
                 .build()

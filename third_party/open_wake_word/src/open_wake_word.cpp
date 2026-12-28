@@ -32,7 +32,7 @@ struct Settings {
   size_t stepFrames = 4;
   size_t frameSize = 4 * chunkSamples; // 5120
 
-  float threshold = 0.51f;
+  float threshold = 0.65f;
   int triggerLevel = 3;
   int refractory = 20;
 
@@ -417,6 +417,15 @@ float oww_get_probability() {
 bool oww_is_activated() {
   if (!g_state) return false;
   return g_state->isActivated.exchange(false); // Clear activation after reading
+}
+
+void oww_set_threshold(float threshold) {
+  if (!g_settings) return;
+  // Keep the trigger inside a usable range: below 0.3 every room sound fires,
+  // above 0.99 nothing ever does.
+  if (threshold < 0.3f) threshold = 0.3f;
+  if (threshold > 0.99f) threshold = 0.99f;
+  g_settings->threshold = threshold;
 }
 
 void oww_destroy() {

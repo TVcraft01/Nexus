@@ -187,6 +187,34 @@ void main() {
       expect(fastPathAction('play the previous song')!.action, 'previous_song');
     });
 
+    test('phone gestures are instant and never become chat', () {
+      for (final (String phrase, String action) in <(String, String)>[
+        ('scroll down', 'swipe_up'),
+        ('scroll up', 'swipe_down'),
+        ('scroll to the top', 'scroll_top'),
+        ('swipe left', 'swipe_left'),
+        ('swipe right', 'swipe_right'),
+        ('swipe to the left', 'swipe_left'),
+        ('swipe left please', 'swipe_left'),
+        ('swipe to the right', 'swipe_right'),
+        ('swipe right please', 'swipe_right'),
+        ('go back', 'go_back'),
+        ('go home', 'go_home'),
+      ]) {
+        final SystemActionCall? call = fastPathAction(phrase);
+        expect(call, isNotNull, reason: phrase);
+        expect(call!.action, action, reason: phrase);
+        expect(call.args, isEmpty, reason: phrase);
+      }
+    });
+
+    test('go back is the back gesture, not previous song', () {
+      expect(fastPathAction('go back')!.action, 'go_back');
+      expect(fastPathAction('go back')!.action, isNot('previous_song'));
+      expect(fastPathAction('previous song')!.action, 'previous_song');
+      expect(fastPathAction('next track')!.action, 'next_song');
+    });
+
     test('a place is a map search, not a conversation about one', () {
       final SystemActionCall nav = fastPathAction('navigate to Paris')!;
 
@@ -203,8 +231,11 @@ void main() {
 
       expect(app.action, 'open_app');
       expect(app.args['app_name'], 'Spotify');
-      // A name nobody knows is not a fast-path open; the model may still help.
-      expect(fastPathAction('open qqq'), isNull);
+      // On the phone any app name is opened by the native fuzzy match, not
+      // only the handful in the interpreter's list: "open Pinterest" too.
+      final SystemActionCall other = fastPathAction('open qqq')!;
+      expect(other.action, 'open_app');
+      expect(other.args['app_name'], 'qqq');
     });
 
     test('a screenshot and a joke are instant', () {

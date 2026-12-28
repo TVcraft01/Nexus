@@ -575,7 +575,15 @@ class NexusBridge {
   }
 
   Future<Map<String, dynamic>> _body(HttpRequest request) async {
-    final String text = await utf8.decoder.bind(request).join();
+    const int maxBodyBytes = 64 * 1024;
+    final List<int> bytes = <int>[];
+    await for (final List<int> chunk in request) {
+      if (bytes.length + chunk.length > maxBodyBytes) {
+        throw const FormatException('body too large');
+      }
+      bytes.addAll(chunk);
+    }
+    final String text = utf8.decode(bytes, allowMalformed: true);
     if (text.trim().isEmpty) return <String, dynamic>{};
     final String contentType = request.headers.contentType?.mimeType ?? '';
     if (contentType.contains('json') || text.trimLeft().startsWith('{')) {

@@ -503,6 +503,19 @@ class PairIdentity {
     platform: platform,
   );
 
+  /// The same identity, without the long-lived transfer token, for a QR that
+  /// must not carry it. The token is exchanged inside the encrypted pairing.
+  PairIdentity withoutToken() => PairIdentity(
+    name: name,
+    id: id,
+    publicKey: publicKey,
+    addresses: addresses,
+    port: port,
+    ramBytes: ramBytes,
+    token: '',
+    platform: platform,
+  );
+
   /// The same identity, with the addresses the device actually has.
   PairIdentity withAddresses(List<String> addresses, {int? port}) =>
       PairIdentity(

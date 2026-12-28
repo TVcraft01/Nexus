@@ -60,7 +60,8 @@ extension NexusPermissionInfo on NexusPermission {
   String labelFor(String platform) => switch (this) {
     NexusPermission.controlActions when _isPhone(platform) =>
       'Control phone actions',
-    NexusPermission.controlActions when _isDesktop(platform) => 'Control the PC',
+    NexusPermission.controlActions when _isDesktop(platform) =>
+      'Control the PC',
     NexusPermission.controlActions => 'Control this device',
     NexusPermission.readScreen => 'Read the screen',
     NexusPermission.readFiles => 'Read files',
@@ -104,16 +105,15 @@ extension NexusPermissionInfo on NexusPermission {
   String phraseFor(String platform) => switch (this) {
     NexusPermission.controlActions when _isPhone(platform) =>
       'control phone actions on this device',
-    NexusPermission.controlActions when _isDesktop(platform) => 'control the PC',
+    NexusPermission.controlActions when _isDesktop(platform) =>
+      'control the PC',
     NexusPermission.controlActions => 'control this device',
     NexusPermission.readScreen => 'read the screen on this device',
     NexusPermission.readFiles => 'read files on this device',
-    NexusPermission.answerHere =>
-      'ask this device’s Nexus to answer questions',
+    NexusPermission.answerHere => 'ask this device’s Nexus to answer questions',
     NexusPermission.shareAiModel => 'share its AI model with this device',
     NexusPermission.syncChats => 'sync chats with this device',
-    NexusPermission.runSplitModels =>
-      'help run split AI models on this device',
+    NexusPermission.runSplitModels => 'help run split AI models on this device',
   };
 }
 
@@ -141,6 +141,8 @@ NexusPermission permissionForAction(String action) {
     case AgentActions.fileFetch:
       return NexusPermission.readFiles;
     case AgentActions.appOpen:
+    case AgentActions.musicFolderOpen:
+    case AgentActions.audioFileOpen:
     case AgentActions.appClose:
     case AgentActions.volumeSet:
     case AgentActions.brightnessSet:

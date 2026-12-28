@@ -93,6 +93,23 @@ class _PermissionsPageState extends State<PermissionsPage> {
                   myPlatform: myPlatform,
                   onAsk: (NexusPermission permission) =>
                       unawaited(_ask(peer.id, peer.name, permission)),
+                  onEditScopes: () async {
+                    final current = widget.mesh
+                        .deviceScopes(peer.id)
+                        .toSet();
+                    final picked = await showScopeChangeDialog(
+                      context,
+                      deviceName: peer.name,
+                      initial: current,
+                    );
+                    if (picked == null) return;
+                    await widget.mesh.setDeviceScopes(
+                      peer.id,
+                      picked,
+                      freshYes: true,
+                    );
+                    if (mounted) setState(() {});
+                  },
                 ),
                 const SizedBox(height: 12),
               ],
@@ -113,6 +130,7 @@ class _PermissionPeerCard extends StatelessWidget {
     required this.peerPlatform,
     required this.myPlatform,
     required this.onAsk,
+    required this.onEditScopes,
   });
 
   final MeshService mesh;
@@ -121,6 +139,7 @@ class _PermissionPeerCard extends StatelessWidget {
   final String peerPlatform;
   final String myPlatform;
   final void Function(NexusPermission permission) onAsk;
+  final Future<void> Function() onEditScopes;
 
   @override
   Widget build(BuildContext context) {
@@ -146,6 +165,48 @@ class _PermissionPeerCard extends StatelessWidget {
             style: NexusType.rowMeta(c),
           ),
           const SizedBox(height: 8),
+          Text(
+            'Nothing outside the ticked boxes is allowed.',
+            key: ValueKey<String>('permission-scope-summary-$peerId'),
+            style: NexusType.rowMeta(c),
+          ),
+          const SizedBox(height: 4),
+          for (final PairScope scope in PairScope.values)
+            InkWell(
+              key: ValueKey<String>(
+                'permission-scope-row-$peerId-${scope.name}',
+              ),
+              onTap: () => unawaited(onEditScopes()),
+              child: Row(
+                children: <Widget>[
+                  Checkbox(
+                    key: ValueKey<String>(
+                      'permission-scope-checkbox-$peerId-${scope.name}',
+                    ),
+                    value: mesh.deviceScopes(peerId).contains(scope),
+                    onChanged: (_) => unawaited(onEditScopes()),
+                  ),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(scope.label, style: NexusType.rowTitle(c)),
+                        Text(
+                          scope.description,
+                          style: NexusType.rowMeta(c).copyWith(height: 1.3),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          const Divider(height: 24),
+          Text(
+            'Detailed permissions',
+            style: NexusType.rowMeta(c).copyWith(fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 6),
           for (final NexusPermission permission in NexusPermission.values)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 2),

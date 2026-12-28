@@ -33,11 +33,16 @@
 /// there reading the error.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:http/http.dart' as http;
 
+import 'agent_tools.dart' show guardModelReplyText;
+import 'chat_diagnostics.dart' show ChatFailureKind;
 import 'clock_context.dart' show nexusSystemWithClock;
+import 'json_limit.dart';
 import 'local_ai_service.dart';
 import 'system_actions.dart'
     show
@@ -104,10 +109,16 @@ const String kNexusOllamaUnreachableText =
 /// distinguish between them, because the user cannot act on the difference —
 /// what they can act on is whether the PC answered at all.
 class OllamaException implements Exception {
-  const OllamaException(this.message);
+  const OllamaException(this.message, {this.kind, this.detail});
 
   /// What to put on screen. Always one of the shared sentences in this file.
   final String message;
+
+  /// The diagnostic cause, when the transport knew which one it was.
+  final ChatFailureKind? kind;
+
+  /// A short diagnostic reason with no secret in it.
+  final String? detail;
 
   @override
   String toString() => 'OllamaException: $message';
@@ -126,6 +137,8 @@ class OllamaService implements LocalAiService {
     this.baseUrl = kNexusOllamaHost,
     this.model = kNexusOllamaModel,
     this.timeout = const Duration(seconds: 30),
+    this.retryBase = const Duration(milliseconds: 300),
+    this.maxRateLimitRetries = 3,
     this.client,
     this.system = kNexusOllamaSystem,
     this.clock,
@@ -147,6 +160,13 @@ class OllamaService implements LocalAiService {
   /// ("Thinking…"), so the timeout is the user's patience rather than a
   /// progress bar's.
   final Duration timeout;
+
+  /// First wait before retrying a real rate limit; doubled per retry.
+  final Duration retryBase;
+
+  /// How many short retries a rate-limited request gets before it is reported
+  /// as busy.
+  final int maxRateLimitRetries;
 
   /// The HTTP client, for the one test that wants to see the request itself.
   /// Null means "make one per call" — the app has no connection pool to keep,
@@ -274,54 +294,151 @@ class OllamaService implements LocalAiService {
             'system': systemTurn,
             'stream': false,
           };
-    http.Response response;
-    try {
-      response = await (client ?? http.Client())
-          .post(
-            uri,
-            headers: const <String, String>{'Content-Type': 'application/json'},
-            body: jsonEncode(payload),
-          )
-          .timeout(timeout);
-    } on OllamaException {
-      rethrow;
-    } catch (_) {
-      // Everything the transport can throw lands here — a refused connection
-      // (Ollama not running, or a phone on the wrong network), a DNS failure,
-      // a timeout, a client that was closed under us. They are one sentence to
-      // the user, and the sentence names the two likeliest causes.
-      throw const OllamaException(kNexusOllamaUnreachableText);
-    }
-
-    if (response.statusCode != 200) {
-      throw OllamaException(
-        'Local AI answered with an error (HTTP ${response.statusCode}). '
-        'Check that "$model" is installed: ollama pull $model',
-      );
-    }
-
-    final String text;
-    try {
-      final Object? decoded = jsonDecode(response.body);
-      final Map<Object?, Object?>? body = decoded is Map ? decoded : null;
-      // `/api/chat` answers under `message.content`, `/api/generate` under
-      // `response`. One reader for both, so a change of endpoint is not a change
-      // of error handling.
-      final Object? answer = chat ? _messageContent(body) : body?['response'];
-      if (answer is! String || answer.trim().isEmpty) {
-        throw const OllamaException(
-          'Local AI answered with nothing. Try again, or try a different model.',
+    for (int attempt = 0; ; attempt++) {
+      http.Response response;
+      try {
+        final http.Client httpClient = client ?? http.Client();
+        final http.Request request = http.Request('POST', uri)
+          ..headers['Content-Type'] = 'application/json'
+          ..body = jsonEncode(payload);
+        final http.StreamedResponse streamed = await httpClient
+            .send(request)
+            .timeout(timeout);
+        final String bodyText = await readLimitedUtf8(
+          streamed.stream,
+        ).timeout(timeout);
+        response = http.Response(
+          bodyText,
+          streamed.statusCode,
+          headers: streamed.headers,
+          request: request,
+        );
+      } on OllamaException {
+        rethrow;
+      } on TimeoutException {
+        throw OllamaException(
+          kNexusOllamaUnreachableText,
+          kind: ChatFailureKind.timeout,
+          detail: 'request timed out after ${timeout.inSeconds}s',
+        );
+      } catch (error) {
+        // Everything the transport can throw lands here — a refused connection
+        // (Ollama not running, or a phone on the wrong network), a DNS failure,
+        // a timeout, a client that was closed under us. They are one sentence to
+        // the user, and the sentence names the two likeliest causes.
+        throw OllamaException(
+          kNexusOllamaUnreachableText,
+          kind: ChatFailureKind.no_endpoint,
+          detail: 'transport failed (${error.runtimeType})',
         );
       }
-      text = answer.trim();
-    } on OllamaException {
-      rethrow;
-    } catch (_) {
-      // A body that is not JSON at all: a proxy page, a captive-portal login, a
-      // port on the PC that happens to be something else entirely.
-      throw const OllamaException(kNexusOllamaUnreachableText);
+
+      String? rateReason = _rateLimitReason(response);
+      String? text;
+      if (rateReason == null && response.statusCode == 200) {
+        try {
+          final Object? decoded = decodeLimitedJson(response.body);
+          final Map<Object?, Object?>? body = decoded is Map ? decoded : null;
+          // `/api/chat` answers under `message.content`, `/api/generate` under
+          // `response`. One reader for both, so a change of endpoint is not a
+          // change of error handling.
+          final Object? answer = chat
+              ? _messageContent(body)
+              : body?['response'];
+          if (answer is! String || answer.trim().isEmpty) {
+            throw const OllamaException(
+              'Local AI answered with nothing. Try again, or try a different model.',
+              kind: ChatFailureKind.empty_reply,
+              detail: 'empty answer',
+            );
+          }
+          text = answer.trim();
+          // Some model endpoints answer a quick repeat with a literal refusal
+          // instead of an HTTP 429. Treat that as a rate limit too, retry it,
+          // and never show the bare word as the assistant's answer.
+          if (_isRateLimitText(text)) {
+            rateReason =
+                'model replied "${text.length > 40 ? text.substring(0, 40) : text}"';
+            text = null;
+          }
+        } on OllamaException {
+          rethrow;
+        } catch (_) {
+          // A body that is not JSON at all: a proxy page, a captive-portal login, a
+          // port on the PC that happens to be something else entirely.
+          throw const OllamaException(
+            kNexusOllamaUnreachableText,
+            kind: ChatFailureKind.decode,
+            detail: 'response was not valid JSON',
+          );
+        }
+      }
+
+      if (rateReason != null) {
+        if (attempt < maxRateLimitRetries) {
+          final Duration wait =
+              _retryAfter(response) ?? retryBase * (1 << attempt);
+          debugPrint(
+            'OLLAMA: rate limited ($rateReason) — retry ${attempt + 1}/'
+            '$maxRateLimitRetries in ${wait.inMilliseconds}ms',
+          );
+          await Future<void>.delayed(wait);
+          continue;
+        }
+        throw OllamaException(
+          'The model is busy from quick messages. Wait a moment and try again.',
+          kind: ChatFailureKind.http,
+          detail:
+              'rate limited after $maxRateLimitRetries retries: $rateReason',
+        );
+      }
+
+      if (response.statusCode != 200) {
+        throw OllamaException(
+          'Local AI answered with an error (HTTP ${response.statusCode}). '
+          'Check that "$model" is installed: ollama pull $model',
+          kind: ChatFailureKind.http,
+          detail: 'HTTP ${response.statusCode}',
+        );
+      }
+      return guardModelReplyText(text!);
     }
-    return text;
+  }
+
+  static bool _isRateLimitText(String text) {
+    final String t = text.trim().toLowerCase();
+    return t == 'banned' ||
+        t == 'banned.' ||
+        t == 'rate limited' ||
+        t == 'rate limited.' ||
+        t == 'too many requests' ||
+        t == 'too many requests.';
+  }
+
+  static String? _rateLimitReason(http.Response response) {
+    if (response.statusCode == 429 || response.statusCode == 503) {
+      return 'HTTP ${response.statusCode}';
+    }
+    if (response.statusCode == 403 || response.statusCode == 400) {
+      final String body = response.body.trim();
+      if (RegExp(
+        r'banned|rate.?limit|too many|retry.?after',
+        caseSensitive: false,
+      ).hasMatch(body)) {
+        final String short = body.length > 80 ? body.substring(0, 80) : body;
+        return 'HTTP ${response.statusCode} $short';
+      }
+    }
+    return null;
+  }
+
+  static Duration? _retryAfter(http.Response response) {
+    final String? raw = response.headers['retry-after'];
+    if (raw == null) return null;
+    final int? seconds = int.tryParse(raw.trim());
+    if (seconds == null || seconds < 0) return null;
+    // A short backoff: never let a server ask a chatting user to wait minutes.
+    return Duration(seconds: seconds.clamp(0, 2));
   }
 
   /// The assistant's sentence inside a `/api/chat` body: `message: {content}`.

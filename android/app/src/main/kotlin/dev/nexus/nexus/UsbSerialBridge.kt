@@ -88,7 +88,7 @@ class UsbSerialBridge(private val activity: MainActivity) {
                 )
             }
         } catch (e: Exception) {
-            Log.e(TAG, "list failed", e)
+            Log.e(TAG, "list failed" + " ($e.javaClass.simpleName)")
         }
         return out
     }
@@ -126,7 +126,7 @@ class UsbSerialBridge(private val activity: MainActivity) {
                 .findAllDrivers(usbManager)
                 .firstOrNull { it.device.deviceId == deviceId }
         } catch (e: Exception) {
-            Log.e(TAG, "findDriver failed", e)
+            Log.e(TAG, "findDriver failed" + " ($e.javaClass.simpleName)")
             null
         }
     }
@@ -155,7 +155,7 @@ class UsbSerialBridge(private val activity: MainActivity) {
             Log.i(TAG, "opened device $deviceId at $baud baud")
             result.success(true)
         } catch (e: Exception) {
-            Log.e(TAG, "open failed for $deviceId", e)
+            Log.e(TAG, "open failed for $deviceId" + " ($e.javaClass.simpleName)")
             try { ports.remove(deviceId)?.close() } catch (_: Exception) {}
             result.success(false)
         }
@@ -200,7 +200,7 @@ class UsbSerialBridge(private val activity: MainActivity) {
             port.write(bytes, 1000)
             true
         } catch (e: Exception) {
-            Log.e(TAG, "write failed for $deviceId", e)
+            Log.e(TAG, "write failed for $deviceId" + " ($e.javaClass.simpleName)")
             false
         }
     }

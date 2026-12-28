@@ -26,13 +26,30 @@ mixin _MeshRelay on _MeshBase {
   /// The request [lastIncomingAgentRequest] names, as the type that cannot be
   /// handled without answering it. Null when nothing is waiting, when the
   /// assistant view already dismissed it, or once it has been claimed.
-  IncomingAgentAction? _incomingAction;
+  final List<IncomingAgentAction> _incomingActions = <IncomingAgentAction>[];
+
+  /// Recently queued peer action request ids, so a retry of the same request
+  /// cannot run twice. Bounded and pruned by age.
+  final Map<String, int> _recentPeerActionIds = <String, int>{};
 
   /// In-flight replies keyed by request id. Completed by `agent.result` or a
   /// timeout, so a sender can await the remote's answer.
   final Map<String, Completer<AgentDispatchResult?>> _pendingAgentResults = {};
+  final Map<String, String> _pendingAgentPeers = {};
 
   final Map<String, Completer<BrainReply?>> _pendingBrainResults = {};
+  final Map<String, String> _pendingBrainPeers = {};
+
+  // One model call at a time per peer, at most two across all peers: a
+  // paired phone must not be able to queue an unbounded backlog of work.
+  final Map<String, int> _brainInFlight = {};
+  int _brainInFlightTotal = 0;
+
+  /// A model call may not hold its one-in-flight slot forever. The caller's
+  /// own timeout is usually shorter; this frees the slot even if the caller
+  /// vanished or the local model stalled.
+  @visibleForTesting
+  Duration brainAskTimeout = const Duration(seconds: 90);
 
   /// A node on our cable reported something — relay it to whichever peer
   /// asked (multi-hop), or note it locally.
@@ -81,8 +98,10 @@ mixin _MeshRelay on _MeshBase {
     final requestId = 'brain-${DateTime.now().microsecondsSinceEpoch}';
     final completer = Completer<BrainReply?>();
     _pendingBrainResults[requestId] = completer;
+    _pendingBrainPeers[requestId] = deviceId;
     Timer(timeout, () {
       final pending = _pendingBrainResults.remove(requestId);
+      _pendingBrainPeers.remove(requestId);
       if (pending != null && !pending.isCompleted) pending.complete(null);
     });
     final delivered = await _sendEnc(
@@ -108,6 +127,7 @@ mixin _MeshRelay on _MeshBase {
     );
     if (!delivered) {
       final pending = _pendingBrainResults.remove(requestId);
+      _pendingBrainPeers.remove(requestId);
       if (pending != null && !pending.isCompleted) pending.complete(null);
       return null;
     }
@@ -152,8 +172,10 @@ mixin _MeshRelay on _MeshBase {
     if (peer == null) return null;
     final completer = Completer<AgentDispatchResult?>();
     _pendingAgentResults[request.requestId] = completer;
+    _pendingAgentPeers[request.requestId] = deviceId;
     Timer(const Duration(seconds: 15), () {
       final pending = _pendingAgentResults.remove(request.requestId);
+      _pendingAgentPeers.remove(request.requestId);
       if (pending != null && !pending.isCompleted) pending.complete(null);
     });
     final delivered = await _sendEnc(
@@ -169,6 +191,7 @@ mixin _MeshRelay on _MeshBase {
     );
     if (!delivered) {
       final pending = _pendingAgentResults.remove(request.requestId);
+      _pendingAgentPeers.remove(request.requestId);
       if (pending != null && !pending.isCompleted) pending.complete(null);
       return null;
     }
@@ -192,18 +215,52 @@ mixin _MeshRelay on _MeshBase {
   /// without a person watching, and "we think this is probably them" is not a
   /// standard to spend that on.
   bool agentFrameProven(String id, {required bool encrypted}) =>
-      encrypted && _paired.containsKey(id) && _sessionKeys.containsKey(id);
+      encrypted &&
+      (_paired[id]?.pairingSecret.isNotEmpty ?? false) &&
+      _sessionKeys.containsKey(id);
+
+  /// A permission or proactive frame is acted on only from a paired device
+  /// with a real pairing secret and only when addressed to this device.
+  bool _isAcceptedSensitiveFrame(NexusMessage msg) =>
+      (_paired[msg.from]?.pairingSecret.isNotEmpty ?? false) &&
+      msg.to == identity.id;
 
   /// Claims the peer-initiated action that is waiting, if any.
   ///
   /// One owner: taking it clears [lastIncomingAgentRequest] as well, so a
   /// second surface cannot pick up a request the first one is already
   /// answering. Null on every call after the first.
+  /// Records a peer request id once. False means it was already seen.
+  bool _claimPeerActionId(String peerId, String requestId) {
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    const int ttlMs = 10 * 60 * 1000;
+    _recentPeerActionIds.removeWhere((String _, int at) => now - at > ttlMs);
+    final String key = '$peerId\u0000$requestId';
+    if (_recentPeerActionIds.containsKey(key)) return false;
+    if (_recentPeerActionIds.length >= 256) {
+      String oldestKey = _recentPeerActionIds.keys.first;
+      int oldest = _recentPeerActionIds[oldestKey]!;
+      for (final MapEntry<String, int> entry in _recentPeerActionIds.entries) {
+        if (entry.value < oldest) {
+          oldest = entry.value;
+          oldestKey = entry.key;
+        }
+      }
+      _recentPeerActionIds.remove(oldestKey);
+    }
+    _recentPeerActionIds[key] = now;
+    return true;
+  }
+
   IncomingAgentAction? takeIncomingAgentAction() {
-    final IncomingAgentAction? pending = _incomingAction;
-    if (pending == null) return null;
-    _incomingAction = null;
-    lastIncomingAgentRequest = null;
+    if (_incomingActions.isEmpty) return null;
+    final IncomingAgentAction pending = _incomingActions.removeAt(0);
+    if (_incomingActions.isEmpty) {
+      lastIncomingAgentRequest = null;
+    } else {
+      final IncomingAgentAction next = _incomingActions.first;
+      lastIncomingAgentRequest = {'from': next.from, 'request': next.request};
+    }
     return pending;
   }
 
@@ -239,11 +296,48 @@ mixin _MeshRelay on _MeshBase {
     );
   }
 
+  /// True only when the displayed peer request is still exactly this sender
+  /// and request id. A stale prompt uses this before it can act: if a newer
+  /// request replaced it, the old prompt must not approve the new one.
+  bool isCurrentIncomingAgentRequest(String from, String requestId) {
+    final raw = lastIncomingAgentRequest;
+    if (raw == null) return false;
+    if (raw['from'] != from) return false;
+    final request = raw['request'];
+    return request is AgentRequest &&
+        request.requestId == requestId &&
+        request.requestId.trim().isNotEmpty;
+  }
+
   /// The assistant answered the incoming request (approved or denied) — clear
-  /// it so the card disappears and the next request can show.
-  void dismissIncomingAgentRequest() {
-    lastIncomingAgentRequest = null;
+  /// it so the card disappears and the next request can show. When [from] and
+  /// [requestId] are given, only the exact current request is dismissed; a
+  /// stale answer leaves a newer prompt untouched.
+  bool dismissIncomingAgentRequest({String? from, String? requestId}) {
+    if (from != null || requestId != null) {
+      if (from == null || requestId == null) return false;
+      if (!isCurrentIncomingAgentRequest(from, requestId)) return false;
+    }
+    // Drop the matching claimed action, then surface the next queued request
+    // instead of merging two prompts into one card.
+    if (_incomingActions.isNotEmpty) {
+      final raw = lastIncomingAgentRequest;
+      final current = raw?['request'];
+      if (raw == null || current is! AgentRequest || current.requestId == requestId || requestId == null) {
+        _incomingActions.removeAt(0);
+      } else {
+        _incomingActions.removeWhere((a) =>
+            a.request.requestId == current.requestId && a.from == raw['from']);
+      }
+    }
+    if (_incomingActions.isEmpty) {
+      lastIncomingAgentRequest = null;
+    } else {
+      final next = _incomingActions.first;
+      lastIncomingAgentRequest = {'from': next.from, 'request': next.request};
+    }
     notifyListeners();
+    return true;
   }
 
   /// Sends a small command payload to a serial node — over our own cable, or
@@ -336,9 +430,15 @@ mixin _MeshRelay on _MeshBase {
       return;
     }
 
-    // Every frame is processed exactly once. A replay is the same bytes with
-    // the same id, so this is where a captured presence claim, clipboard push
-    // or agent instruction stops being a second event.
+    // Every frame is processed exactly once and must be fresh, plaintext or
+    // encrypted. A replay is the same bytes with the same id, so this is where
+    // a captured presence claim, clipboard push or agent instruction stops
+    // being a second event. A stale or undated frame is refused the same way
+    // on the PC and the phone.
+    if (msg.id.isEmpty || msg.ts <= 0) return;
+    if ((DateTime.now().millisecondsSinceEpoch - msg.ts).abs() > 120000) {
+      return;
+    }
     if (!_remember(msg.id)) {
       debugPrint('NEXUS mesh: dropped replayed ${msg.type} from ${msg.from}');
       return;
@@ -346,6 +446,7 @@ mixin _MeshRelay on _MeshBase {
 
     switch (msg.type) {
       case NexusMessage.ping:
+        if (msg.from.isEmpty || !isValidDeviceId(msg.from)) return;
         // A ping tells us who is talking, but being *told* is not knowing.
         // Presence and routes are state we act on, so they only move for a
         // peer that proves it holds the session key. An unproven claim is
@@ -377,7 +478,7 @@ mixin _MeshRelay on _MeshBase {
           'NEXUS mesh: ping <- ${msg.from} from ${sourceAddress ?? 'unknown'}'
           '${proven ? '' : ' (unproven)'}',
         );
-        if (port != null) {
+        if (port != null && port > 0 && port <= 65535) {
           await _learnAddress(
             msg.from,
             sourceAddress ?? '',
@@ -420,6 +521,7 @@ mixin _MeshRelay on _MeshBase {
         await _sendPlain(socket, pong);
 
       case NexusMessage.pong:
+        if (msg.from.isEmpty || !isValidDeviceId(msg.from)) return;
         // Same rule as the ping: a proven pong is what makes a peer online,
         // and only a proven pong may move where we reach it.
         final proven = await _presenceProven(msg, encrypted: encrypted);
@@ -444,7 +546,10 @@ mixin _MeshRelay on _MeshBase {
         final name = payload['name'] as String?;
         final port = (payload['port'] as num?)?.toInt();
         final ips = (payload['ips'] as List?)?.whereType<String>().toList();
-        if (port != null && name != null) {
+        if (port != null &&
+            name != null &&
+            port > 0 &&
+            port <= 65535) {
           await _learnAddress(
             msg.from,
             sourceAddress ?? '',
@@ -573,13 +678,29 @@ mixin _MeshRelay on _MeshBase {
         // permission is not granted is still shown as a request card — the
         // friendly permission card — and nothing runs until its owner taps
         // Allow.
-        if (!encrypted) return;
+        if (!encrypted || !_isAcceptedSensitiveFrame(msg)) return;
         final raw = msg.payload['request'];
         if (raw is! Map<String, dynamic>) break;
         try {
           final request = AgentRequest.fromJson(raw);
+          if (request.requestId.trim().isEmpty) break;
+          if (!_claimPeerActionId(msg.from, request.requestId)) {
+            debugPrint(
+              'NEXUS mesh: duplicate peer action ${request.action} from '
+              '${msg.from} ignored',
+            );
+            await sendAgentResult(
+              msg.from,
+              request.requestId,
+              const AgentDispatchResult(
+                status: AgentResultStatus.denied,
+                message: 'This request was already handled.',
+              ),
+            );
+            break;
+          }
           final NexusPermission required = permissionForAction(request.action);
-          _incomingAction = IncomingAgentAction(
+          final IncomingAgentAction incoming = IncomingAgentAction(
             (String requestId, AgentDispatchResult result) =>
                 sendAgentResult(msg.from, requestId, result),
             from: msg.from,
@@ -587,45 +708,67 @@ mixin _MeshRelay on _MeshBase {
             trusted: agentFrameProven(msg.from, encrypted: encrypted),
             policy: store.agentPolicy(request.action),
             requiredPermission: required,
-            permissionGranted: store.hasPermission(msg.from, required),
+            permissionGranted: deviceAllowsPermission(msg.from, required),
           );
-          lastIncomingAgentRequest = {'from': msg.from, 'request': request};
+          if (_incomingActions.length >= 16) {
+            debugPrint(
+              'NEXUS mesh: peer action queue full, refused ${request.action}'
+              ' from ${msg.from}',
+            );
+            break;
+          }
+          _incomingActions.add(incoming);
+          if (_incomingActions.length == 1) {
+            lastIncomingAgentRequest = {'from': msg.from, 'request': request};
+          }
           // One line the hardware can show: a request that reaches this device
           // but never becomes a card is otherwise invisible, because every
           // refusal downstream answers the sender instead of logging here.
           debugPrint(
             'NEXUS mesh: peer action ${request.action} from ${msg.from} '
-            '(${_incomingAction!.policy.name}, '
-            '${_incomingAction!.trusted ? 'proven' : 'unproven'}, '
+            '(${incoming.policy.name}, '
+            '${incoming.trusted ? 'proven' : 'unproven'}, '
             '${required.name} '
-            '${_incomingAction!.permissionGranted ? 'granted' : 'not granted'})',
+            '${incoming.permissionGranted ? 'granted' : 'not granted'})',
           );
           notifyListeners();
         } catch (error) {
           // Malformed request — drop it; never execute garbage.
-          debugPrint('NEXUS mesh: unreadable peer action from ${msg.from} ($error)');
+          debugPrint(
+            'NEXUS mesh: unreadable peer action from ${msg.from} (${error.runtimeType})',
+          );
         }
 
       case NexusMessage.permissionRequest:
-        if (!encrypted) return;
+        if (!encrypted || !_isAcceptedSensitiveFrame(msg)) return;
         await _handlePermissionRequest(msg);
 
       case NexusMessage.permissionAnswer:
-        if (!encrypted) return;
+        if (!encrypted || !_isAcceptedSensitiveFrame(msg)) return;
         await _handlePermissionAnswer(msg);
 
       case NexusMessage.permissionState:
-        if (!encrypted) return;
+        if (!encrypted || !_isAcceptedSensitiveFrame(msg)) return;
         await _handlePermissionState(msg);
+      case NexusMessage.scopeState:
+        if (!encrypted || !_isAcceptedSensitiveFrame(msg)) return;
+        await _handleScopeState(msg);
+      case NexusMessage.deviceRename:
+        if (!encrypted || !_isAcceptedSensitiveFrame(msg)) return;
+        await _handleDeviceRename(msg);
 
       case NexusMessage.chatSync:
-        if (!encrypted) return;
+        if (!encrypted || !_isAcceptedSensitiveFrame(msg)) return;
         await _handleChatSync(msg);
+
+      case NexusMessage.proactiveState:
+        if (!encrypted || !_isAcceptedSensitiveFrame(msg)) return;
+        await _handleProactiveState(msg);
 
       case NexusMessage.agentResult:
         // The remote device answered our action — complete the pending
         // future so the sender's UI can show the outcome.
-        if (!encrypted) return;
+        if (!encrypted || !_isAcceptedSensitiveFrame(msg)) return;
         final requestId = msg.payload['requestId']?.toString();
         if (requestId == null) break;
         final status = AgentResultStatus.values.firstWhere(
@@ -639,11 +782,14 @@ mixin _MeshRelay on _MeshBase {
           dispatch: text != null && text.isNotEmpty ? AgentMessage(text) : null,
           permission: msg.payload['permission']?.toString(),
         );
+        if (_pendingAgentPeers[requestId] != msg.from) break;
         final pending = _pendingAgentResults.remove(requestId);
+        _pendingAgentPeers.remove(requestId);
         if (pending != null && !pending.isCompleted) pending.complete(result);
         notifyListeners();
 
       case NexusMessage.brainAsk:
+        if (!encrypted || !_isAcceptedSensitiveFrame(msg)) return;
         // A peer delegated a conversation question to this device's brain.
         // Sharing this device's AI model is its own permission: without it the
         // asker gets the not-allowed sentence and this device's owner sees a
@@ -651,12 +797,26 @@ mixin _MeshRelay on _MeshBase {
         // without the permission) refuses honestly and quickly, so the asker
         // never waits out the timeout.
         if (!encrypted) return;
-        final brainRequestId = msg.payload['requestId']?.toString();
-        final system = msg.payload['system']?.toString();
-        if (brainRequestId == null || system == null) break;
+        final brainRequestId = msg.payload['requestId']?.toString().trim();
+        if (brainRequestId == null ||
+            brainRequestId.isEmpty ||
+            brainRequestId.length > 128) {
+          break;
+        }
+        final Object? rawSystem = msg.payload['system'];
+        if (rawSystem is! String ||
+            rawSystem.isEmpty ||
+            rawSystem.length > 8192) {
+          await sendBrainAnswer(msg.from, brainRequestId, (
+            text: null,
+            reachable: false,
+          ));
+          break;
+        }
+        final String system = rawSystem;
         final bool allowed =
-            store.hasPermission(msg.from, NexusPermission.shareAiModel) ||
-            store.hasPermission(msg.from, NexusPermission.answerHere);
+            deviceAllowsPermission(msg.from, NexusPermission.shareAiModel) ||
+            deviceAllowsPermission(msg.from, NexusPermission.answerHere);
         debugPrint(
           'NEXUS brain: ask from ${msg.from} allowed=$allowed '
           'request=$brainRequestId',
@@ -668,7 +828,10 @@ mixin _MeshRelay on _MeshBase {
             reason: 'to ask this device\'s AI model a question',
           );
           await sendBrainAnswer(msg.from, brainRequestId, (
-            text: _notAllowedYet(NexusPermission.shareAiModel),
+            text: scopeRefusalFor(
+              NexusPermission.shareAiModel,
+              msg.from,
+            ),
             reachable: true,
           ));
           break;
@@ -681,22 +844,73 @@ mixin _MeshRelay on _MeshBase {
           ));
           break;
         }
-        final history = <ChatTurn>[
-          for (final raw in (msg.payload['history'] as List?) ?? const [])
-            if (raw is Map<String, dynamic>)
-              (
-                role: raw['role']?.toString() ?? 'user',
-                content: raw['content']?.toString() ?? '',
-              ),
-        ];
-        // A generous output budget: thinking models such as Qwen3 can spend
-        // the whole default 300 tokens on hidden reasoning and return no text.
+        final Object? rawHistory = msg.payload['history'];
+        final List<ChatTurn> history = <ChatTurn>[];
+        int historyChars = 0;
+        bool historyOk = rawHistory == null || rawHistory is List;
+        if (rawHistory is List) {
+          if (rawHistory.length > 32) historyOk = false;
+          for (final Object? raw in rawHistory) {
+            if (!historyOk) break;
+            if (raw is! Map) {
+              historyOk = false;
+              break;
+            }
+            final Object? role = raw['role'];
+            final Object? content = raw['content'];
+            if (role is! String ||
+                (role != 'user' && role != 'assistant') ||
+                content is! String ||
+                content.length > 8192) {
+              historyOk = false;
+              break;
+            }
+            historyChars += content.length;
+            if (historyChars > 32768) {
+              historyOk = false;
+              break;
+            }
+            history.add((role: role, content: content));
+          }
+        }
+        if (!historyOk ||
+            (_brainInFlight[msg.from] ?? 0) >= 1 ||
+            _brainInFlightTotal >= 2) {
+          await sendBrainAnswer(msg.from, brainRequestId, (
+            text: null,
+            reachable: false,
+          ));
+          break;
+        }
+        _brainInFlight[msg.from] = (_brainInFlight[msg.from] ?? 0) + 1;
+        _brainInFlightTotal++;
+        BrainReply reply;
         final Stopwatch brainClock = Stopwatch()..start();
-        final reply = await responder.reply(
-          system: system,
-          history: history,
-          maxTokens: 1024,
-        );
+        try {
+          // A generous output budget: thinking models such as Qwen3 can spend
+          // the whole default 300 tokens on hidden reasoning and return no
+          // text. The timeout guarantees the slot comes back even if the
+          // model never answers.
+          reply = await responder
+              .reply(system: system, history: history, maxTokens: 1024)
+              .timeout(brainAskTimeout);
+        } on TimeoutException {
+          debugPrint('NEXUS brain: reply timed out');
+          reply = (text: null, reachable: false);
+        } catch (error) {
+          debugPrint('NEXUS brain: reply failed (${error.runtimeType})');
+          reply = (text: null, reachable: false);
+        } finally {
+          final int left = (_brainInFlight[msg.from] ?? 1) - 1;
+          if (left <= 0) {
+            _brainInFlight.remove(msg.from);
+          } else {
+            _brainInFlight[msg.from] = left;
+          }
+          _brainInFlightTotal = _brainInFlightTotal > 0
+              ? _brainInFlightTotal - 1
+              : 0;
+        }
         debugPrint(
           'NEXUS brain: reply in ${brainClock.elapsedMilliseconds}ms '
           'text=${reply.text?.length ?? 0} reachable=${reply.reachable}',
@@ -712,12 +926,14 @@ mixin _MeshRelay on _MeshBase {
 
       case NexusMessage.brainAnswer:
         // The peer's brain answered our delegated question.
-        if (!encrypted) return;
+        if (!encrypted || !_isAcceptedSensitiveFrame(msg)) return;
         final brainAnswerId = msg.payload['requestId']?.toString();
         if (brainAnswerId == null) break;
+        if (_pendingBrainPeers[brainAnswerId] != msg.from) break;
         final answerText = msg.payload['text']?.toString();
         final reachable = msg.payload['reachable'] == true;
         final brainPending = _pendingBrainResults.remove(brainAnswerId);
+        _pendingBrainPeers.remove(brainAnswerId);
         if (brainPending != null && !brainPending.isCompleted) {
           brainPending.complete(
             answerText == null || answerText.isEmpty
@@ -727,21 +943,23 @@ mixin _MeshRelay on _MeshBase {
         }
 
       case NexusMessage.agentLearned:
-        if (!encrypted) return;
+        if (!encrypted || !_isAcceptedSensitiveFrame(msg)) return;
         await _handleSyncedLearned(msg);
       case NexusMessage.agentFact:
-        if (!encrypted) return;
+        if (!encrypted || !_isAcceptedSensitiveFrame(msg)) return;
         await _handleSyncedFact(msg);
       case NexusMessage.agentReminder:
-        if (!encrypted) return;
+        if (!encrypted || !_isAcceptedSensitiveFrame(msg)) return;
         await _handleSyncedReminder(msg);
       case NexusMessage.agentDefault:
-        if (!encrypted) return;
+        if (!encrypted || !_isAcceptedSensitiveFrame(msg)) return;
         await _handleSyncedDefault(msg);
       case NexusMessage.agentProfile:
-        if (!encrypted) return;
+        if (!encrypted || !_isAcceptedSensitiveFrame(msg)) return;
         await _handleSyncedProfile(msg);
+      case NexusMessage.agentRoutine:
+        if (!encrypted || !_isAcceptedSensitiveFrame(msg)) return;
+        await _handleSyncedRoutine(msg);
     }
   }
-
 }

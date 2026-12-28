@@ -69,7 +69,7 @@ MusicHit? parseDeezerHit(String body) {
   if (data.isEmpty) return null;
   final track = data.first;
   final title = track['title']?.toString();
-  final artist = ((track['artist'] as Map?)?? {})['name']?.toString();
+  final artist = ((track['artist'] as Map?) ?? {})['name']?.toString();
   final url = track['link']?.toString();
   final preview = track['preview']?.toString();
   if (title == null || title.isEmpty || url == null || url.isEmpty) {

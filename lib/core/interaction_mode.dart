@@ -108,7 +108,7 @@ class InteractionModeSetting extends ChangeNotifier {
       final SharedPreferences prefs = await SharedPreferences.getInstance();
       _mode = InteractionModeCopy.byId(prefs.getString(key));
     } catch (error) {
-      debugPrint('MODE: no preferences store ($error)');
+      debugPrint('MODE: no preferences store (${error.runtimeType})');
       // No store means no place to keep an answer, so the question is not
       // asked: a first-run screen the user cannot get past is worse than
       // starting conversational and offering the choice in Settings.
@@ -127,7 +127,7 @@ class InteractionModeSetting extends ChangeNotifier {
       final SharedPreferences prefs = await SharedPreferences.getInstance();
       await prefs.setString(key, mode.name);
     } catch (error) {
-      debugPrint('MODE: could not store the choice ($error)');
+      debugPrint('MODE: could not store the choice (${error.runtimeType})');
     }
   }
 
@@ -140,7 +140,7 @@ class InteractionModeSetting extends ChangeNotifier {
       final SharedPreferences prefs = await SharedPreferences.getInstance();
       await prefs.remove(key);
     } catch (error) {
-      debugPrint('MODE: could not clear the choice ($error)');
+      debugPrint('MODE: could not clear the choice (${error.runtimeType})');
     }
   }
 }

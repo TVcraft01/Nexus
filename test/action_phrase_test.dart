@@ -22,17 +22,26 @@ void main() {
 
   group('the settings a phone can be asked for', () {
     test('volume, in the words a person uses', () {
-      expect(read('set volume to 30'), 'set_volume level=30');
-      expect(read('set the volume to 30'), 'set_volume level=30');
-      expect(read('volume 100'), 'set_volume level=100');
-      expect(read('volume 0'), 'set_volume level=0');
+      expect(read('set volume to 30'), 'set_volume mode=set,level=30');
+      expect(
+        read('set the volume to 30'),
+        'set_volume mode=set,level=30',
+      );
+      expect(read('volume 100'), 'set_volume mode=set,level=100');
+      expect(read('volume 0'), 'set_volume mode=set,level=0');
     });
 
     test('brightness, with the verb the phone was actually asked with', () {
-      expect(read('set brightness to 60'), 'set_brightness level=60');
-      expect(read('set the brightness to 20'), 'set_brightness level=20');
-      expect(read('brightness 100'), 'set_brightness level=100');
-      expect(read('brightness 60%'), 'set_brightness level=60');
+      expect(
+        read('set brightness to 60'),
+        'set_brightness mode=set,level=60',
+      );
+      expect(
+        read('set the brightness to 20'),
+        'set_brightness mode=set,level=20',
+      );
+      expect(read('brightness 100'), 'set_brightness mode=set,level=100');
+      expect(read('brightness 60%'), 'set_brightness mode=set,level=60');
     });
 
     test('the two radios, both ways', () {
@@ -59,11 +68,15 @@ void main() {
       expect(read('wifi'), 'prose');
     });
 
-    test('a relative step is not a level', () {
+    test('a relative step is not a guessed level', () {
+      // Brightness cannot step here, so those stay with the model. Volume can:
+      // the phone's volume key gets a step mode with no made-up level.
       expect(read('brighter'), 'prose');
       expect(read('dimmer'), 'prose');
-      expect(read('volume up'), 'prose');
-      expect(read('louder'), 'prose');
+      expect(read('volume up'), 'set_volume mode=up');
+      expect(read('louder'), 'set_volume mode=up');
+      expect(read('volume down'), 'set_volume mode=down');
+      expect(read('quieter'), 'set_volume mode=down');
     });
 
     test('a level out of range is refused, not clamped', () {

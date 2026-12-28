@@ -143,7 +143,7 @@ class VisionBridge(private val context: Context) : MethodChannel.MethodCallHandl
         InputImage.fromFilePath(context, Uri.fromFile(File(path)))
 
     private fun fail(result: MethodChannel.Result, code: String, error: Throwable) {
-        Log.w(TAG, "$code: ${error.message}")
+        Log.w(TAG, "$code: ${error.javaClass.simpleName}")
         val message = error.message ?: "Could not read the image"
         main.post { result.error(code, message, null) }
     }

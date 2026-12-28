@@ -98,8 +98,9 @@ void main() {
         );
       }
       // Ten originals plus `restart_song`, which is the one transport the
-      // phone has no keycode for and so cannot be left to the model either.
-      expect(kFastPathActionNames, hasLength(11));
+      // phone has no keycode for and so cannot be left to the model either,
+      // plus the two music-file routes.
+      expect(kFastPathActionNames, hasLength(21));
     });
 
     test('the composed prompt asks for thoughts, then the action rules', () {
@@ -514,6 +515,30 @@ void main() {
       expect(phone.calls.last.$2, <String, dynamic>{'what': 'timers'});
     });
 
+    test(
+      'swipe left and right send the matching direction and reply',
+      () async {
+        final _Recorder phone = _Recorder();
+        final DeviceSystemActions actions = DeviceSystemActions(backend: phone);
+
+        phone.reply = const ActionResult(true, 'Swiped left.');
+        final SystemActionOutcome left = await actions.execute(
+          const SystemActionCall('swipe_left'),
+        );
+        expect(phone.calls.last.$1, 'phoneGesture');
+        expect(phone.calls.last.$2, <String, dynamic>{'direction': 'left'});
+        expect(left.message, 'Swiped left.');
+
+        phone.reply = const ActionResult(true, 'Swiped right.');
+        final SystemActionOutcome right = await actions.execute(
+          const SystemActionCall('swipe_right'),
+        );
+        expect(phone.calls.last.$1, 'phoneGesture');
+        expect(phone.calls.last.$2, <String, dynamic>{'direction': 'right'});
+        expect(right.message, 'Swiped right.');
+      },
+    );
+
     test('a joke is answered here, without troubling the phone', () async {
       final _Recorder phone = _Recorder();
       final DeviceSystemActions actions = DeviceSystemActions(
@@ -733,24 +758,27 @@ void main() {
       );
     });
 
-    test('a torch toggle reports the state the phone actually reached', () async {
-      final _Recorder phone = _Recorder()
-        ..reply = const ActionResult(
-          true,
-          'Flashlight off.',
-          data: {'state': 'off'},
+    test(
+      'a torch toggle reports the state the phone actually reached',
+      () async {
+        final _Recorder phone = _Recorder()
+          ..reply = const ActionResult(
+            true,
+            'Flashlight off.',
+            data: {'state': 'off'},
+          );
+        final DeviceSystemActions actions = DeviceSystemActions(backend: phone);
+
+        final SystemActionOutcome outcome = await actions.execute(
+          const SystemActionCall('set_flashlight', {'state': 'toggle'}),
         );
-      final DeviceSystemActions actions = DeviceSystemActions(backend: phone);
 
-      final SystemActionOutcome outcome = await actions.execute(
-        const SystemActionCall('set_flashlight', {'state': 'toggle'}),
-      );
-
-      expect(phone.calls.single.$1, AgentActions.flashlightToggle);
-      expect(phone.calls.single.$2, <String, dynamic>{'mode': 'toggle'});
-      expect(outcome.ok, isTrue);
-      expect(outcome.message, 'Flashlight off.');
-    });
+        expect(phone.calls.single.$1, AgentActions.flashlightToggle);
+        expect(phone.calls.single.$2, <String, dynamic>{'mode': 'toggle'});
+        expect(outcome.ok, isTrue);
+        expect(outcome.message, 'Flashlight off.');
+      },
+    );
 
     test('the line it puts in the thread is the short one for the three it '
         'knows completely', () async {

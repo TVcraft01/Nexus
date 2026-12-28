@@ -367,6 +367,7 @@ void main() {
       required int routeToA,
       required int routeToB,
       required bool useIroh,
+      bool liveRouteToA = false,
     }) async {
       storeA = newStore(portA);
       storeB = newStore(portB);
@@ -414,18 +415,30 @@ void main() {
       meshA.attachIroh(linkA);
       meshB.attachIroh(linkB);
       await meshA.start();
+      if (liveRouteToA) {
+        // Point B at the port A actually bound. On a machine where 51820 is
+        // free A binds 51820 instead of [portA]; on a machine where it is busy
+        // A falls back to [portA]. This keeps the LAN test deterministic.
+        final Map<String, dynamic> row = Map<String, dynamic>.of(
+          storeB.pairedDevices.firstWhere((Map<String, dynamic> r) => r['id'] == 'device-a'),
+        );
+        row['port'] = meshA.port;
+        storeB.upsertPaired(row);
+        await storeB.save();
+      }
       await meshB.start();
     }
 
     test('the LAN path answers first, and iroh is never dialled', () async {
-      final int portA = await _deadPort();
       await buildMeshes(
-        portA: portA,
+        portA: await _deadPort(),
         portB: await _deadPort(),
-        // B's row for A points at A's real listener: the LAN route works.
-        routeToA: portA,
+        // B's row for A is updated to A's real listener after startup, so
+        // port 51820 being free or busy cannot change the result.
+        routeToA: await _deadPort(),
         routeToB: await _deadPort(),
         useIroh: true,
+        liveRouteToA: true,
       );
 
       final BrainReply? reply = await meshB.requestBrainAnswer(

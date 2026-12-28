@@ -82,7 +82,7 @@ object WakeWordAudio {
                 minBuf * 2,
             )
         } catch (e: Exception) {
-            Log.e(TAG, "wake: cannot open the microphone", e)
+            Log.e(TAG, "wake: cannot open the microphone" + " ($e.javaClass.simpleName)")
             return false
         }
         if (rec.state != AudioRecord.STATE_INITIALIZED) {
@@ -93,7 +93,7 @@ object WakeWordAudio {
         try {
             rec.startRecording()
         } catch (e: Exception) {
-            Log.e(TAG, "wake: startRecording refused", e)
+            Log.e(TAG, "wake: startRecording refused" + " ($e.javaClass.simpleName)")
             runCatching { rec.release() }
             return false
         }
@@ -140,16 +140,19 @@ object WakeWordAudio {
                 val n = try {
                     rec.read(shorts, 0, shorts.size)
                 } catch (e: Exception) {
-                    Log.w(TAG, "wake: mic read failed, stopping", e)
+                    Log.w(TAG, "wake: mic read failed, stopping" + " ($e.javaClass.simpleName)")
                     break
                 }
                 if (n < 0) {
                     Log.w(TAG, "wake: mic read error $n, stopping")
                     break
                 }
-                if (n == 0) continue
+                if (n <= 0) continue
+                // Never write past the fixed buffer, even if a broken HAL
+                // reports more samples than requested.
+                val count = minOf(n, shorts.size)
                 // Little-endian pack: Dart rebuilds Int16List the same way.
-                for (i in 0 until n) {
+                for (i in 0 until count) {
                     val s = shorts[i].toInt()
                     bytes[i * 2] = (s and 0xFF).toByte()
                     bytes[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
@@ -159,7 +162,7 @@ object WakeWordAudio {
                 // chunk. Hand each chunk to the main looper instead; a send
                 // failure means the activity (and its Dart engine) is gone —
                 // scoring stopped, so capturing must stop too.
-                val payload = bytes.copyOf(n * 2)
+                val payload = bytes.copyOf(count * 2)
                 main.post {
                     if (sink == null) {
                         sinkFailed.set(true)
@@ -168,7 +171,7 @@ object WakeWordAudio {
                     try {
                         sink.success(payload)
                     } catch (e: Exception) {
-                        Log.w(TAG, "wake: sink send failed", e)
+                        Log.w(TAG, "wake: sink send failed" + " ($e.javaClass.simpleName)")
                         sinkFailed.set(true)
                     }
                 }
@@ -236,6 +239,7 @@ object WakeWordAudio {
                 silence,
             )
             .setOngoing(true)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .build()

@@ -13,6 +13,7 @@ import 'package:flutter/services.dart' show HapticFeedback;
 
 import '../core/capability.dart';
 import '../core/network_info.dart' show isTailscaleIp;
+import '../core/pair_scope.dart';
 import '../mesh/connection_supervisor.dart';
 import '../mesh/discovery.dart';
 import '../mesh/mesh_service.dart';
@@ -393,6 +394,13 @@ class _PairedRow extends StatelessWidget {
             'Offline · last seen ${_timeAgo(lastSeen)}',
           );
 
+    final scopes = mesh.deviceScopes(device.id);
+    final scopeText = scopes.isEmpty
+        ? 'No access yet'
+        : scopes.map((s) => s.label).join(', ');
+    // A legacy row with no scope record keeps its old subtitle; a pairing made
+    // under the tick-box model always shows its scope on the list.
+    final bool hasScope = mesh.store.hasExplicitScope(device.id);
     return NexusRow(
       minHeight: NexusSize.row,
       onTap: () {
@@ -406,8 +414,12 @@ class _PairedRow extends StatelessWidget {
       ),
       title: device.name,
       subtitle: stateInGraph
-          ? platformLabel(device.platform)
-          : '${platformLabel(device.platform)} · $status',
+          ? (hasScope
+              ? '${platformLabel(device.platform)} · $scopeText'
+              : platformLabel(device.platform))
+          : (hasScope
+              ? '${platformLabel(device.platform)} · $scopeText · $status'
+              : '${platformLabel(device.platform)} · $status'),
       chevron: true,
       // Only when this row is the state's only home. The dot reinforces the
       // words; it does not get to repeat them — the rule the phone taught this
@@ -495,9 +507,22 @@ class _DeviceDetailSheetState extends State<_DeviceDetailSheet> {
   MeshService get mesh => widget.mesh;
   PairedDevice get device => widget.device;
 
+  Future<void> _changeScopes() async {
+    final current = mesh.deviceScopes(device.id).toSet();
+    final picked = await showScopeChangeDialog(
+      context,
+      deviceName: device.name,
+      initial: current,
+    );
+    if (picked == null || !mounted) return;
+    await mesh.setDeviceScopes(device.id, picked, freshYes: true);
+    if (mounted) setState(() {});
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = NexusPalette.of(context);
+    final scopes = mesh.deviceScopes(device.id);
     final online = mesh.isOnline(device.id);
     final visible = mesh.isVisible(device.id);
     final lastSeen = mesh.lastSeenAt(device.id);
@@ -598,6 +623,58 @@ class _DeviceDetailSheetState extends State<_DeviceDetailSheet> {
                   ],
                 ),
               ],
+              const SizedBox(height: NexusSpace.xl),
+              Text(
+                'What this device may do'.toUpperCase(),
+                style: Theme.of(context).textTheme.labelSmall,
+              ),
+              const SizedBox(height: NexusSpace.sm),
+              Text(
+                'Nothing outside the ticked boxes is allowed. Changing these takes a fresh yes.',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: palette.textSecondary,
+                ),
+              ),
+              const SizedBox(height: NexusSpace.sm),
+              for (final scope in PairScope.values)
+                InkWell(
+                  key: ValueKey<String>('scope-row-${device.id}-${scope.name}'),
+                  onTap: _changeScopes,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Row(
+                      children: <Widget>[
+                        Checkbox(
+                          key: ValueKey<String>(
+                            'scope-checkbox-${device.id}-${scope.name}',
+                          ),
+                          value: scopes.contains(scope),
+                          onChanged: (_) => _changeScopes(),
+                        ),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Text(scope.label),
+                              Text(
+                                scope.description,
+                                style: Theme.of(context).textTheme.bodySmall
+                                    ?.copyWith(color: palette.textSecondary),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              const SizedBox(height: NexusSpace.md),
+              OutlinedButton.icon(
+                key: ValueKey<String>('scope-edit-${device.id}'),
+                onPressed: _changeScopes,
+                icon: const Icon(Icons.tune_rounded, size: 18),
+                label: const Text('Change what this device may do'),
+              ),
               const SizedBox(height: NexusSpace.xl),
               NexusGroup(
                 children: [
@@ -1450,7 +1527,19 @@ Future<void> _renamePairedDevice(
     builder: (_) => _RenameDeviceDialog(initialName: device.name),
   );
   if (name == null || name.isEmpty) return;
-  await mesh.renamePairedDevice(device.id, name);
+  final Object? result = await (mesh.renamePairedDevice as dynamic)(
+    device.id,
+    name,
+  ) as Object?;
+  if (result == false && context.mounted) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'That name cannot be used. Pick a name that is not empty or a copy of another device.',
+        ),
+      ),
+    );
+  }
 }
 
 Future<bool?> _confirmForget(BuildContext context, PairedDevice device) {

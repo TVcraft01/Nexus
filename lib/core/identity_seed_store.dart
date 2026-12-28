@@ -46,9 +46,7 @@ class PlatformIdentitySeedStore implements IdentitySeedStore {
     : _storage =
           storage ??
           FlutterSecureStorage(
-            aOptions: const AndroidOptions(
-              storageNamespace: storageNamespace,
-            ),
+            aOptions: const AndroidOptions(storageNamespace: storageNamespace),
           );
 
   @override
@@ -90,8 +88,10 @@ class FileIdentitySeedStore implements IdentitySeedStore {
   Future<File> _file() async {
     if (explicitPath != null) return File(explicitPath!);
     final dir = await getApplicationSupportDirectory();
-    return File('${dir.path}${Platform.pathSeparator}nexus'
-        '${Platform.pathSeparator}$fileName');
+    return File(
+      '${dir.path}${Platform.pathSeparator}nexus'
+      '${Platform.pathSeparator}$fileName',
+    );
   }
 
   @override
@@ -166,7 +166,9 @@ class FallbackIdentitySeedStore implements IdentitySeedStore {
         return await primary.read();
       } catch (e) {
         _primaryDown = true;
-        debugPrint('NEXUS identity: platform store unavailable (${e.runtimeType})');
+        debugPrint(
+          'NEXUS identity: platform store unavailable (${e.runtimeType})',
+        );
       }
     }
     return fallback.read();
@@ -182,7 +184,9 @@ class FallbackIdentitySeedStore implements IdentitySeedStore {
         return;
       } catch (e) {
         _primaryDown = true;
-        debugPrint('NEXUS identity: platform store unavailable (${e.runtimeType})');
+        debugPrint(
+          'NEXUS identity: platform store unavailable (${e.runtimeType})',
+        );
       }
     }
     await fallback.write(identity);

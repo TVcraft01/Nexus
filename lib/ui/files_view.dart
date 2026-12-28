@@ -7,6 +7,7 @@ import 'package:flutter/cupertino.dart'
         CupertinoActionSheetAction,
         CupertinoActivityIndicator,
         CupertinoAlertDialog,
+        CupertinoColors,
         CupertinoDialogAction,
         CupertinoSearchTextField,
         CupertinoSliverRefreshControl,
@@ -14,9 +15,14 @@ import 'package:flutter/cupertino.dart'
 import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart' show SpringSimulation;
-import 'package:flutter/services.dart' show HapticFeedback;
+import 'package:flutter/services.dart'
+    show
+        HapticFeedback,
+        LengthLimitingTextInputFormatter,
+        TextInputFormatter;
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 
+import '../core/file_path_limits.dart';
 import '../mesh/mesh_service.dart';
 import 'components/nexus_ui.dart'
     show
@@ -427,7 +433,12 @@ class _FilesViewState extends State<FilesView> {
       context: context,
       builder: (_) => _RenameFileDialog(initialName: entry.name),
     );
-    if (name == null || name.isEmpty || name == entry.name || !mounted) return;
+    if (name == null ||
+        !isSafeEntryName(name) ||
+        name == entry.name ||
+        !mounted) {
+      return;
+    }
     final destination = _joinPath(_path, name);
     setState(() => _operating.add(entry.path));
     final result = await widget.mesh.operateRemoteFile(
@@ -1566,6 +1577,7 @@ class _RenameFileDialogState extends State<_RenameFileDialog> {
   late final TextEditingController _controller = TextEditingController(
     text: widget.initialName,
   );
+  String? _error;
 
   @override
   void dispose() {
@@ -1573,7 +1585,14 @@ class _RenameFileDialogState extends State<_RenameFileDialog> {
     super.dispose();
   }
 
-  void _submit() => Navigator.pop(context, _controller.text.trim());
+  void _submit() {
+    final String name = _controller.text.trim();
+    if (!isSafeEntryName(name)) {
+      setState(() => _error = 'Use one plain name, up to 180 characters.');
+      return;
+    }
+    Navigator.pop(context, name);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1581,11 +1600,30 @@ class _RenameFileDialogState extends State<_RenameFileDialog> {
       title: const Text('Rename'),
       content: Padding(
         padding: const EdgeInsets.only(top: NexusSpace.md),
-        child: CupertinoTextField(
-          controller: _controller,
-          autofocus: true,
-          placeholder: 'New name',
-          onSubmitted: (_) => _submit(),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            CupertinoTextField(
+              controller: _controller,
+              autofocus: true,
+              placeholder: 'New name',
+              inputFormatters: <TextInputFormatter>[
+                LengthLimitingTextInputFormatter(kMaxEntryNameChars),
+              ],
+              onSubmitted: (_) => _submit(),
+            ),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  _error!,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: CupertinoColors.systemRed.resolveFrom(context),
+                  ),
+                ),
+              ),
+          ],
         ),
       ),
       actions: [

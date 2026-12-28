@@ -21,6 +21,7 @@ import 'package:nexus/split/split_models.dart';
 import 'package:nexus/split/split_lab_service.dart';
 import 'package:nexus/split/split_metrics.dart';
 import 'package:nexus/split/split_protocol.dart';
+import 'package:nexus/core/secret_store.dart';
 
 /// In-memory byte pipe that reports a close to the far end too.
 class _Pipe implements IrohPipe {
@@ -506,6 +507,7 @@ class _FakeRealSuffix implements SplitSuffixCompute {
 }
 
 void main() {
+  SecureSecrets.setStoreForTesting(MemorySecretStore());
   test('store defaults the lab off', () async {
     final Directory tmp = await Directory.systemTemp.createTemp('nexus_split_off');
     final NexusStore store = NexusStore(explicitPath: '${tmp.path}/s.json');

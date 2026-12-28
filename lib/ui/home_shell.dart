@@ -261,7 +261,7 @@ class _HomeShellState extends State<HomeShell> {
         });
       }
     } catch (e) {
-      debugPrint('NEXUS updater: ${e.runtimeType}: $e');
+      debugPrint('NEXUS updater: ${e.runtimeType}: ${e.runtimeType}');
       setState(() {
         _applying = false;
         _updateError = 'The update failed. Check your connection and try again.';

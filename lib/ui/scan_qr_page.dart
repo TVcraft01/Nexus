@@ -55,11 +55,11 @@ class _ScanQrPageState extends State<ScanQrPage> {
   void _onDetect(BarcodeCapture capture) {
     for (final barcode in capture.barcodes) {
       // rawValue is the source of truth: some scanner builds hand back a
-      // parsed URL/display string instead — log both and prefer raw.
+      // parsed URL/display string instead — prefer raw, never log it (a
+      // pairing QR is a secret).
       final raw = barcode.rawValue ?? barcode.displayValue;
       debugPrint(
-        'NEXUS scan: raw=${raw == null ? '<null>' : raw.length > 120 ? '${raw.substring(0, 120)}…' : raw} '
-        'format=${barcode.format} type=${barcode.type}',
+        'NEXUS scan: code seen format=${barcode.format} type=${barcode.type}',
       );
       if (raw == null) continue;
       if (widget.offline) {
@@ -74,8 +74,7 @@ class _ScanQrPageState extends State<ScanQrPage> {
       final qr = QrPairingToken.parse(raw);
       if (qr != null) {
         debugPrint(
-          'NEXUS scan: v2 qr pid=${qr.pairingId} code=${qr.code} '
-          '(request only — no data read, no pairing yet)',
+          'NEXUS scan: v2 qr (request only — no data read, no pairing yet)',
         );
         Navigator.pop(context, qr);
         return;
@@ -118,7 +117,7 @@ class _ScanQrPageState extends State<ScanQrPage> {
             controller: _controller,
             onDetect: _onDetect,
             errorBuilder: (context, error) {
-              debugPrint('NEXUS scan: camera error $error');
+              debugPrint('NEXUS scan: camera error ${error.runtimeType}');
               return Center(
               child: Padding(
                 padding: const EdgeInsets.all(NexusSpace.xxl),

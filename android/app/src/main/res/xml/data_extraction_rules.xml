@@ -6,19 +6,65 @@
   the same in both, and `test/android_backup_rules_test.dart` fails if either
   file stops listing them or the manifest stops pointing at the pair.
 
-    file        nexus/state.json                  the app's plain JSON store
+    file        .                                  the whole app-support folder:
+                                                       state/TLS key, identity seed, agents,
+                                                       agent run log/revert state, models
+    file        nexus (includes nexus/state.json)  the app's JSON store and TLS link key
+    root        app_flutter                         Flutter documents dir in root domain:
+                                                       attachments, received files, chat/memory,
+                                                       nexus.log and other private documents
+    file        attachments                       saved photos and documents (legacy path)
+    file        nexus.log                         diagnostic log (internal legacy path)
+    external    nexus.log                         diagnostic log (app external)
     sharedpref  nexus.xml                         secure store data (namespace `nexus`)
-    sharedpref  FlutterSecureKeyStorage:nexus.xml  the namespace's wrapped key
+    sharedpref  FlutterSecureKeyStorage:nexus.xml the namespace's wrapped key
+    sharedpref  FlutterSecureStorageConfiguration:nexus.xml  secure store config
+    sharedpref  FlutterSharedPreferences.xml        Flutter settings/legacy data
+    sharedpref  nexus_reminders.xml                 private time reminder text
+    sharedpref  nexus_location_reminders.xml        private place reminder text
+    sharedpref  nexus_reminders_shown.xml           reminder notification ids
+    sharedpref  nexus_wake.xml                       wake-word settings (owner turns on again)
+    external    .                                    whole app-specific external folder
 -->
 <data-extraction-rules>
     <cloud-backup>
+        <exclude domain="file" path="." />
         <exclude domain="file" path="nexus/state.json" />
+        <exclude domain="file" path="nexus" />
+        <exclude domain="root" path="app_flutter" />
+        <exclude domain="file" path="attachments" />
+        <exclude domain="file" path="app_flutter/attachments" />
+        <exclude domain="file" path="nexus.log" />
+        <exclude domain="file" path="app_flutter/nexus.log" />
+        <exclude domain="external" path="nexus.log" />
+        <exclude domain="external" path="." />
         <exclude domain="sharedpref" path="nexus.xml" />
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage:nexus.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureStorageConfiguration:nexus.xml" />
+        <exclude domain="sharedpref" path="FlutterSharedPreferences.xml" />
+        <exclude domain="sharedpref" path="nexus_reminders.xml" />
+        <exclude domain="sharedpref" path="nexus_location_reminders.xml" />
+        <exclude domain="sharedpref" path="nexus_reminders_shown.xml" />
+        <exclude domain="sharedpref" path="nexus_wake.xml" />
     </cloud-backup>
     <device-transfer>
+        <exclude domain="file" path="." />
         <exclude domain="file" path="nexus/state.json" />
+        <exclude domain="file" path="nexus" />
+        <exclude domain="root" path="app_flutter" />
+        <exclude domain="file" path="attachments" />
+        <exclude domain="file" path="app_flutter/attachments" />
+        <exclude domain="file" path="nexus.log" />
+        <exclude domain="file" path="app_flutter/nexus.log" />
+        <exclude domain="external" path="nexus.log" />
+        <exclude domain="external" path="." />
         <exclude domain="sharedpref" path="nexus.xml" />
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage:nexus.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureStorageConfiguration:nexus.xml" />
+        <exclude domain="sharedpref" path="FlutterSharedPreferences.xml" />
+        <exclude domain="sharedpref" path="nexus_reminders.xml" />
+        <exclude domain="sharedpref" path="nexus_location_reminders.xml" />
+        <exclude domain="sharedpref" path="nexus_reminders_shown.xml" />
+        <exclude domain="sharedpref" path="nexus_wake.xml" />
     </device-transfer>
 </data-extraction-rules>

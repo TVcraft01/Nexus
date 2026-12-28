@@ -147,6 +147,28 @@ String _sha256Hex(List<int> bytes) => Sha256()
     .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
     .join();
 
+List<int> _gguf(int length, {int seed = 0}) {
+  if (length < 32) throw ArgumentError('need 32 bytes');
+  final List<int> out = List<int>.generate(
+    length,
+    (int i) => (i * 7 + seed) % 251,
+  );
+  out[0] = 0x47;
+  out[1] = 0x47;
+  out[2] = 0x55;
+  out[3] = 0x46;
+  out[4] = 3;
+  out[5] = 0;
+  out[6] = 0;
+  out[7] = 0;
+  for (int i = 8; i < 24; i++) {
+    out[i] = (i == 8 || i == 16) ? 1 : 0;
+  }
+  return out;
+}
+
+final List<int> _deviceModelBytes = _gguf(32, seed: 4);
+
 /// A device with a model directory (and no model in it, unless a test writes
 /// one) and the service that would use it.
 class _Device {
@@ -155,8 +177,8 @@ class _Device {
         model: LlmModel(
           name: 'model',
           url: 'http://127.0.0.1:1/model.gguf',
-          sha256: _sha256Hex(const <int>[1, 2, 3]),
-          bytes: 3,
+          sha256: _sha256Hex(_deviceModelBytes),
+          bytes: _deviceModelBytes.length,
         ),
         directory: () async => dir,
       );
@@ -168,7 +190,7 @@ class _Device {
   File get file => File('${dir.path}/model.gguf');
 
   /// A model file, as a finished download would leave one.
-  void writeModel() => file.writeAsBytesSync(<int>[1, 2, 3]);
+  void writeModel() => file.writeAsBytesSync(_deviceModelBytes);
 
   /// The clock every system turn is stamped with, so the sentence a test
   /// asserts does not depend on when the suite ran.
@@ -309,8 +331,8 @@ void main() {
     test('a model that does not fit in memory is refused before it loads', () async {
       final device = _device();
       device.writeModel();
-      // Four bytes free against a three-byte model: the guard asks for 1.5× the
-      // file, so five, and refuses. Deliberately absurd numbers — the point is
+      // Four bytes free against a 32-byte model: the guard asks for 1.5× the
+      // file, so 48, and refuses. Deliberately absurd numbers — the point is
       // the arithmetic and the *order*, not the phone.
       final service = device.service(availableMemory: () async => 4);
 
@@ -319,7 +341,7 @@ void main() {
         throwsA(
           isA<InsufficientMemoryException>()
               .having((e) => e.freeBytes, 'freeBytes', 4)
-              .having((e) => e.neededBytes, 'neededBytes', 5)
+              .having((e) => e.neededBytes, 'neededBytes', 48)
               .having(
                 (e) => e.message,
                 'message',
@@ -482,7 +504,7 @@ void main() {
     test(
       'downloads model.gguf with progress, verifies it, keeps no part',
       () async {
-        final payload = List<int>.generate(64 * 1024, (i) => i % 251);
+        final payload = _gguf(64 * 1024, seed: 7);
         final server = await _serve(payload);
         final dir = Directory.systemTemp.createTempSync('nexus_model_download');
         addTearDown(() {
@@ -520,10 +542,8 @@ void main() {
     );
 
     test('a file that fails its hash is discarded and never loaded', () async {
-      final promised = List<int>.generate(4096, (i) => i % 97);
-      final server = await _serve(
-        List<int>.generate(4096, (i) => (i * 3) % 97),
-      );
+      final promised = _gguf(4096, seed: 11);
+      final server = await _serve(_gguf(4096, seed: 13));
       final dir = Directory.systemTemp.createTempSync('nexus_model_bad_hash');
       addTearDown(() {
         if (dir.existsSync()) dir.deleteSync(recursive: true);
@@ -553,7 +573,7 @@ void main() {
         device.writeModel();
         File('${device.file.path}.part').writeAsBytesSync(<int>[9, 9]);
 
-        expect(await device.model.delete(), 5);
+        expect(await device.model.delete(), _deviceModelBytes.length + 2);
         expect(device.file.existsSync(), isFalse);
         expect(File('${device.file.path}.part').existsSync(), isFalse);
 
@@ -738,7 +758,13 @@ void main() {
       'a model on this device is the answer, without probing the PC',
       () async {
         final device = _device();
-        device.writeModel();
+        // AiStatus checks the real choice files at their pinned sizes; write a
+        // sparse file for the selected default choice.
+        final RandomAccessFile raf = File(
+          '${device.dir.path}/model.gguf',
+        ).openSync(mode: FileMode.write);
+        raf.truncateSync(OnDeviceModelChoice.qwen.weights.bytes);
+        raf.closeSync();
 
         final status = await AiStatus.detect(
           model: device.model,

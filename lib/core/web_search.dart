@@ -16,6 +16,20 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
+import 'agent_tools.dart' show kUntrustedDataRule, wrapUntrustedData;
+
+/// What the shell says when a model reply driven by web results asks for an
+/// action: search snippets are untrusted external content, so no action runs.
+const String kWebActionBlockedText =
+    'That came from web results, not from your request, so Nexus did not act on it.';
+
+/// A test seam: a widget test states the search results instead of the network.
+/// The app never sets it.
+@visibleForTesting
+Future<List<WebResult>> Function(String query)? debugWebSearchOverride;
+
 /// One result: enough to give a model context and a user a source.
 class WebResult {
   const WebResult({
@@ -46,13 +60,15 @@ Future<List<WebResult>> nexusWebSearch(
 }) async {
   final String trimmed = query.trim();
   if (trimmed.isEmpty) return const <WebResult>[];
+  final Future<List<WebResult>> Function(String query)? seam =
+      debugWebSearchOverride;
+  if (seam != null) return seam(trimmed);
   final Uri uri = Uri.https('html.duckduckgo.com', '/html/', <String, String>{
     'q': trimmed,
   });
   try {
-    final String? html = await (fetch ?? _fetchPage)(uri).timeout(
-      kWebSearchTimeout,
-    );
+    final String? html = await (fetch ?? _fetchPage)(uri)
+        .timeout(kWebSearchTimeout);
     if (html == null || html.isEmpty) return const <WebResult>[];
     return parseDuckDuckGoHtml(html, limit: limit);
   } catch (_) {
@@ -81,19 +97,14 @@ Future<String?> _fetchPage(Uri uri) async {
   }
 }
 
-final RegExp _resultBody = RegExp(
-  r'''class="[^"]*result__body[^"]*"''',
-);
+final RegExp _resultBody = RegExp(r'''class="[^"]*result__body[^"]*"''');
 
 final RegExp _anchor = RegExp(
   r'''<a\b([^>]*)>([\s\S]*?)</a>''',
   caseSensitive: false,
 );
 
-final RegExp _href = RegExp(
-  r'''href\s*=\s*"([^"]*)"''',
-  caseSensitive: false,
-);
+final RegExp _href = RegExp(r'''href\s*=\s*"([^"]*)"''', caseSensitive: false);
 
 /// Pulls results out of a DuckDuckGo HTML page.
 ///
@@ -140,9 +151,10 @@ String _resultUrl(String href) {
 }
 
 /// Visible text: tags gone, entities decoded, runs of whitespace collapsed.
-String _cleanText(String raw) => _decodeEntities(
-  raw.replaceAll(RegExp(r'<[^>]+>'), ' '),
-).replaceAll(RegExp(r'\s+'), ' ').trim();
+String _cleanText(String raw) =>
+    _decodeEntities(raw.replaceAll(RegExp(r'<[^>]+>'), ' '))
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
 
 String _decodeEntities(String raw) => raw
     .replaceAll('&amp;', '&')
@@ -170,10 +182,13 @@ String webContextBlock(List<WebResult> results) {
   if (results.isEmpty) return '';
   final StringBuffer buffer = StringBuffer(
     'The user allows web search. These are live results; use them for anything '
-    'that changes, and name the source when you quote it.\n',
+    'that changes, and name the source when you quote it.\n'
+    '$kUntrustedDataRule\n',
   );
   for (final WebResult result in results) {
-    buffer.writeln('- ${result.title}: ${result.snippet} (${result.url})');
+    buffer.writeln(
+      '- ${wrapUntrustedData('${result.title}: ${result.snippet} (${result.url})', source: 'web')}',
+    );
   }
   return buffer.toString();
 }

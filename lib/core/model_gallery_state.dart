@@ -7,8 +7,7 @@
 // a cancelled or failed download can never leave a stale "downloaded" state.
 library;
 
-import 'package:flutter/foundation.dart'
-    show debugPrint, visibleForTesting;
+import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 
 import 'device_capabilities.dart';
 import 'device_memory.dart';
@@ -27,8 +26,9 @@ const int kModelRamBudgetPercent = 25;
 
 /// The memory budget for a model on a phone with [ramBytes], or a cautious
 /// 1.4 GB when the phone cannot say how much memory it has.
-int modelRamBudgetBytes(int? ramBytes) =>
-    ramBytes == null ? 1400 * 1024 * 1024 : (ramBytes * kModelRamBudgetPercent) ~/ 100;
+int modelRamBudgetBytes(int? ramBytes) => ramBytes == null
+    ? 1400 * 1024 * 1024
+    : (ramBytes * kModelRamBudgetPercent) ~/ 100;
 
 /// True when a model with [workingSetBytes] fits this phone's budget.
 bool modelFitsBudget(int workingSetBytes, int? ramBytes) =>
@@ -112,8 +112,7 @@ class ModelGalleryState {
     ModelGalleryEntry? best;
     for (final ModelGalleryEntry entry in entries) {
       if (!entry.downloaded || !entry.canRun) continue;
-      if (best == null ||
-          entry.choice.qualityRank > best.choice.qualityRank) {
+      if (best == null || entry.choice.qualityRank > best.choice.qualityRank) {
         best = entry;
       }
     }
@@ -171,7 +170,7 @@ Future<ModelGalleryState> readModelGalleryState({
     try {
       await ModelChoice.instance.ensureLoaded();
     } on Object catch (error) {
-      debugPrint('MODEL: could not read the selected model ($error)');
+      debugPrint('MODEL: could not read the selected model (${error.runtimeType})');
     }
   }
   final OnDeviceModelChoice selected =
@@ -214,12 +213,11 @@ Future<ModelGalleryState> readAndSyncModelGalleryState({
   OnDeviceModel model = const OnDeviceModel(),
   int? ramBytes,
   bool? supportedOverride,
-}) =>
-    readModelGalleryState(
-      model: model,
-      ramBytes: ramBytes,
-      supportedOverride: supportedOverride,
-    );
+}) => readModelGalleryState(
+  model: model,
+  ramBytes: ramBytes,
+  supportedOverride: supportedOverride,
+);
 
 /// True when a sentence is the "no model here" failure, whichever surface
 /// wrote it. Those notices are links to the gallery in chat.

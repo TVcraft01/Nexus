@@ -7,8 +7,9 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart'
-    show ChangeNotifier, visibleForTesting;
+import 'package:flutter/foundation.dart' show ChangeNotifier, visibleForTesting;
+
+import 'text_safety.dart' show redactUrlsInText;
 
 /// One reminder the assistant promised to say back to the user later.
 ///
@@ -31,7 +32,7 @@ class Reminder {
 
   Map<String, dynamic> toJson() => {
     'id': id,
-    'text': text,
+    'text': redactUrlsInText(text),
     'dueAt': dueAt.toIso8601String(),
     'fired': fired,
   };
@@ -47,7 +48,12 @@ class Reminder {
       final text = data['text']?.toString();
       final dueAt = DateTime.tryParse(data['dueAt']?.toString() ?? '');
       if (id == null || text == null || dueAt == null) return null;
-      return Reminder(id: id, text: text, dueAt: dueAt, fired: data['fired'] == true);
+      return Reminder(
+        id: id,
+        text: redactUrlsInText(text),
+        dueAt: dueAt,
+        fired: data['fired'] == true,
+      );
     } catch (_) {
       return null;
     }
@@ -100,10 +106,7 @@ class Reminders {
       if (hour > 23 || minute > 59) return null;
       if (meridiem == 'pm' && hour < 12) hour += 12;
       if (meridiem == 'am' && hour == 12) hour = 0;
-      return (
-        text,
-        DateTime(now.year, now.month, now.day, hour, minute),
-      );
+      return (text, DateTime(now.year, now.month, now.day, hour, minute));
     }
     return null;
   }
@@ -177,7 +180,7 @@ class ReminderEngine extends ChangeNotifier {
   void register(String text, DateTime dueAt) {
     final reminder = Reminder(
       id: 'r-${DateTime.now().microsecondsSinceEpoch}',
-      text: text,
+      text: redactUrlsInText(text),
       dueAt: dueAt,
     );
     _add(reminder);
@@ -185,12 +188,15 @@ class ReminderEngine extends ChangeNotifier {
     check();
   }
 
-  /// Adopts a reminder set on a paired device, live (no restart needed).
-  /// The mesh already persisted it when no assistant was listening. A spent
-  /// line is not adopted: it rang on the peer, and must not ring here.
+  /// Adopts a reminder the owner approved after a paired device shared it.
+  /// A spent line is not adopted: it rang on the peer. A past-due line is not
+  /// adopted either: a reminder from another device must never fire the moment
+  /// it lands here.
   void adopt(String line) {
     final reminder = Reminder.fromJsonLine(line);
     if (reminder == null || reminder.fired) return;
+    if (!reminder.dueAt.isAfter(Reminders.now())) return;
+    if (_reminders.length >= 256) return;
     if (_reminders.any((r) => r.id == reminder.id)) return;
     _add(reminder);
     check();
@@ -204,7 +210,17 @@ class ReminderEngine extends ChangeNotifier {
   }
 
   void _add(Reminder reminder) {
-    _reminders.add(reminder);
+    final String safe = redactUrlsInText(reminder.text);
+    _reminders.add(
+      safe == reminder.text
+          ? reminder
+          : Reminder(
+              id: reminder.id,
+              text: safe,
+              dueAt: reminder.dueAt,
+              fired: reminder.fired,
+            ),
+    );
     onPersist?.call(_reminders);
     notifyListeners();
   }
@@ -237,7 +253,7 @@ class ReminderEngine extends ChangeNotifier {
     for (final reminder in due) {
       final spent = Reminder(
         id: reminder.id,
-        text: reminder.text,
+        text: redactUrlsInText(reminder.text),
         dueAt: reminder.dueAt,
         fired: true,
       );

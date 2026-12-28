@@ -100,7 +100,7 @@ Future<int> runSplitLabHeadless({required String role, String dir = ''}) async {
   }
   if (dir.isEmpty) {
     // ignore: avoid_print
-    print('SPLIT_E2E error: no NEXUS_SPLIT_LAB_DIR');
+    debugPrint('SPLIT_E2E error: no NEXUS_SPLIT_LAB_DIR');
     return 2;
   }
   return _runLinuxLab(role: role, dir: dir);
@@ -143,22 +143,22 @@ Future<int> _runLinuxLab({required String role, required String dir}) async {
     final SplitLabService? lab = services.splitLab;
     if (iroh == null || lab == null || iroh.status != IrohStatus.ready) {
       // ignore: avoid_print
-      print('SPLIT_E2E $role error: iroh unavailable');
+      debugPrint('SPLIT_E2E $role error: iroh unavailable');
       return 3;
     }
     if (!iroh.relaysDisabled) {
       // ignore: avoid_print
-      print('SPLIT_E2E $role error: relays are not disabled');
+      debugPrint('SPLIT_E2E $role error: relays are not disabled');
       return 4;
     }
     if (!lab.enabled) {
       // ignore: avoid_print
-      print('SPLIT_E2E $role error: lab switch is off');
+      debugPrint('SPLIT_E2E $role error: lab switch is off');
       return 5;
     }
     await _writeAtomic(File('$dir/$role.ticket'), iroh.ticket);
     // ignore: avoid_print
-    print(
+    debugPrint(
       'SPLIT_E2E $role iroh=ready relays=off discovery=off ticketWritten',
     );
 
@@ -174,7 +174,7 @@ Future<int> _runLinuxLab({required String role, required String dir}) async {
       if (!await _waitForFile(File('$dir/coord.ticket'), const Duration(seconds: 60)) ||
           !await _waitForFile(keyFile, const Duration(seconds: 10))) {
         // ignore: avoid_print
-        print('SPLIT_E2E stage error: coordinator never arrived');
+        debugPrint('SPLIT_E2E stage error: coordinator never arrived');
         return 6;
       }
       final String peerTicket = (await File('$dir/coord.ticket').readAsString()).trim();
@@ -203,7 +203,7 @@ Future<int> _runLinuxLab({required String role, required String dir}) async {
         Duration(seconds: realMode ? 300 : 90),
       )) {
         // ignore: avoid_print
-        print('SPLIT_E2E stage error: coordinator never finished');
+        debugPrint('SPLIT_E2E stage error: coordinator never finished');
         return 7;
       }
       bool ok = false;
@@ -214,7 +214,7 @@ Future<int> _runLinuxLab({required String role, required String dir}) async {
         ok = decoded is Map && decoded['ok'] == true;
       } catch (_) {}
       // ignore: avoid_print
-      print('SPLIT_E2E stage done ok=$ok');
+      debugPrint('SPLIT_E2E stage done ok=$ok');
       return ok ? 0 : 1;
     }
 
@@ -231,7 +231,7 @@ Future<int> _runLinuxLab({required String role, required String dir}) async {
           Duration(seconds: realMode ? 120 : 60),
         )) {
       // ignore: avoid_print
-      print('SPLIT_E2E coord error: stage never became ready');
+      debugPrint('SPLIT_E2E coord error: stage never became ready');
       return 6;
     }
     final String peerTicket = (await File('$dir/stage.ticket').readAsString()).trim();
@@ -265,14 +265,14 @@ Future<int> _runLinuxLab({required String role, required String dir}) async {
     final SplitGateDecision? gate = lab.lastGate;
     final bool same = _sameTokens(pc.tokens, result.tokens);
     // ignore: avoid_print
-    print(
+    debugPrint(
       'SPLIT_E2E coord ok=${result.ok} matched=${result.matchedOneDevice} '
       'tokens=${result.tokens.length} error=${result.errorCode}',
     );
     // ignore: avoid_print
-    print('SPLIT_E2E metrics ${result.metrics.summary()}');
+    debugPrint('SPLIT_E2E metrics ${result.metrics.summary()}');
     // ignore: avoid_print
-    print(
+    debugPrint(
       'SPLIT_E2E gate promote=${gate?.promote} pcMs=${pc.elapsedMs} '
       'pcSame=$same',
     );
@@ -353,7 +353,7 @@ Future<int> _runLinuxReal({
       'stepRttMs': m.stepRttMs,
     });
     // ignore: avoid_print
-    print('SPLIT_REAL split ${jsonEncode(splitRuns.last)}');
+    debugPrint('SPLIT_REAL split ${jsonEncode(splitRuns.last)}');
     if (!report.ok) {
       allOk = false;
       if (report.result.errorCode == SplitErrorCode.noDirectRoute ||
@@ -370,7 +370,7 @@ Future<int> _runLinuxReal({
     if (b == null) {
       allOk = false;
       // ignore: avoid_print
-      print('SPLIT_REAL baseline run=${i + 1} ok=false');
+      debugPrint('SPLIT_REAL baseline run=${i + 1} ok=false');
       break;
     }
     baselineTokens.add(List<int>.from(b.tokens));
@@ -395,7 +395,7 @@ Future<int> _runLinuxReal({
       'stepRttMs': b.stepRttMs,
     });
     // ignore: avoid_print
-    print('SPLIT_REAL baseline ${jsonEncode(baselineRuns.last)}');
+    debugPrint('SPLIT_REAL baseline ${jsonEncode(baselineRuns.last)}');
   }
 
   final bool baselineMatchAll =
@@ -426,7 +426,7 @@ Future<int> _runLinuxReal({
   );
   await _writeAtomic(File('$dir/coord.done'), ok ? 'ok' : 'fail');
   // ignore: avoid_print
-  print(
+  debugPrint(
     'SPLIT_REAL done ok=$ok runs=${splitRuns.length} '
     'baselineRuns=${baselineRuns.length} tokenMatch=$baselineMatchAll',
   );
@@ -436,7 +436,7 @@ Future<int> _runLinuxReal({
 Future<int> _runPhone(String role) async {
   if (role != 'coord') {
     // ignore: avoid_print
-    print('SPLIT_HEADLESS phone error: only the coordinator role runs here');
+    debugPrint('SPLIT_HEADLESS phone error: only the coordinator role runs here');
     return 2;
   }
   AppServices? services;
@@ -448,18 +448,18 @@ Future<int> _runPhone(String role) async {
     final SplitLabService? lab = services.splitLab;
     final IrohLink? iroh = services.iroh;
     // ignore: avoid_print
-    print(
+    debugPrint(
       'SPLIT_HEADLESS phone labEnabled=${lab?.enabled} '
       'iroh=${iroh?.status.name}',
     );
     if (lab == null || !lab.enabled) {
       // ignore: avoid_print
-      print('SPLIT_HEADLESS blocked: Model split lab is off on this phone');
+      debugPrint('SPLIT_HEADLESS blocked: Model split lab is off on this phone');
       return 3;
     }
     if (iroh == null || iroh.status != IrohStatus.ready) {
       // ignore: avoid_print
-      print(
+      debugPrint(
         'SPLIT_HEADLESS blocked: direct iroh link is not ready '
         '(check Reach this device from anywhere, or whether the screen lock '
         'blocked the identity store)',
@@ -474,7 +474,7 @@ Future<int> _runPhone(String role) async {
         .toList();
     if (peers.isEmpty) {
       // ignore: avoid_print
-      print('SPLIT_HEADLESS blocked: no paired device with a direct ticket');
+      debugPrint('SPLIT_HEADLESS blocked: no paired device with a direct ticket');
       return 5;
     }
     // Prefer a desktop stage when several devices are paired.
@@ -491,13 +491,13 @@ Future<int> _runPhone(String role) async {
     final PairedDevice peer = peers.first;
     final SplitRunResult result = await lab.runOnPeer(peer.id);
     // ignore: avoid_print
-    print(
+    debugPrint(
       'SPLIT_HEADLESS phone peer=${peer.id} ok=${result.ok} '
       'matched=${result.matchedOneDevice} tokens=${result.tokens.length} '
       'error=${result.errorCode}',
     );
     // ignore: avoid_print
-    print('SPLIT_HEADLESS metrics ${result.metrics.summary()}');
+    debugPrint('SPLIT_HEADLESS metrics ${result.metrics.summary()}');
     final bool ok = result.ok && result.matchedOneDevice == true;
     return ok ? 0 : 1;
   } catch (error) {

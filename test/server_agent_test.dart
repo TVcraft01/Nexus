@@ -13,6 +13,7 @@ import 'package:nexus/core/ssh_service.dart';
 import 'package:nexus/core/local_ai_service.dart';
 import 'package:nexus/core/memory_service.dart';
 import 'package:nexus/core/server_explorer.dart';
+import 'package:nexus/core/nexus_themes.dart';
 import 'package:nexus/main_ui.dart'
     show NexusTheme, SettingsTab, kNexusServerAgentRow;
 import 'package:nexus/ui/server_agent_page.dart';
@@ -111,6 +112,7 @@ Future<_Harness> _pumpPage(
   Map<String, List<String>> answers = const <String, List<String>>{},
   LocalAiService? brain,
   MemoryService? memory,
+  ThemeData? theme,
 }) async {
   // A phone-shaped surface: the default 800×600 is shorter than any phone this
   // page ships on, and the terminal would be off-screen for reasons that have
@@ -122,7 +124,7 @@ Future<_Harness> _pumpPage(
   final _Harness harness = _Harness();
   await tester.pumpWidget(
     MaterialApp(
-      theme: buildNexusTheme(),
+      theme: theme ?? buildNexusTheme(),
       home: ServerAgentPage(
         connect: (SshTarget target) async =>
             harness.runner = _FakeRunner(target, answers: answers),
@@ -298,7 +300,76 @@ void main() {
     });
   });
 
-  testWidgets('Settings carries a row that opens the page', (
+  testWidgets('the page uses the light Daylight palette, including terminal', (
+    WidgetTester tester,
+  ) async {
+    final _Harness harness = await _pumpPage(
+      tester,
+      theme: buildNexusTheme(brightness: Brightness.light),
+    );
+    await _fillLogin(tester);
+    await tester.enterText(
+      find.byKey(kNexusServerComposer),
+      'make a minecraft server',
+    );
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(kNexusServerExecute));
+    await tester.pumpAndSettle();
+
+    expect(harness.runner, isNotNull);
+    final Container terminal = tester.widget<Container>(
+      find.byKey(kNexusServerTerminal),
+    );
+    final BoxDecoration decoration = terminal.decoration! as BoxDecoration;
+    expect(decoration.color, NexusPalette.light.bg);
+    expect(decoration.color, isNot(Colors.black));
+    final Scaffold scaffold = tester.widget<Scaffold>(find.byType(Scaffold).first);
+    expect(scaffold.backgroundColor, NexusPalette.light.bg);
+  });
+
+  testWidgets('the page uses Daylight colours from the live shell theme', (
+    WidgetTester tester,
+  ) async {
+    // The live shell registers NexusUiColors, not NexusPalette. The page must
+    // still read the light palette from the live theme, not fall back to dark.
+    final ThemeData live = NexusTheme.fromTheme(NexusThemes.daylight);
+    final _Harness harness = await _pumpPage(tester, theme: live);
+    await _fillLogin(tester);
+    await tester.enterText(
+      find.byKey(kNexusServerComposer),
+      'make a minecraft server',
+    );
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(kNexusServerExecute));
+    await tester.pumpAndSettle();
+
+    expect(harness.runner, isNotNull);
+    final Container terminal = tester.widget<Container>(
+      find.byKey(kNexusServerTerminal),
+    );
+    final BoxDecoration decoration = terminal.decoration! as BoxDecoration;
+    expect(decoration.color, live.scaffoldBackgroundColor);
+    expect(
+      ThemeData.estimateBrightnessForColor(decoration.color!),
+      Brightness.light,
+    );
+    final Scaffold scaffold = tester.widget<Scaffold>(
+      find.byType(Scaffold).first,
+    );
+    expect(scaffold.backgroundColor, live.scaffoldBackgroundColor);
+    final BuildContext context = tester.element(
+      find.byKey(kNexusServerTerminal),
+    );
+    final NexusPalette palette = NexusPalette.of(context);
+    expect(palette.bg, live.scaffoldBackgroundColor);
+    expect(palette.textPrimary, live.colorScheme.onSurface);
+    expect(palette.textPrimary.computeLuminance(), lessThan(0.3));
+    expect(palette.surface.computeLuminance(), greaterThan(0.7));
+  });
+
+  testWidgets('Settings carries an Advanced row that opens the page', (
     WidgetTester tester,
   ) async {
     tester.view.physicalSize = const Size(1170, 2532);
@@ -315,6 +386,16 @@ void main() {
     );
     await tester.pump();
 
+    final Finder toggle = find.byKey(const Key('nexus-advanced-toggle'));
+    await tester.scrollUntilVisible(
+      toggle,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(toggle);
+    await tester.pumpAndSettle();
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
     final Finder row = find.byKey(kNexusServerAgentRow);
     await tester.scrollUntilVisible(
       row,
@@ -355,7 +436,7 @@ void main() {
     );
 
     test(
-      'explore reads every probe, asks the model and remembers the answer',
+      'explore reads every probe, asks the model, and does not save external output to memory',
       () async {
         final MemoryService memory = MemoryService(store: MemoryMemoryStore());
         final _FakeBrain brain = _FakeBrain(
@@ -380,13 +461,16 @@ void main() {
         expect(runner.commands, kExplorationCommands.map((p) => p.command));
         expect(runner.closed, isTrue);
         expect(report.summary, contains('four cores'));
-        expect(report.remembered, isTrue);
+        expect(report.remembered, isFalse);
         expect(report.topic, 'server_10.0.0.5');
         expect(report.raw, contains('Model name: Intel N100'));
         expect(brain.prompts.single, contains('Model name: Intel N100'));
         expect(brain.prompts.single, contains('2-sentence summary'));
-        expect(memory.notes.single.topic, 'server_10.0.0.5');
-        expect(memory.notes.single.fact, contains('four cores'));
+        expect(
+          memory.notes,
+          isEmpty,
+          reason: 'server output is external content and must not become memory',
+        );
       },
     );
 
@@ -442,9 +526,9 @@ void main() {
         expect(find.byKey(kNexusServerSummary), findsOneWidget);
         expect(find.textContaining('A modest Linux box'), findsOneWidget);
         expect(
-          find.text('Saved to memory as server_10.0.0.5'),
-          findsOneWidget,
-          reason: 'the card says where the summary landed',
+          find.textContaining('Saved to memory'),
+          findsNothing,
+          reason: 'an exploration summary is shown, not auto-saved',
         );
 
         await tester.tap(find.text('Terminal'));

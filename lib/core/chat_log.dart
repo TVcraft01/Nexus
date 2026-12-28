@@ -22,16 +22,35 @@
 // it was the shell admitting it could not answer.
 library;
 
+import 'private_file.dart';
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show Directory, File, Platform;
+import 'dart:io'
+    show
+        Directory,
+        File,
+        FileMode,
+        FileSystemException,
+        FileSystemEntity,
+        FileSystemEntityType,
+        Platform,
+        Process,
+        ProcessResult;
 
 import 'package:flutter/foundation.dart'
-    show ChangeNotifier, VoidCallback, debugPrint, immutable, listEquals, visibleForTesting;
+    show
+        ChangeNotifier,
+        VoidCallback,
+        debugPrint,
+        immutable,
+        listEquals,
+        visibleForTesting;
 import 'package:path_provider/path_provider.dart'
     show getApplicationDocumentsDirectory;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'file_path_limits.dart' show kMaxEntryNameChars;
+import 'text_safety.dart' show redactUrlsInText;
 import 'thought.dart'
     show NexusThoughtSplit, splitNexusThought, stripControlTags;
 
@@ -53,6 +72,120 @@ const String kOldHallucinationText = '[Old hallucination removed]';
 /// history now. It is replaced as a line of its own so the old refusal does not
 /// sit next to the photo it was about as though the app still could not see it.
 const String kVisionActiveText = '[Vision module now active]';
+
+/// Resource limits for stored conversations. A restored or synced file is not
+/// trusted to be small: these caps keep a huge row or a huge store from taking
+/// the app down on launch while ordinary conversations stay far below them.
+const int kMaxChatEntryTextChars = 20000;
+const int kMaxChatReasoningChars = 8000;
+const int kMaxChatTitleChars = 120;
+const int kMaxChatEntriesPerSession = 500;
+const int kMaxChatSessions = 100;
+const int kMaxChatStoreBytes = 8 * 1024 * 1024;
+
+/// True only for an existing regular file that is not a symlink, hardlink,
+/// sparse placeholder, device or FIFO. Storage paths are checked before any
+/// read or write, so a crafted or swapped path can never reach another file.
+bool _isStrictRegularFileSync(String path) {
+  final FileSystemEntityType type = FileSystemEntity.typeSync(
+    path,
+    followLinks: false,
+  );
+  if (type != FileSystemEntityType.file) return false;
+  if (Platform.isLinux || Platform.isMacOS) {
+    try {
+      final ProcessResult result = Process.runSync(
+        'stat',
+        Platform.isMacOS
+            ? <String>['-f', '%l', '--', path]
+            : <String>['-c', '%h', '--', path],
+      );
+      if (result.exitCode != 0) return false;
+      if ((result.stdout as String).trim() != '1') return false;
+    } on Object {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// A Nexus chat folder must be a real directory (or not exist yet). It must
+/// not be a symlink, device or file that could redirect writes elsewhere.
+bool _isSafeDirectoryPathSync(String path) {
+  final FileSystemEntityType type = FileSystemEntity.typeSync(
+    path,
+    followLinks: false,
+  );
+  return type == FileSystemEntityType.directory ||
+      type == FileSystemEntityType.notFound;
+}
+
+/// Session ids stored on disk are not allowed to look like paths or carry
+/// control characters. The generated ids are plain ASCII tokens.
+bool _isSafeStoredSessionId(String id) {
+  if (id.isEmpty || id.length > 128) return false;
+  if (id == '.' || id == '..') return false;
+  for (final int code in id.codeUnits) {
+    if (code < 0x20 || code == 0x7f || code == 0x2f || code == 0x5c) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// A peer-supplied display name is metadata, never a path. Strip folder parts
+/// and control characters, reject `..`, and keep only a short basename.
+String? _safeAttachmentName(Object? raw) {
+  if (raw is! String) return null;
+  String name = raw.trim();
+  if (name.isEmpty) return null;
+  final int slash = name.lastIndexOf('/');
+  final int backslash = name.lastIndexOf('\\');
+  final int cut = slash > backslash ? slash : backslash;
+  if (cut >= 0) name = name.substring(cut + 1);
+  final StringBuffer cleaned = StringBuffer();
+  for (final int code in name.codeUnits) {
+    if (code < 0x20 || code == 0x7f) continue;
+    cleaned.writeCharCode(code);
+  }
+  name = cleaned.toString().trim();
+  if (name.isEmpty || name == '.' || name == '..') return null;
+  return redactUrlsInText(_clipStored(name, kMaxEntryNameChars));
+}
+
+String? _safeEntryId(Object? raw) {
+  if (raw is! String) return null;
+  final String id = raw.trim();
+  if (id.isEmpty || id.length > 128) return null;
+  for (final int code in id.codeUnits) {
+    if (code < 0x20 || code == 0x7f) return null;
+  }
+  return id;
+}
+
+/// Small deterministic 32-bit FNV-1a hash. Used only to name conflict copies
+/// so two devices that see the same conflict choose the same winner and id.
+String _stableHash(String input) {
+  int hash = 0x811c9dc5;
+  for (final int code in input.codeUnits) {
+    hash ^= code;
+    hash = (hash * 0x01000193) & 0xffffffff;
+  }
+  return hash.toRadixString(16).padLeft(8, '0');
+}
+
+String _entryContentFingerprint(ChatEntry entry) {
+  final Map<String, Object?> row = Map<String, Object?>.of(entry.toJson())
+    ..remove('id')
+    ..remove('at');
+  return _stableHash(jsonEncode(row));
+}
+
+String _clipStored(String text, int max) {
+  if (text.length <= max) return text;
+  if (max <= 1) return '…';
+  return '${text.substring(0, max - 1)}…';
+}
 
 /// The keys the old invented answers used, at the start of a line.
 ///
@@ -206,7 +339,7 @@ class ChatEntry {
   );
 
   Map<String, Object?> toJson() => <String, Object?>{
-    'text': text,
+    'text': redactUrlsInText(text),
     'mine': mine,
     'failed': failed,
     // Omitted when false/untrue so the stored shape of a plain turn is exactly
@@ -216,15 +349,18 @@ class ChatEntry {
     if (imagePath != null) 'image': imagePath,
     if (imagePaths.length > 1) 'images': imagePaths,
     if (filePath != null) 'file': filePath,
-    if (attachmentName != null && attachmentName!.trim().isNotEmpty)
-      'attachmentName': attachmentName,
-    if (visionText != null && visionText!.trim().isNotEmpty)
-      'visionText': visionText,
-    if (visionLabels.isNotEmpty) 'visionLabels': visionLabels,
+    if (_safeAttachmentName(attachmentName) != null)
+      'attachmentName': _safeAttachmentName(attachmentName),
+    // OCR text is never written to disk or sent to a paired device. It is
+    // evidence about what was on screen, not conversation to keep.
+    if (visionLabels.isNotEmpty)
+      'visionLabels': <String>[
+        for (final String label in visionLabels) redactUrlsInText(label),
+      ],
     if (reasoning != null && reasoning!.trim().isNotEmpty)
-      'reasoning': reasoning,
+      'reasoning': redactUrlsInText(reasoning!),
     if (sourceLabel != null && sourceLabel!.trim().isNotEmpty)
-      'sourceLabel': sourceLabel,
+      'sourceLabel': redactUrlsInText(sourceLabel!),
     if (id != null && id!.isNotEmpty) 'id': id,
     if (at != null) 'at': at,
   };
@@ -233,20 +369,23 @@ class ChatEntry {
   /// source and reasoning. Local file paths never leave the device that has
   /// the picture or document.
   Map<String, Object?> toSyncJson() => <String, Object?>{
-    'text': text,
+    'text': redactUrlsInText(text),
     'mine': mine,
     if (failed) 'failed': true,
     if (system) 'system': true,
     if (!ok) 'ok': false,
-    if (attachmentName != null && attachmentName!.trim().isNotEmpty)
-      'attachmentName': attachmentName,
-    if (visionText != null && visionText!.trim().isNotEmpty)
-      'visionText': visionText,
-    if (visionLabels.isNotEmpty) 'visionLabels': visionLabels,
+    if (_safeAttachmentName(attachmentName) != null)
+      'attachmentName': _safeAttachmentName(attachmentName),
+    // OCR text is never written to disk or sent to a paired device. It is
+    // evidence about what was on screen, not conversation to keep.
+    if (visionLabels.isNotEmpty)
+      'visionLabels': <String>[
+        for (final String label in visionLabels) redactUrlsInText(label),
+      ],
     if (reasoning != null && reasoning!.trim().isNotEmpty)
-      'reasoning': reasoning,
+      'reasoning': redactUrlsInText(reasoning!),
     if (sourceLabel != null && sourceLabel!.trim().isNotEmpty)
-      'sourceLabel': sourceLabel,
+      'sourceLabel': redactUrlsInText(sourceLabel!),
     if (id != null && id!.isNotEmpty) 'id': id,
     if (at != null) 'at': at,
   };
@@ -270,20 +409,24 @@ class ChatEntry {
     if (images is List) {
       for (final Object? path in images) {
         if (path is String && path.trim().isNotEmpty) {
-          imagePaths.add(path.trim());
+          if (imagePaths.length >= 20) break;
+          imagePaths.add(_clipStored(path.trim(), 4096));
         }
       }
     }
     if (imagePaths.isEmpty && image is String && image.isNotEmpty) {
-      imagePaths.add(image);
+      imagePaths.add(_clipStored(image, 4096));
     }
     final bool mine = raw['mine'] == true;
     final bool system = raw['system'] == true;
-    String loadedText = text;
+    String loadedText = _clipStored(text, kMaxChatEntryTextChars);
     String? reasoning =
         raw['reasoning'] is String &&
             (raw['reasoning'] as String).trim().isNotEmpty
-        ? (raw['reasoning'] as String).trim()
+        ? _clipStored(
+            (raw['reasoning'] as String).trim(),
+            kMaxChatReasoningChars,
+          )
         : null;
     // An answer written before this build stored reasoning separately kept the
     // model's working-out in [text]. Read it back through the same splitter the
@@ -309,50 +452,60 @@ class ChatEntry {
         reasoning = cleanedReasoning.isEmpty ? null : cleanedReasoning;
       }
     }
-    final Object? vision = raw['visionText'];
+    // Older builds stored OCR text here; it is deliberately not read back, so
+    // the next save scrubs it from disk and sync.
     final Object? labels = raw['visionLabels'];
     final List<String> visionLabels = <String>[];
     if (labels is List) {
       for (final Object? label in labels) {
         if (label is String && label.trim().isNotEmpty) {
-          visionLabels.add(label.trim());
+          if (visionLabels.length >= 20) break;
+          visionLabels.add(_clipStored(label.trim(), 200));
         }
       }
     }
     final Object? rawId = raw['id'];
     final Object? rawAt = raw['at'];
     return ChatEntry(
-      loadedText,
+      redactUrlsInText(loadedText),
       mine: mine,
       failed: raw['failed'] == true,
       system: system,
       ok: raw['ok'] != false,
       imagePath: imagePaths.isEmpty ? null : imagePaths.first,
       imagePaths: imagePaths,
-      filePath: file is String && file.isNotEmpty ? file : null,
-      attachmentName:
-          attachmentName is String && attachmentName.trim().isNotEmpty
-          ? attachmentName.trim()
+      filePath: file is String && file.isNotEmpty
+          ? _clipStored(file, 4096)
           : null,
-      visionText: vision is String && vision.trim().isNotEmpty ? vision : null,
-      visionLabels: visionLabels,
-      reasoning: reasoning,
-      sourceLabel: raw['sourceLabel'] is String &&
+      attachmentName: _safeAttachmentName(attachmentName),
+      visionText: null,
+      visionLabels: <String>[
+        for (final String label in visionLabels) redactUrlsInText(label),
+      ],
+      reasoning: reasoning == null ? null : redactUrlsInText(reasoning),
+      sourceLabel:
+          raw['sourceLabel'] is String &&
               (raw['sourceLabel'] as String).trim().isNotEmpty
-          ? (raw['sourceLabel'] as String).trim()
+          ? redactUrlsInText(
+              _clipStored((raw['sourceLabel'] as String).trim(), 200),
+            )
           : null,
-      id: rawId is String && rawId.trim().isNotEmpty ? rawId.trim() : null,
+      id: _safeEntryId(rawId),
       at: rawAt is num && rawAt.toInt() > 0 ? rawAt.toInt() : null,
     );
   }
 
   /// Reads one line that arrived over chat sync. Local paths are stripped so a
-  /// peer can never point this device at a file it does not own.
+  /// peer can never point this device at a file it does not own. System lines
+  /// are local-only: a hostile peer must not be able to inject a trusted
+  /// "System: approved" notice or fake action sheet into the thread.
   static ChatEntry? fromSyncJson(Object? raw) {
     if (raw is! Map) return null;
+    if (raw['system'] == true) return null;
     final Map<String, Object?> clean = <String, Object?>{};
     raw.forEach((Object? key, Object? value) {
       if (key is String &&
+          key != 'system' &&
           key != 'image' &&
           key != 'images' &&
           key != 'file' &&
@@ -386,6 +539,7 @@ class ChatSession {
     this.pinned = false,
     this.localOnly = false,
     this.incognito = false,
+    this.metaRevision = 0,
   });
 
   /// Stable across restarts, and never shown. The drawer uses it to say which
@@ -414,6 +568,10 @@ class ChatSession {
   /// Private chat: never syncs, whichever way [localOnly] is set.
   final bool incognito;
 
+  /// Monotonic counter for title and pin changes. It lets a rename or pin win
+  /// on order of edits, not on whichever device's clock looks newer.
+  final int metaRevision;
+
   /// The sentence a drawer row shows.
   String get title {
     final String? named = customTitle?.trim();
@@ -440,6 +598,7 @@ class ChatSession {
     bool? pinned,
     bool? localOnly,
     bool? incognito,
+    int? metaRevision,
   }) => ChatSession(
     id: id,
     createdAt: createdAt,
@@ -449,6 +608,7 @@ class ChatSession {
     pinned: pinned ?? this.pinned,
     localOnly: localOnly ?? this.localOnly,
     incognito: incognito ?? this.incognito,
+    metaRevision: metaRevision ?? this.metaRevision,
   );
 
   /// True when this chat may be sent to paired devices at all.
@@ -458,10 +618,11 @@ class ChatSession {
     'id': id,
     'createdAt': createdAt.toIso8601String(),
     'updatedAt': updatedAt.toIso8601String(),
-    if (customTitle != null) 'title': customTitle,
+    if (customTitle != null) 'title': redactUrlsInText(customTitle!),
     if (pinned) 'pinned': true,
     if (localOnly) 'localOnly': true,
     if (incognito) 'incognito': true,
+    if (metaRevision > 0) 'metaRevision': metaRevision,
     'entries': <Map<String, Object?>>[
       for (final ChatEntry entry in entries) entry.toJson(),
     ],
@@ -478,10 +639,12 @@ class ChatSession {
       'id': id,
       'createdAt': createdAt.toIso8601String(),
       'updatedAt': updatedAt.toIso8601String(),
-      if (customTitle != null) 'title': customTitle,
+      if (customTitle != null) 'title': redactUrlsInText(customTitle!),
       if (pinned) 'pinned': true,
+      if (metaRevision > 0) 'metaRevision': metaRevision,
       'entries': <Map<String, Object?>>[
-        for (final ChatEntry entry in rows) entry.toSyncJson(),
+        for (final ChatEntry entry in rows)
+          if (!entry.system) entry.toSyncJson(),
       ],
     };
   }
@@ -492,7 +655,8 @@ class ChatSession {
   static ChatSession? fromJson(Object? raw) {
     if (raw is! Map) return null;
     final String id = (raw['id'] as String?)?.trim() ?? '';
-    if (id.isEmpty) return null;
+    if (id.isEmpty || id.length > 128) return null;
+    if (!_isSafeStoredSessionId(id)) return null;
     final DateTime? created = DateTime.tryParse(
       (raw['createdAt'] as String?) ?? '',
     );
@@ -503,21 +667,30 @@ class ChatSession {
     final List<ChatEntry> entries = <ChatEntry>[];
     final Object? rows = raw['entries'];
     if (rows is List) {
-      for (final Object? row in rows) {
+      final Iterable<Object?> keptRows = rows.length > kMaxChatEntriesPerSession
+          ? rows.sublist(rows.length - kMaxChatEntriesPerSession)
+          : rows;
+      for (final Object? row in keptRows) {
         final ChatEntry? entry = ChatEntry.fromJson(row);
         if (entry != null) entries.add(entry);
       }
     }
     final String? title = (raw['title'] as String?)?.trim();
+    final Object? rawMeta = raw['metaRevision'];
+    final int metaRevision =
+        rawMeta is int && rawMeta > 0 && rawMeta <= 1000000000 ? rawMeta : 0;
     return ChatSession(
       id: id,
       createdAt: created,
       updatedAt: updated,
       entries: entries,
-      customTitle: title == null || title.isEmpty ? null : title,
+      customTitle: title == null || title.isEmpty
+          ? null
+          : redactUrlsInText(_clipStored(title, kMaxChatTitleChars)),
       pinned: raw['pinned'] == true,
       localOnly: raw['localOnly'] == true,
       incognito: raw['incognito'] == true,
+      metaRevision: metaRevision,
     );
   }
 
@@ -527,7 +700,8 @@ class ChatSession {
   static ChatSession? fromSyncJson(Object? raw) {
     if (raw is! Map) return null;
     final String id = (raw['id'] as String?)?.trim() ?? '';
-    if (id.isEmpty) return null;
+    if (id.isEmpty || id.length > 128) return null;
+    if (!_isSafeStoredSessionId(id)) return null;
     final DateTime? created = DateTime.tryParse(
       (raw['createdAt'] as String?) ?? '',
     );
@@ -539,7 +713,11 @@ class ChatSession {
     final Object? rows = raw['entries'];
     if (rows is List) {
       int index = 0;
-      for (final Object? row in rows) {
+      final Iterable<Object?> keptRows =
+          rows.length > kMaxChatEntriesPerSession
+          ? rows.sublist(rows.length - kMaxChatEntriesPerSession)
+          : rows;
+      for (final Object? row in keptRows) {
         final ChatEntry? entry = ChatEntry.fromSyncJson(row);
         if (entry == null) continue;
         final String? entryId = entry.id;
@@ -556,13 +734,19 @@ class ChatSession {
       }
     }
     final String? title = (raw['title'] as String?)?.trim();
+    final Object? rawMeta = raw['metaRevision'];
+    final int metaRevision =
+        rawMeta is int && rawMeta > 0 && rawMeta <= 1000000000 ? rawMeta : 0;
     return ChatSession(
       id: id,
       createdAt: created,
       updatedAt: updated,
       entries: entries,
-      customTitle: title == null || title.isEmpty ? null : title,
+      customTitle: title == null || title.isEmpty
+          ? null
+          : redactUrlsInText(_clipStored(title, kMaxChatTitleChars)),
       pinned: raw['pinned'] == true,
+      metaRevision: metaRevision,
     );
   }
 
@@ -652,6 +836,7 @@ String encodeStoredSessions(
 /// the shape this build writes.
 ChatSessionData? decodeStoredSessions(String? raw) {
   if (raw == null) return null;
+  if (raw.length > kMaxChatStoreBytes) return null;
   Object? decoded;
   try {
     decoded = jsonDecode(raw);
@@ -664,6 +849,7 @@ ChatSessionData? decodeStoredSessions(String? raw) {
   if (rows is! List) return null;
   final List<ChatSession> sessions = <ChatSession>[];
   for (final Object? row in rows) {
+    if (sessions.length >= kMaxChatSessions) break;
     final ChatSession? session = ChatSession.fromJson(row);
     if (session != null) sessions.add(session);
   }
@@ -671,7 +857,8 @@ ChatSessionData? decodeStoredSessions(String? raw) {
   final Object? rawDeleted = decoded['deleted'];
   if (rawDeleted is Map) {
     rawDeleted.forEach((Object? key, Object? value) {
-      if (key is String && key.isNotEmpty && value is num && value > 0) {
+      if (deleted.length >= 400) return;
+      if (key is String && key.isNotEmpty && key.length <= 128 && value is num && value > 0) {
         deleted[key] = value.toInt();
       }
     });
@@ -691,6 +878,7 @@ String encodeStoredEntries(List<ChatEntry> entries) => jsonEncode(
 
 List<ChatEntry>? decodeStoredEntries(String? raw) {
   if (raw == null) return null;
+  if (raw.length > kMaxChatStoreBytes) return null;
   Object? decoded;
   try {
     decoded = jsonDecode(raw);
@@ -700,7 +888,10 @@ List<ChatEntry>? decodeStoredEntries(String? raw) {
   }
   if (decoded is! List) return null;
   final List<ChatEntry> entries = <ChatEntry>[];
-  for (final Object? row in decoded) {
+  final List<Object?> rows = decoded.length > kMaxChatEntriesPerSession
+      ? decoded.sublist(decoded.length - kMaxChatEntriesPerSession)
+      : decoded;
+  for (final Object? row in rows) {
     final ChatEntry? entry = ChatEntry.fromJson(row);
     if (entry != null) entries.add(entry);
   }
@@ -742,7 +933,7 @@ class SharedPrefsChatLogStore implements ChatLogStore, ChatSessionStore {
     try {
       return _prefs ??= await SharedPreferences.getInstance();
     } catch (error) {
-      debugPrint('CHAT: no preferences store ($error)');
+      debugPrint('CHAT: no preferences store (${error.runtimeType})');
       return null;
     }
   }
@@ -841,19 +1032,57 @@ class DocumentsChatLogStore implements ChatLogStore, ChatSessionStore {
   final Future<Directory?> Function() _directory;
   final SharedPrefsChatLogStore _legacy;
 
-  /// Saves run one at a time. Two calls that overlap share the same `.tmp`
-  /// path, so the first rename wins and the second finds its source gone —
-  /// a "PathNotFoundException" on a conversation that saved perfectly well.
-  /// Chaining them keeps each write whole and in order.
+  /// Saves run one at a time. Two calls that overlap get unique temp paths and
+  /// rename whole, so a second save never finds its source gone.
   Future<void> _writeQueue = Future<void>.value();
+  int _pendingWrites = 0;
+  static int _tempSequence = 0;
+
+  /// Removes temp files a killed or failed save left behind. Only called while
+  /// nothing is being written, so a live save's temp is never touched.
+  Future<void> _deleteStaleTmp(String name) async {
+    if (_pendingWrites > 0) return;
+    File? file;
+    try {
+      file = await _file(name);
+    } catch (_) {
+      return;
+    }
+    if (file == null) return;
+    final Directory parent = file.parent;
+    if (!_isSafeDirectoryPathSync(parent.path)) return;
+    try {
+      if (FileSystemEntity.typeSync(parent.path, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        return;
+      }
+      for (final FileSystemEntity entity in parent.listSync(
+        followLinks: false,
+      )) {
+        if (entity is! File) continue;
+        final String base = entity.uri.pathSegments.last;
+        final bool oldTmp = base == '$name.tmp';
+        final bool newTmp =
+            base.startsWith('$name.') && base.endsWith('.tmp');
+        if (!oldTmp && !newTmp) continue;
+        if (!_isStrictRegularFileSync(entity.path)) continue;
+        try {
+          await entity.delete();
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
 
   static Future<Directory?> _defaultDirectory() async {
     try {
       final Directory documents = await getApplicationDocumentsDirectory();
-      return await Directory('${documents.path}${Platform.pathSeparator}nexus')
-          .create(recursive: true);
+      final Directory dir = await Directory(
+        '${documents.path}${Platform.pathSeparator}nexus',
+      ).create(recursive: true);
+      makePrivatePath(dir.path, mode: '700');
+      return dir;
     } catch (error) {
-      debugPrint('CHAT: no documents folder ($error)');
+      debugPrint('CHAT: no documents folder (${error.runtimeType})');
       return null;
     }
   }
@@ -861,7 +1090,90 @@ class DocumentsChatLogStore implements ChatLogStore, ChatSessionStore {
   Future<File?> _file(String name) async {
     final Directory? dir = await _directory();
     if (dir == null) return null;
+    if (!_isSafeDirectoryPathSync(dir.path)) {
+      throw FileSystemException('chat folder is not a private directory');
+    }
     return File('${dir.path}${Platform.pathSeparator}$name');
+  }
+
+  /// Writes one whole file through a private temp name created exclusively,
+  /// then renames it over the target. An existing symlink, hard link, device,
+  /// FIFO or directory at the target is refused rather than followed. On any
+  /// failure the old target stays intact and the temp file is removed.
+  Future<void> _writeAtomicText(File file, String text) async {
+    final Directory parent = file.parent;
+    final FileSystemEntityType dirType = FileSystemEntity.typeSync(
+      parent.path,
+      followLinks: false,
+    );
+    if (dirType != FileSystemEntityType.directory &&
+        dirType != FileSystemEntityType.notFound) {
+      throw FileSystemException('chat folder is not a private directory');
+    }
+    final FileSystemEntityType targetType = FileSystemEntity.typeSync(
+      file.path,
+      followLinks: false,
+    );
+    if (targetType != FileSystemEntityType.notFound &&
+        (targetType != FileSystemEntityType.file ||
+            !_isStrictRegularFileSync(file.path))) {
+      throw FileSystemException('chat file target is not a regular file');
+    }
+    if (dirType == FileSystemEntityType.notFound) {
+      await parent.create(recursive: true);
+      makePrivatePath(parent.path, mode: '700');
+    }
+    final int stamp = DateTime.now().microsecondsSinceEpoch;
+    final File tmp = File(
+      '${file.path}.$stamp.${_tempSequence++}.tmp',
+    );
+    bool renamed = false;
+    try {
+      await tmp.create(exclusive: true);
+      final random = await tmp.open(mode: FileMode.writeOnly);
+      try {
+        await random.writeString(text);
+        await random.flush();
+      } finally {
+        await random.close();
+      }
+      makePrivatePath(tmp.path);
+      await tmp.rename(file.path);
+      renamed = true;
+      makePrivatePath(file.path);
+    } finally {
+      if (!renamed) {
+        try {
+          if (FileSystemEntity.typeSync(tmp.path, followLinks: false) !=
+              FileSystemEntityType.notFound) {
+            await tmp.delete();
+          }
+        } catch (_) {}
+      }
+    }
+  }
+
+  Future<ChatSessionData?> _readSessionsFile(File file) async {
+    final FileSystemEntityType type = FileSystemEntity.typeSync(
+      file.path,
+      followLinks: false,
+    );
+    if (type != FileSystemEntityType.file ||
+        !_isStrictRegularFileSync(file.path)) {
+      debugPrint('CHAT: refusing an unsafe chat file');
+      return null;
+    }
+    try {
+      if (await file.length() > kMaxChatStoreBytes) {
+        debugPrint('CHAT: chat file is too large');
+        return null;
+      }
+      final String raw = await file.readAsString();
+      return decodeStoredSessions(raw);
+    } catch (error) {
+      debugPrint('CHAT: could not read the chat file (${error.runtimeType})');
+      return null;
+    }
   }
 
   @override
@@ -874,43 +1186,80 @@ class DocumentsChatLogStore implements ChatLogStore, ChatSessionStore {
       }
       return data.sessions.first.entries;
     }
-    final File? legacyFile = await _file(kLegacyChatFileName);
-    if (legacyFile != null && await legacyFile.exists()) {
+    File? main;
+    try {
+      main = await _file(kChatSessionsFileName);
+    } catch (_) {
+      return null;
+    }
+    // A main file that exists is authoritative even when it is empty, huge or
+    // corrupt. Falling back to old preferences would bring back a stale copy.
+    if (main != null &&
+        FileSystemEntity.typeSync(main.path, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+      return null;
+    }
+    File? legacyFile;
+    try {
+      legacyFile = await _file(kLegacyChatFileName);
+    } catch (_) {
+      return null;
+    }
+    if (legacyFile != null &&
+        FileSystemEntity.typeSync(legacyFile.path, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+      if (!_isStrictRegularFileSync(legacyFile.path)) return null;
       try {
+        if (await legacyFile.length() > kMaxChatStoreBytes) return null;
         return decodeStoredEntries(await legacyFile.readAsString());
       } catch (error) {
-        debugPrint('CHAT: could not read the legacy file ($error)');
+        debugPrint('CHAT: could not read the legacy file (${error.runtimeType})');
       }
+      return null;
     }
     return _legacy.read();
   }
 
   @override
   Future<void> write(List<ChatEntry> entries) async {
-    final File? file = await _file(kLegacyChatFileName);
+    File? file;
+    try {
+      file = await _file(kLegacyChatFileName);
+    } catch (error) {
+      debugPrint('CHAT: could not write the legacy file (${error.runtimeType})');
+      return;
+    }
     if (file == null) {
       await _legacy.write(entries);
       return;
     }
     try {
-      await file.writeAsString(encodeStoredEntries(entries), flush: true);
+      await _writeAtomicText(file, encodeStoredEntries(entries));
     } catch (error) {
-      debugPrint('CHAT: could not write the legacy file ($error)');
+      debugPrint('CHAT: could not write the legacy file (${error.runtimeType})');
     }
   }
 
   @override
   Future<ChatSessionData?> readSessions() async {
-    final File? file = await _file(kChatSessionsFileName);
-    if (file != null && await file.exists()) {
-      try {
-        final ChatSessionData? data = decodeStoredSessions(
-          await file.readAsString(),
-        );
-        if (data != null) return data;
-      } catch (error) {
-        debugPrint('CHAT: could not read the chat file ($error)');
-      }
+    // Startup runs before any writer, so a leftover temp file is from a
+    // crash or a failed save and must not stay on disk.
+    await _deleteStaleTmp(kChatSessionsFileName);
+    await _deleteStaleTmp(kLegacyChatFileName);
+    File? file;
+    try {
+      file = await _file(kChatSessionsFileName);
+    } catch (error) {
+      debugPrint('CHAT: refusing unsafe chat folder (${error.runtimeType})');
+      return null;
+    }
+    if (file == null) return null;
+    final FileSystemEntityType type = FileSystemEntity.typeSync(
+      file.path,
+      followLinks: false,
+    );
+    if (type != FileSystemEntityType.notFound) {
+      return _readSessionsFile(file);
     }
     // A conversation written by a build that kept its sessions in preferences
     // moves into the file the first time this build opens. The copy is written
@@ -937,12 +1286,15 @@ class DocumentsChatLogStore implements ChatLogStore, ChatSessionStore {
     String? activeId, {
     Map<String, int> deleted = const <String, int>{},
   }) {
+    _pendingWrites++;
     final Future<void> next = _writeQueue.then(
       (_) => _writeSessions(sessions, activeId, deleted),
     );
     // The queue must keep draining after a failure, or one bad write would
     // freeze every save that follows it.
-    _writeQueue = next.catchError((Object _) {});
+    _writeQueue = next.catchError((Object _) {}).whenComplete(() {
+      _pendingWrites--;
+    });
     return next;
   }
 
@@ -951,41 +1303,61 @@ class DocumentsChatLogStore implements ChatLogStore, ChatSessionStore {
     String? activeId,
     Map<String, int> deleted,
   ) async {
-    final File? file = await _file(kChatSessionsFileName);
-    if (file == null) {
-      await _legacy.writeSessions(sessions, activeId, deleted: deleted);
-      return;
-    }
     try {
-      await file.parent.create(recursive: true);
-      final File tmp = File('${file.path}.tmp');
-      await tmp.writeAsString(
+      final File? file = await _file(kChatSessionsFileName);
+      if (file == null) {
+        await _legacy.writeSessions(sessions, activeId, deleted: deleted);
+        return;
+      }
+      await _writeAtomicText(
+        file,
         encodeStoredSessions(sessions, activeId, deleted: deleted),
-        flush: true,
       );
-      await tmp.rename(file.path);
       // The file is now the only copy. Removing the legacy keys keeps the same
       // conversation from existing twice on disk.
       await _legacy.wipeSessions();
     } catch (error) {
-      debugPrint('CHAT: could not write the chat file ($error)');
+      debugPrint('CHAT: could not write the chat file (${error.runtimeType})');
     }
   }
 
   @override
-  Future<void> wipeSessions() async {
+  Future<void> wipeSessions() {
+    // Chain behind any save already queued: a wipe that ran first would be
+    // followed by the queued write putting the old conversation back.
+    _pendingWrites++;
+    final Future<void> next = _writeQueue.then((_) => _wipeSessions());
+    _writeQueue = next.catchError((Object _) {}).whenComplete(() {
+      _pendingWrites--;
+    });
+    return next;
+  }
+
+  Future<void> _wipeSessions() async {
     await _deleteFile(kChatSessionsFileName);
     await _deleteFile(kLegacyChatFileName);
     await _legacy.wipeSessions();
   }
 
   Future<void> _deleteFile(String name) async {
-    final File? file = await _file(name);
+    File? file;
+    try {
+      file = await _file(name);
+    } catch (_) {
+      return;
+    }
     if (file == null) return;
     try {
-      if (await file.exists()) await file.delete();
+      final FileSystemEntityType type = FileSystemEntity.typeSync(
+        file.path,
+        followLinks: false,
+      );
+      if (type == FileSystemEntityType.file ||
+          type == FileSystemEntityType.link) {
+        await file.delete();
+      }
     } catch (error) {
-      debugPrint('CHAT: could not delete $name ($error)');
+      debugPrint('CHAT: could not delete $name (${error.runtimeType})');
     }
   }
 }
@@ -1017,6 +1389,7 @@ bool _sameSession(ChatSession a, ChatSession b) {
       a.pinned != b.pinned ||
       a.localOnly != b.localOnly ||
       a.incognito != b.incognito ||
+      a.metaRevision != b.metaRevision ||
       a.entries.length != b.entries.length) {
     return false;
   }
@@ -1066,6 +1439,23 @@ List<ChatEntry> _scrubEntries(
   return cleaned;
 }
 
+String _conflictEntryId(String id, String fingerprint) {
+  final String base = id.length > 48 ? id.substring(0, 48) : id;
+  return '$base-c-$fingerprint';
+}
+
+String _conflictSessionId(String id, String losingTitle) {
+  final String base = id.length > 48 ? id.substring(0, 48) : id;
+  return '$base-x-${_stableHash(losingTitle)}';
+}
+
+class _MergedSession {
+  const _MergedSession(this.session, {this.titleConflict});
+
+  final ChatSession session;
+  final ChatSession? titleConflict;
+}
+
 /// The app's conversation, as one object both ends of it listen to.
 ///
 /// The thread screen owns what is on screen; this owns what is remembered. They
@@ -1113,23 +1503,26 @@ class ChatLog extends ChangeNotifier {
   /// Bumped on every local change that should travel to paired devices.
   int _syncRevision = 0;
 
-  final StreamController<void> _localChanges =
-      StreamController<void>.broadcast();
+  final StreamController<String> _localChanges =
+      StreamController<String>.broadcast(sync: true);
 
-  /// Fires after a local edit, delete or filter change. The mesh bridge listens
-  /// and pushes a snapshot; remote merges do not fire it, so two devices cannot
-  /// bounce the same conversation back and forth.
-  Stream<void> get localChanges => _localChanges.stream;
+  /// Fires the id of the conversation changed by a local edit, delete or
+  /// filter change. The mesh bridge listens and pushes only that named
+  /// conversation; remote merges do not fire it, so two devices cannot bounce
+  /// the same conversation back and forth.
+  Stream<String> get localChanges => _localChanges.stream;
 
   /// A copy of the deletion tombstones, for tests and diagnostics.
-  Map<String, int> get deletedSessions => Map<String, int>.unmodifiable(_deleted);
+  Map<String, int> get deletedSessions =>
+      Map<String, int>.unmodifiable(_deleted);
 
   /// Increments whenever this device changes something syncable.
   int get syncRevision => _syncRevision;
 
-  void _noteLocalChange() {
+  void _noteLocalChange(String sessionId) {
+    if (sessionId.isEmpty) return;
     _syncRevision++;
-    if (!_localChanges.isClosed) _localChanges.add(null);
+    if (!_localChanges.isClosed) _localChanges.add(sessionId);
   }
 
   String _newEntryId() =>
@@ -1149,7 +1542,10 @@ class ChatLog extends ChangeNotifier {
     int lastAt = 0;
     for (final ChatEntry entry in oldEntries) {
       final int? at = entry.at;
-      if (entry.id != null && entry.id!.isNotEmpty && at != null && at > lastAt) {
+      if (entry.id != null &&
+          entry.id!.isNotEmpty &&
+          at != null &&
+          at > lastAt) {
         lastAt = at;
       }
     }
@@ -1198,10 +1594,13 @@ class ChatLog extends ChangeNotifier {
     _deleted[id] = stamp > old ? stamp : old;
     if (_deleted.length > 400) {
       final List<MapEntry<String, int>> entries = _deleted.entries.toList()
-        ..sort((MapEntry<String, int> a, MapEntry<String, int> b) =>
-            a.value.compareTo(b.value));
-      for (final MapEntry<String, int> entry
-          in entries.take(_deleted.length - 350)) {
+        ..sort(
+          (MapEntry<String, int> a, MapEntry<String, int> b) =>
+              a.value.compareTo(b.value),
+        );
+      for (final MapEntry<String, int> entry in entries.take(
+        _deleted.length - 350,
+      )) {
         _deleted.remove(entry.key);
       }
     }
@@ -1253,7 +1652,7 @@ class ChatLog extends ChangeNotifier {
     try {
       data = await _sessionsStore?.readSessions();
     } catch (error) {
-      debugPrint('CHAT: could not read sessions ($error)');
+      debugPrint('CHAT: could not read sessions (${error.runtimeType})');
     }
     bool migrated = false;
     if (data == null) {
@@ -1261,7 +1660,7 @@ class ChatLog extends ChangeNotifier {
       try {
         legacy = await _store.read();
       } catch (error) {
-        debugPrint('CHAT: could not read the conversation ($error)');
+        debugPrint('CHAT: could not read the conversation (${error.runtimeType})');
         return;
       }
       if (legacy == null) return;
@@ -1310,6 +1709,12 @@ class ChatLog extends ChangeNotifier {
   /// screen, and a slow write is not a reason to hold the frame.
   void save(List<ChatEntry> entries) {
     final DateTime now = DateTime.now();
+    // Keep the open conversation bounded on disk too: a runaway loop must not
+    // turn the chat file into an unbounded write every turn.
+    final List<ChatEntry> boundedEntries =
+        entries.length > kMaxChatEntriesPerSession
+        ? entries.sublist(entries.length - kMaxChatEntriesPerSession)
+        : entries;
     ChatSession? session = activeSession;
     if (session == null) {
       session = _newSession();
@@ -1322,12 +1727,12 @@ class ChatLog extends ChangeNotifier {
     if (index < 0) return;
     _sessions = List<ChatSession>.of(_sessions)
       ..[index] = session.copyWith(
-        entries: _stampEntries(session.entries, entries),
+        entries: _stampEntries(session.entries, boundedEntries),
         updatedAt: now,
       );
     notifyListeners();
     _persist();
-    _noteLocalChange();
+    _noteLocalChange(session.id);
   }
 
   /// Starts a fresh conversation. An already-empty draft of the same kind is
@@ -1377,7 +1782,10 @@ class ChatLog extends ChangeNotifier {
   /// name is refused rather than stored: a row with no words is a row that
   /// cannot be found again.
   void renameSession(String id, String title) {
-    final String cleaned = title.trim().replaceAll(RegExp(r'\s+'), ' ');
+    final String cleaned = _clipStored(
+      title.trim().replaceAll(RegExp(r'\s+'), ' '),
+      kMaxChatTitleChars,
+    );
     if (cleaned.isEmpty) return;
     final int index = _sessions.indexWhere((ChatSession item) => item.id == id);
     if (index < 0) return;
@@ -1385,10 +1793,11 @@ class ChatLog extends ChangeNotifier {
       ..[index] = _sessions[index].copyWith(
         customTitle: cleaned,
         updatedAt: DateTime.now(),
+        metaRevision: _sessions[index].metaRevision + 1,
       );
     notifyListeners();
     _persistSessions();
-    _noteLocalChange();
+    _noteLocalChange(id);
   }
 
   /// Pins [id] to the top of the drawer, or unpins it if it is already there.
@@ -1399,10 +1808,11 @@ class ChatLog extends ChangeNotifier {
       ..[index] = _sessions[index].copyWith(
         pinned: !_sessions[index].pinned,
         updatedAt: DateTime.now(),
+        metaRevision: _sessions[index].metaRevision + 1,
       );
     notifyListeners();
     _persistSessions();
-    _noteLocalChange();
+    _noteLocalChange(id);
   }
 
   /// Makes [id] the conversation on screen. Unknown ids are ignored: a drawer
@@ -1433,7 +1843,7 @@ class ChatLog extends ChangeNotifier {
       );
     notifyListeners();
     _persist();
-    _noteLocalChange();
+    _noteLocalChange(session.id);
   }
 
   /// Forgets the conversations in [ids] — the drawer's multi-select delete.
@@ -1480,30 +1890,64 @@ class ChatLog extends ChangeNotifier {
     }
     notifyListeners();
     _persistSessions();
-    _noteLocalChange();
+    for (final String id in doomed) {
+      _noteLocalChange(id);
+    }
   }
 
   /// Forgets every conversation. Used by Settings → Privacy's one destructive
   /// button; the caller also clears the remembered facts and attachments.
+  ///
+  /// Every removed conversation gets a tombstone, the same as a drawer delete,
+  /// so a paired device cannot send the old lines back and a restart keeps the
+  /// deletion. Existing tombstones are kept for the same reason.
   Future<void> clearAll() async {
-    _deleted.clear();
+    final int nowMicros = DateTime.now().microsecondsSinceEpoch;
+    final Set<String> doomed = <String>{};
+    for (final ChatSession session in _sessions) {
+      if (session.entries.isEmpty) continue;
+      doomed.add(session.id);
+      final int sessionAt = session.updatedAt.microsecondsSinceEpoch;
+      _addTombstone(
+        session.id,
+        at: sessionAt >= nowMicros ? sessionAt + 1 : nowMicros,
+      );
+    }
     _sessions = const <ChatSession>[];
     _activeId = null;
     _sessions = <ChatSession>[_newSession()];
     _activeId = _sessions.first.id;
     notifyListeners();
+    bool saved = false;
     if (_sessionsStore != null) {
       try {
-        await _sessionsStore.wipeSessions();
+        // No chat content is kept, but the deletion markers are, so a restart
+        // still refuses an old copy from a device that was offline.
+        await _sessionsStore!.writeSessions(
+          const <ChatSession>[],
+          null,
+          deleted: Map<String, int>.of(_deleted),
+        );
+        saved = true;
       } catch (error) {
-        debugPrint('CHAT: could not wipe sessions ($error)');
+        debugPrint('CHAT: could not wipe sessions (${error.runtimeType})');
       }
     } else {
       try {
         await _store.write(const <ChatEntry>[]);
       } catch (error) {
-        debugPrint('CHAT: could not wipe the conversation ($error)');
+        debugPrint('CHAT: could not wipe the conversation (${error.runtimeType})');
       }
+    }
+    if (!saved && _sessionsStore != null) {
+      try {
+        await _sessionsStore!.wipeSessions();
+      } catch (error) {
+        debugPrint('CHAT: could not wipe sessions (${error.runtimeType})');
+      }
+    }
+    for (final String id in doomed) {
+      _noteLocalChange(id);
     }
   }
 
@@ -1523,7 +1967,8 @@ class ChatLog extends ChangeNotifier {
     if (value) {
       _addTombstone(
         id,
-        at: session.updatedAt.microsecondsSinceEpoch >=
+        at:
+            session.updatedAt.microsecondsSinceEpoch >=
                 now.microsecondsSinceEpoch
             ? session.updatedAt.microsecondsSinceEpoch + 1
             : now.microsecondsSinceEpoch,
@@ -1535,7 +1980,7 @@ class ChatLog extends ChangeNotifier {
       ..[index] = session.copyWith(localOnly: value, updatedAt: now);
     notifyListeners();
     _persistSessions();
-    _noteLocalChange();
+    _noteLocalChange(id);
   }
 
   /// Turns the private flag on or off. An incognito chat never syncs and never
@@ -1549,7 +1994,8 @@ class ChatLog extends ChangeNotifier {
     if (value) {
       _addTombstone(
         id,
-        at: session.updatedAt.microsecondsSinceEpoch >=
+        at:
+            session.updatedAt.microsecondsSinceEpoch >=
                 now.microsecondsSinceEpoch
             ? session.updatedAt.microsecondsSinceEpoch + 1
             : now.microsecondsSinceEpoch,
@@ -1561,53 +2007,75 @@ class ChatLog extends ChangeNotifier {
       ..[index] = session.copyWith(incognito: value, updatedAt: now);
     notifyListeners();
     _persistSessions();
-    _noteLocalChange();
+    _noteLocalChange(id);
   }
 
-  /// The snapshot sent to paired devices: syncable chats only, newest entries
-  /// per chat, and deletion tombstones. Capped under the mesh frame limit so a
-  /// long history trims its oldest lines instead of failing to send at all.
-  Map<String, dynamic> exportSyncState({int maxBytes = 460 * 1024}) {
-    final List<ChatSession> synced = <ChatSession>[
-      for (final ChatSession session in _sessions)
-        if (session.syncable && session.entries.isNotEmpty) session,
-    ]..sort((ChatSession a, ChatSession b) =>
-        b.updatedAt.compareTo(a.updatedAt));
-    final List<MapEntry<String, int>> tombstones =
-        _deleted.entries.toList()
-          ..sort((MapEntry<String, int> a, MapEntry<String, int> b) =>
-              b.value.compareTo(a.value));
+  /// A sync id is a plain ASCII token. Paths, control characters, spaces and
+  /// unicode look-alikes are rejected so a crafted frame cannot name one
+  /// conversation while carrying another or a filesystem path.
+  static bool _isSafeSyncSessionId(String id) {
+    if (id.isEmpty || id.length > 128) return false;
+    for (final int code in id.codeUnits) {
+      final bool ok =
+          (code >= 0x30 && code <= 0x39) ||
+          (code >= 0x41 && code <= 0x5a) ||
+          (code >= 0x61 && code <= 0x7a) ||
+          code == 0x5f ||
+          code == 0x2d;
+      if (!ok) return false;
+    }
+    return true;
+  }
+
+  /// The snapshot for one named conversation only.
+  ///
+  /// A sync must name its conversation. A wide request (no [sessionId]) gets
+  /// an empty snapshot, never every chat on the device. Privacy filters still
+  /// apply: local-only and incognito chats export nothing, and a deleted or
+  /// newly-private conversation exports only its own tombstone. Size is capped
+  /// under the mesh frame limit so one long chat trims its oldest lines.
+  Map<String, dynamic> exportSyncState({
+    String? sessionId,
+    int maxBytes = 460 * 1024,
+  }) {
+    final String named = sessionId ?? '';
+    if (!_isSafeSyncSessionId(named)) {
+      return <String, dynamic>{
+        'v': 1,
+        'rev': _syncRevision,
+        'sessionId': null,
+        'sessions': <Map<String, Object?>>[],
+        'deleted': <String, int>{},
+      };
+    }
+    ChatSession? only;
+    for (final ChatSession session in _sessions) {
+      if (session.id == named &&
+          session.syncable &&
+          session.entries.isNotEmpty) {
+        only = session;
+        break;
+      }
+    }
+    final int? tombstone = _deleted[named];
     Map<String, int> deleted = <String, int>{
-      for (final MapEntry<String, int> entry in tombstones.take(300))
-        entry.key: entry.value,
+      if (only == null && tombstone != null) named: tombstone,
     };
-    int maxSessions = 40;
     int maxEntries = 200;
     while (true) {
       final Map<String, dynamic> payload = <String, dynamic>{
         'v': 1,
         'rev': _syncRevision,
+        'sessionId': named,
         'sessions': <Map<String, Object?>>[
-          for (final ChatSession session in synced.take(maxSessions))
-            session.toSyncJson(maxEntries: maxEntries),
+          if (only != null) only.toSyncJson(maxEntries: maxEntries),
         ],
         'deleted': deleted,
       };
       if (jsonEncode(payload).length <= maxBytes) return payload;
-      if (maxEntries > 10) {
-        maxEntries = maxEntries ~/ 2;
-        continue;
-      }
-      if (synced.length > maxSessions && maxSessions > 1) {
-        maxSessions = maxSessions ~/ 2;
-        continue;
-      }
-      if (maxSessions > 1) {
-        maxSessions--;
-        continue;
-      }
       if (maxEntries > 1) {
-        maxEntries--;
+        maxEntries = maxEntries ~/ 2;
+        if (maxEntries < 1) maxEntries = 1;
         continue;
       }
       if (deleted.isNotEmpty) {
@@ -1617,33 +2085,91 @@ class ChatLog extends ChangeNotifier {
       return <String, dynamic>{
         'v': 1,
         'rev': _syncRevision,
+        'sessionId': named,
         'sessions': <Map<String, Object?>>[],
         'deleted': <String, int>{},
       };
     }
   }
 
-  /// Merges a peer's snapshot into this device. Returns true when something
-  /// changed. Local-only and incognito sessions are never touched by remote
-  /// data, and every tombstone removes a synced copy.
+  /// Merges a peer's snapshot for the one conversation it names.
+  ///
+  /// A frame with no `sessionId`, or one carrying another conversation's data,
+  /// is refused whole rather than partially applied. Local-only and incognito
+  /// sessions are never touched by remote data, and a tombstone removes the
+  /// synced copy of the named conversation.
+  /// The largest chat sync snapshot any honest device sends (`exportSyncState`
+  /// caps at 460 KiB and 200 lines). A larger frame than this, or a frame
+  /// carrying several copies of the one named chat, is refused before it can
+  /// bloat memory or the saved chat file.
+  static const int kMaxSyncPayloadBytes = 460 * 1024;
+  static const int kMaxSyncEntries = 200;
+
+  /// Fast, stateless validation of one chat sync frame. Callers use it before
+  /// accepting a peer frame so a malformed or oversized frame is dropped
+  /// without an echo or a disk write.
+  static bool isSafeSyncPayload(Map<String, dynamic> payload) {
+    try {
+      if (jsonEncode(payload).length > kMaxSyncPayloadBytes) return false;
+    } catch (_) {
+      return false;
+    }
+    final Object? rawNamed = payload['sessionId'];
+    if (rawNamed is! String) return false;
+    final String named = rawNamed;
+    if (!_isSafeSyncSessionId(named)) return false;
+    final Object? rawDeleted = payload['deleted'];
+    if (rawDeleted != null) {
+      if (rawDeleted is! Map || rawDeleted.length > 1) return false;
+      for (final MapEntry<Object?, Object?> entry in rawDeleted.entries) {
+        if (entry.key != named) return false;
+        if (entry.value is! int ||
+            (entry.value as int) <= 0 ||
+            (entry.value as int) > 0x7fffffffffffffff) {
+          return false;
+        }
+      }
+    }
+    final Object? rawSessions = payload['sessions'];
+    if (rawSessions != null) {
+      if (rawSessions is! List || rawSessions.length > 1) return false;
+      for (final Object? raw in rawSessions) {
+        if (raw is! Map || raw['id'] != named) return false;
+        final Object? rows = raw['entries'];
+        if (rows is List && rows.length > kMaxSyncEntries) return false;
+      }
+    }
+    return true;
+  }
+
   bool applySyncState(Map<String, dynamic> payload) {
+    if (!isSafeSyncPayload(payload)) return false;
+    final String named = payload['sessionId'] as String;
     final Map<String, int> incomingDeleted = <String, int>{};
     final Object? rawDeleted = payload['deleted'];
     if (rawDeleted is Map) {
-      rawDeleted.forEach((Object? key, Object? value) {
-        if (key is String && key.isNotEmpty && value is num && value > 0) {
-          incomingDeleted[key] = value.toInt();
+      for (final MapEntry<Object?, Object?> entry in rawDeleted.entries) {
+        if (entry.key != named) return false;
+        if (entry.value is int && (entry.value as int) > 0) {
+          incomingDeleted[named] = entry.value as int;
         }
-      });
+      }
     }
     final List<ChatSession> incomingSessions = <ChatSession>[];
     final Object? rawSessions = payload['sessions'];
     if (rawSessions is List) {
+      if (rawSessions.length > 1) return false;
       for (final Object? raw in rawSessions) {
-        final ChatSession? session = ChatSession.fromSyncJson(raw);
-        if (session != null && session.entries.isNotEmpty) {
-          incomingSessions.add(session);
+        if (raw is Map && raw['id'] != named) return false;
+        if (raw is Map) {
+          final Object? rows = raw['entries'];
+          if (rows is List && rows.length > kMaxSyncEntries) return false;
         }
+        final ChatSession? session = ChatSession.fromSyncJson(raw);
+        if (session == null) continue;
+        if (session.id != named) return false;
+        if (session.entries.length > kMaxSyncEntries) return false;
+        if (session.entries.isNotEmpty) incomingSessions.add(session);
       }
     }
     bool changed = false;
@@ -1681,9 +2207,15 @@ class ChatLog extends ChangeNotifier {
       final ChatSession local = next[index];
       // A chat this device chose to keep local stays exactly as it is.
       if (!local.syncable) continue;
-      final ChatSession merged = _mergeSession(local, incoming);
-      if (!_sameSession(local, merged)) {
-        next[index] = merged;
+      final _MergedSession merged = _mergeSession(local, incoming);
+      if (!_sameSession(local, merged.session)) {
+        next[index] = merged.session;
+        changed = true;
+      }
+      final ChatSession? conflict = merged.titleConflict;
+      if (conflict != null &&
+          !next.any((ChatSession item) => item.id == conflict.id)) {
+        next.add(conflict);
         changed = true;
       }
     }
@@ -1697,8 +2229,10 @@ class ChatLog extends ChangeNotifier {
       if (_activeId == null ||
           !_sessions.any((ChatSession item) => item.id == _activeId)) {
         final List<ChatSession> sorted = List<ChatSession>.of(_sessions)
-          ..sort((ChatSession a, ChatSession b) =>
-              b.updatedAt.compareTo(a.updatedAt));
+          ..sort(
+            (ChatSession a, ChatSession b) =>
+                b.updatedAt.compareTo(a.updatedAt),
+          );
         _activeId = sorted.first.id;
       }
     }
@@ -1707,16 +2241,65 @@ class ChatLog extends ChangeNotifier {
     return true;
   }
 
-  ChatSession _mergeSession(ChatSession local, ChatSession incoming) {
+  ChatEntry _entryWithId(ChatEntry entry, String id, int fallbackAt) =>
+      entry.withSyncMeta(id: id, at: entry.at ?? fallbackAt);
+
+  _MergedSession _mergeSession(ChatSession local, ChatSession incoming) {
+    final int fallbackAt =
+        local.updatedAt.microsecondsSinceEpoch >=
+            incoming.updatedAt.microsecondsSinceEpoch
+        ? local.updatedAt.microsecondsSinceEpoch
+        : incoming.updatedAt.microsecondsSinceEpoch;
+    final bool incomingIsNewer =
+        incoming.updatedAt.microsecondsSinceEpoch >
+        local.updatedAt.microsecondsSinceEpoch;
     final Map<String, ChatEntry> byId = <String, ChatEntry>{};
-    for (final ChatEntry entry in local.entries) {
+    void addEntry(ChatEntry entry, {bool fromIncoming = false}) {
       final String? id = entry.id;
-      if (id != null && id.isNotEmpty) byId[id] = entry;
+      if (id == null || id.isEmpty) return;
+      final ChatEntry? existing = byId[id];
+      if (existing == null) {
+        byId[id] = entry;
+        return;
+      }
+      if (_sameEntryContent(existing, entry)) {
+        // Same words and fields: keep the earlier timestamp deterministically
+        // so both devices agree on order without trusting a later clock.
+        final int a = existing.at ?? fallbackAt;
+        final int b = entry.at ?? fallbackAt;
+        if (b < a) byId[id] = entry;
+        return;
+      }
+      // A frame that claims to be newer still cannot edit a line already on
+      // this device; the local line stays and the changed copy is dropped.
+      if (fromIncoming && incomingIsNewer) return;
+      // Same id but different content (including a content change that kept the
+      // same size and timestamp). Both copies are kept. A deterministic hash
+      // picks which one keeps the original id, and the other gets a stable id,
+      // so two devices that see the same conflict converge on the same rows.
+      final String existingPrint = _entryContentFingerprint(existing);
+      final String incomingPrint = _entryContentFingerprint(entry);
+      final bool existingWins = existingPrint.compareTo(incomingPrint) <= 0;
+      final ChatEntry winner = existingWins ? existing : entry;
+      final ChatEntry loser = existingWins ? entry : existing;
+      byId[id] = winner;
+      final String loserPrint = _entryContentFingerprint(loser);
+      String conflictId = _conflictEntryId(id, loserPrint);
+      if (byId.containsKey(conflictId)) {
+        final ChatEntry? prior = byId[conflictId];
+        if (prior != null && _sameEntryContent(prior, loser)) return;
+        conflictId =
+            '${conflictId.substring(0, conflictId.length.clamp(0, 52))}'
+            '-${_stableHash('$conflictId|${_entryContentFingerprint(loser)}')}';
+      }
+      byId[conflictId] = _entryWithId(loser, conflictId, fallbackAt);
+    }
+
+    for (final ChatEntry entry in local.entries) {
+      addEntry(entry);
     }
     for (final ChatEntry entry in incoming.entries) {
-      final String? id = entry.id;
-      if (id == null || id.isEmpty) continue;
-      byId.putIfAbsent(id, () => entry);
+      addEntry(entry, fromIncoming: true);
     }
     final List<ChatEntry> mergedEntries = byId.values.toList()
       ..sort((ChatEntry a, ChatEntry b) {
@@ -1724,8 +2307,6 @@ class ChatLog extends ChangeNotifier {
         if (byTime != 0) return byTime;
         return (a.id ?? '').compareTo(b.id ?? '');
       });
-    final bool incomingNewer = incoming.updatedAt.isAfter(local.updatedAt);
-    final ChatSession meta = incomingNewer ? incoming : local;
     final DateTime created = local.createdAt.isBefore(incoming.createdAt)
         ? local.createdAt
         : incoming.createdAt;
@@ -1737,13 +2318,69 @@ class ChatLog extends ChangeNotifier {
       final int? at = entry.at;
       if (at != null && at > latest) latest = at;
     }
-    return ChatSession(
-      id: local.id,
-      createdAt: created,
-      updatedAt: DateTime.fromMicrosecondsSinceEpoch(latest),
-      entries: mergedEntries,
-      customTitle: meta.customTitle ?? local.customTitle ?? incoming.customTitle,
-      pinned: meta.pinned,
+    final DateTime updated = DateTime.fromMicrosecondsSinceEpoch(latest);
+    final String? localTitle = local.customTitle;
+    final String? incomingTitle = incoming.customTitle;
+    final bool hasLocalTitle =
+        localTitle != null && localTitle.trim().isNotEmpty;
+    final bool hasIncomingTitle =
+        incomingTitle != null && incomingTitle.trim().isNotEmpty;
+    final int mergedMetaRevision = local.metaRevision >= incoming.metaRevision
+        ? local.metaRevision
+        : incoming.metaRevision;
+    String? mergedTitle = localTitle ?? incomingTitle;
+    String? losingTitle;
+    bool mergedPinned;
+    if (incoming.metaRevision > local.metaRevision) {
+      mergedTitle = hasIncomingTitle ? incomingTitle : localTitle;
+      if (hasLocalTitle && hasIncomingTitle && localTitle != incomingTitle) {
+        losingTitle = localTitle;
+      }
+      mergedPinned = incoming.pinned;
+    } else if (incoming.metaRevision < local.metaRevision) {
+      mergedTitle = hasLocalTitle ? localTitle : incomingTitle;
+      if (hasLocalTitle && hasIncomingTitle && localTitle != incomingTitle) {
+        losingTitle = incomingTitle;
+      }
+      mergedPinned = local.pinned;
+    } else {
+      // Same edit revision: keep the local title so an old file with a changed
+      // clock cannot overwrite it. A different incoming title is kept as a
+      // conflict copy. Pin conflicts keep the chat pinned.
+      if (hasLocalTitle) {
+        mergedTitle = localTitle;
+        if (hasIncomingTitle && incomingTitle != localTitle) {
+          losingTitle = incomingTitle;
+        }
+      } else {
+        mergedTitle = incomingTitle;
+      }
+      mergedPinned = local.pinned || incoming.pinned;
+    }
+    ChatSession? titleConflict;
+    if (losingTitle != null && losingTitle.trim().isNotEmpty) {
+      final String conflictId = _conflictSessionId(local.id, losingTitle);
+      titleConflict = ChatSession(
+        id: conflictId,
+        createdAt: created,
+        updatedAt: updated,
+        entries: mergedEntries,
+        customTitle: losingTitle,
+        pinned: mergedPinned,
+        metaRevision: mergedMetaRevision,
+      );
+    }
+    return _MergedSession(
+      ChatSession(
+        id: local.id,
+        createdAt: created,
+        updatedAt: updated,
+        entries: mergedEntries,
+        customTitle: mergedTitle,
+        pinned: mergedPinned,
+        metaRevision: mergedMetaRevision,
+      ),
+      titleConflict: titleConflict,
     );
   }
 
@@ -1760,7 +2397,7 @@ class ChatLog extends ChangeNotifier {
     store.writeSessions(snapshot, active, deleted: deleted).catchError((
       Object error,
     ) {
-      debugPrint('CHAT: could not store sessions ($error)');
+      debugPrint('CHAT: could not store sessions (${error.runtimeType})');
     });
   }
 
@@ -1775,7 +2412,7 @@ class ChatLog extends ChangeNotifier {
     }
     final List<ChatEntry> snapshot = List<ChatEntry>.of(entries);
     _store.write(snapshot).catchError((Object error) {
-      debugPrint('CHAT: could not store the conversation ($error)');
+      debugPrint('CHAT: could not store the conversation (${error.runtimeType})');
     });
   }
 }

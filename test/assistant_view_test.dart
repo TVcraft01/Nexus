@@ -14,7 +14,10 @@ import 'package:nexus/core/capability.dart';
 import 'package:nexus/core/command_interpreter.dart';
 import 'package:nexus/core/device_actions.dart';
 import 'package:nexus/core/identity.dart';
+import 'package:nexus/core/secret_store.dart';
 import 'package:nexus/core/store.dart';
+import 'package:nexus/core/voice_challenge.dart' show kNoVoiceprintTapRequiredText;
+import 'package:nexus/core/voiceprint.dart';
 import 'package:nexus/mesh/mesh_service.dart';
 import 'package:nexus/core/query_log.dart';
 import 'package:nexus/core/speech.dart';
@@ -23,6 +26,7 @@ import 'package:nexus/ui/components/nexus_ui.dart' show NexusPresence;
 import 'package:nexus/ui/device_executor.dart';
 import 'package:nexus/ui/nexus_core.dart';
 import 'package:nexus/ui/theme.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// An executor whose only behaviour is to fail the way real platform code can:
 /// by throwing out of the awaited call. This is the one path a widget test
@@ -1472,6 +1476,18 @@ void brainWidgetTests() {
       // What the recognizer actually returns for "get report.pdf from my pc":
       // words, never punctuation. The fetch has to come out of that anyway —
       // one tap on the mic, no typing, no second tap.
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'nexus.profile.onboarded': true,
+      });
+      SecureSecrets.setStoreForTesting(MemorySecretStore());
+      await Voiceprint.save(
+        Voiceprint(
+          embedding: List<double>.generate(
+            kVoiceprintDimensions,
+            (int i) => i == 0 ? 1.0 : 0.0,
+          ),
+        ),
+      );
       final store = NexusStore(
         explicitPath:
             '${Directory.systemTemp.createTempSync('avt-voice').path}/s.json',
@@ -1491,6 +1507,8 @@ void brainWidgetTests() {
           ),
         );
         await tester.pump();
+        // Let the saved voiceprint load before speaking.
+        await tester.pump(const Duration(milliseconds: 20));
 
         await tester.tap(find.byTooltip('Speak your question'));
         await tester.pump(); // listening
@@ -1508,6 +1526,7 @@ void brainWidgetTests() {
         );
       } finally {
         SpeechInput.override = null;
+        SecureSecrets.setStoreForTesting(MemorySecretStore());
         QueryLog.i.resetForTest();
         await mesh.stop();
       }
@@ -1522,6 +1541,18 @@ void brainWidgetTests() {
       // my PC" — one token where two words were said. It has to reach exactly
       // the fetch the typed sentence reaches, without the user repeating
       // themselves.
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'nexus.profile.onboarded': true,
+      });
+      SecureSecrets.setStoreForTesting(MemorySecretStore());
+      await Voiceprint.save(
+        Voiceprint(
+          embedding: List<double>.generate(
+            kVoiceprintDimensions,
+            (int i) => i == 0 ? 1.0 : 0.0,
+          ),
+        ),
+      );
       final store = NexusStore(
         explicitPath:
             '${Directory.systemTemp.createTempSync('avt-glued').path}/s.json',
@@ -1540,6 +1571,8 @@ void brainWidgetTests() {
           ),
         );
         await tester.pump();
+        // Let the saved voiceprint load before speaking.
+        await tester.pump(const Duration(milliseconds: 20));
 
         await tester.tap(find.byTooltip('Speak your question'));
         await tester.pump(); // listening
@@ -1555,6 +1588,7 @@ void brainWidgetTests() {
         );
       } finally {
         SpeechInput.override = null;
+        SecureSecrets.setStoreForTesting(MemorySecretStore());
         QueryLog.i.resetForTest();
         await mesh.stop();
       }
@@ -1696,4 +1730,58 @@ void brainWidgetTests() {
       }
     },
   );
+  testWidgets(
+    'voice: no voiceprint local spoken command waits for a tap before it runs',
+    (tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'nexus.profile.onboarded': true,
+      });
+      SecureSecrets.setStoreForTesting(MemorySecretStore());
+      final store = NexusStore(
+        explicitPath:
+            '${Directory.systemTemp.createTempSync('avt-voice-tap').path}/s.json',
+      )..clipboardSync = true;
+      final mesh = _PairedPcMesh(store: store);
+      final executor = _GatedFileExecutor();
+      SpeechInput.override = () =>
+          _HeardSpeech('Get report dot pdf from my PC');
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildNexusTheme(),
+            home: Scaffold(
+              body: AssistantView(mesh: mesh, executor: executor),
+            ),
+          ),
+        );
+        await tester.pump();
+        // Let Voiceprint.load() finish and confirm there is none.
+        await tester.pump(const Duration(milliseconds: 20));
+        expect(await Voiceprint.load(), isNull);
+
+        await tester.tap(find.byTooltip('Speak your question'));
+        await tester.pump();
+        await tester.pump();
+
+        // No saved voiceprint: the spoken command changed nothing and asks
+        // for a tap on the phone.
+        expect(executor.lastRequest, isNull);
+        expect(find.text(kNoVoiceprintTapRequiredText), findsOneWidget);
+        expect(find.widgetWithText(FilledButton, 'Approve'), findsOneWidget);
+
+        await tester.tap(find.widgetWithText(FilledButton, 'Approve'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(executor.lastRequest, isNotNull);
+        expect(executor.lastRequest!.action, AgentActions.fileFetch);
+        expect(executor.lastRequest!.arguments['filename'], 'report.pdf');
+      } finally {
+        SpeechInput.override = null;
+        SecureSecrets.setStoreForTesting(MemorySecretStore());
+        QueryLog.i.resetForTest();
+        await mesh.stop();
+      }
+    },
+  );
+
 }

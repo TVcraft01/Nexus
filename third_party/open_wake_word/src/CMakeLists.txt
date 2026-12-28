@@ -11,6 +11,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_library(open_wake_word SHARED
   "open_wake_word.cpp"
+  "speaker_embed.cpp"
 )
 
 set_target_properties(open_wake_word PROPERTIES

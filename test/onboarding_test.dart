@@ -44,7 +44,11 @@ class _FakeDownload extends Llm {
       onProgress?.call(step);
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
-    File('${dir.path}/${model.name}.gguf').writeAsBytesSync(<int>[1, 2, 3]);
+    final RandomAccessFile raf = File(
+      '${dir.path}/${model.name}.gguf',
+    ).openSync(mode: FileMode.write);
+    raf.truncateSync(model.bytes);
+    raf.closeSync();
     return true;
   }
 
@@ -76,7 +80,13 @@ void main() {
     required int? ramBytes,    String? presentFile,
   }) async {
     if (presentFile != null) {
-      File('${dir.path}/$presentFile').writeAsBytesSync(<int>[1]);
+      final OnDeviceModelChoice choice = OnDeviceModelChoice.values
+          .firstWhere((OnDeviceModelChoice c) => c.fileName == presentFile);
+      final RandomAccessFile raf = File(
+        '${dir.path}/$presentFile',
+      ).openSync(mode: FileMode.write);
+      raf.truncateSync(choice.bytes);
+      raf.closeSync();
     }
     await tester.pumpWidget(
       MaterialApp(

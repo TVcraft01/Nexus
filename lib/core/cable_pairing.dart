@@ -55,8 +55,7 @@ class CablePairing {
   }
 
   static List<String> parseDevicesOutput(String output) =>
-      parseDeviceStates(output)
-          .entries
+      parseDeviceStates(output).entries
           .where((entry) => entry.value == 'device')
           .map((entry) => entry.key)
           .toList();
@@ -64,7 +63,13 @@ class CablePairing {
   static Future<bool> hasNexusInstalled(String serial) async {
     try {
       final result = await Process.run('adb', [
-        '-s', serial, 'shell', 'pm', 'list', 'packages', packageId,
+        '-s',
+        serial,
+        'shell',
+        'pm',
+        'list',
+        'packages',
+        packageId,
       ]);
       return result.exitCode == 0 &&
           (result.stdout as String).contains('package:$packageId');
@@ -84,12 +89,15 @@ class CablePairing {
       debugPrint('NEXUS cable: APK download failed');
       return null;
     }
-    final result = await Process.run(
-      'adb',
-      ['-s', serial, 'install', '-r', path],
-    );
+    final result = await Process.run('adb', [
+      '-s',
+      serial,
+      'install',
+      '-r',
+      path,
+    ]);
     if (result.exitCode != 0) {
-      debugPrint('NEXUS cable: adb install failed: ${result.stderr}');
+      debugPrint('NEXUS cable: adb install failed (exit ${result.exitCode})');
       return null;
     }
     String? tag;
@@ -99,8 +107,12 @@ class CablePairing {
     return tag ?? 'latest';
   }
 
-  static List<int> tunnelCandidates(int pcPort) =>
-      [pcPort, pcPort + 1, pcPort + 2, pcPort + 3];
+  static List<int> tunnelCandidates(int pcPort) => [
+    pcPort,
+    pcPort + 1,
+    pcPort + 2,
+    pcPort + 3,
+  ];
 
   /// Strict parser for the one-time `nexus://pair` provisioning URI the PC
   /// hands to the phone over the cable tunnel. Returns the validated payload
@@ -159,15 +171,23 @@ class CablePairing {
   static Future<int?> openTunnel(String serial, int pcPort) async {
     for (final local in tunnelCandidates(pcPort)) {
       try {
-        await Process.run(
-          'adb', ['-s', serial, 'reverse', '--remove', 'tcp:$local'],
-        );
-        final result = await Process.run(
-          'adb', ['-s', serial, 'reverse', 'tcp:$local', 'tcp:$pcPort'],
-        );
+        await Process.run('adb', [
+          '-s',
+          serial,
+          'reverse',
+          '--remove',
+          'tcp:$local',
+        ]);
+        final result = await Process.run('adb', [
+          '-s',
+          serial,
+          'reverse',
+          'tcp:$local',
+          'tcp:$pcPort',
+        ]);
         if (result.exitCode == 0) return local;
         debugPrint(
-          'NEXUS cable: adb reverse tcp:$local failed: ${result.stderr}',
+          'NEXUS cable: adb reverse failed (exit ${result.exitCode})',
         );
       } catch (_) {}
     }
@@ -247,7 +267,8 @@ echo "After pairing, both devices talk directly — no cloud, no account."
       if (links.exitCode == 0) {
         final text = links.stdout as String;
         for (final line in text.split('\n')) {
-          final iface = RegExp(r'\d+:\s+(\S+)').firstMatch(line)?.group(1) ?? '';
+          final iface =
+              RegExp(r'\d+:\s+(\S+)').firstMatch(line)?.group(1) ?? '';
           final lower = iface.toLowerCase();
           if (lower == 'usb0' ||
               lower == 'usb1' ||

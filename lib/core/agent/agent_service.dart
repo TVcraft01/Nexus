@@ -193,10 +193,7 @@ class AgentService {
   /// A rollback that fails is reported as failed, not swallowed: the returned
   /// results say what was put back and what was not, and the agent's stored
   /// last result says the same thing.
-  Future<List<RollbackResult>> undoLastRun(
-    String name, {
-    DateTime? at,
-  }) async {
+  Future<List<RollbackResult>> undoLastRun(String name, {DateTime? at}) async {
     final AgentDefinition agent = _required(name);
     final List<UndoEntry> entries = undo.takeLastRun(agent.name);
     if (entries.isEmpty) {
@@ -271,8 +268,10 @@ class AgentService {
   Future<AgentDefinition> pause(String name) async {
     final AgentDefinition agent = _required(name);
     if (agent.status == AgentStatus.stopped) {
-      throw AgentServiceError('“${agent.name}” is not running, so there is '
-          'nothing to pause.');
+      throw AgentServiceError(
+        '“${agent.name}” is not running, so there is '
+        'nothing to pause.',
+      );
     }
     agent.status = AgentStatus.paused;
     await store.put(agent);
@@ -325,7 +324,8 @@ class AgentService {
       );
     }
     final AgentDefinition agent = _required(name);
-    final AgentRun run = await _run(agent, at ?? _now()) ??
+    final AgentRun run =
+        await _run(agent, at ?? _now()) ??
         (throw const AgentServiceError('that agent is already starting'));
     return run;
   }

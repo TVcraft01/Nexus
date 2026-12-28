@@ -17,6 +17,7 @@ import 'package:nexus/mesh/mesh_service.dart';
 import 'package:nexus/mesh/offline_pairing.dart';
 
 import 'mesh_test.dart' show FakeClipboard;
+import 'package:nexus/core/secret_store.dart';
 
 /// The platform store, as a map: the mesh tests care where the seed is kept,
 /// not how the plugin keeps it.
@@ -111,6 +112,7 @@ Matcher _refuses(String fragment) => throwsA(
 );
 
 void main() {
+  SecureSecrets.setStoreForTesting(MemorySecretStore());
   group('the handshake', () {
     test('two instances agree on the channel key and the six digits', () async {
       final pair = await _handshake();
@@ -473,6 +475,7 @@ void main() {
         () async {
       // The old scheme's secret is the one-time code the user saw. Nothing in
       // the offline work touches it, and the record says which scheme it is.
+      // The secret itself lives only in the secure vault, never in plain JSON.
       const oldSecret = 'ABCD-2345';
       final old = PairedDevice(
         id: 'old-phone',
@@ -483,9 +486,14 @@ void main() {
         pairingSecret: oldSecret,
       );
       expect(old.pairingProtocol, 0);
+      await SecureSecrets.setPeerPairingSecret(old.id, oldSecret);
 
+      final Map<String, dynamic> json =
+          jsonDecode(jsonEncode(old.toJson())) as Map<String, dynamic>;
+      expect(json.containsKey('pairingSecret'), isFalse);
       final roundTripped = PairedDevice.fromJson(
-        jsonDecode(jsonEncode(old.toJson())) as Map<String, dynamic>,
+        json,
+        pairingSecret: SecureSecrets.peerPairingSecret(old.id),
       );
       expect(roundTripped.pairingProtocol, 0);
       expect(roundTripped.pairingSecret, oldSecret);
@@ -514,8 +522,16 @@ void main() {
         pairingSecret: pair.offerA.pairingSecret,
         pairingProtocol: pair.offerA.version,
       );
+      await SecureSecrets.setPeerPairingSecret(
+        device.id,
+        pair.offerA.pairingSecret,
+      );
+      final Map<String, dynamic> json =
+          jsonDecode(jsonEncode(device.toJson())) as Map<String, dynamic>;
+      expect(json.containsKey('pairingSecret'), isFalse);
       final restored = PairedDevice.fromJson(
-        jsonDecode(jsonEncode(device.toJson())) as Map<String, dynamic>,
+        json,
+        pairingSecret: SecureSecrets.peerPairingSecret(device.id),
       );
       expect(restored.pairingProtocol, 1);
       expect(restored.pairingSecret, pair.offerA.pairingSecret);

@@ -11,6 +11,8 @@ import 'package:nexus/core/brain.dart';
 import 'package:nexus/core/identity.dart';
 import 'package:nexus/core/memory.dart';
 import 'package:nexus/core/query_log.dart';
+import 'package:nexus/core/secret_store.dart';
+import 'package:nexus/core/voiceprint.dart';
 import 'package:nexus/core/reminders.dart';
 import 'package:nexus/core/speech.dart';
 import 'package:nexus/core/store.dart';
@@ -18,6 +20,7 @@ import 'package:nexus/mesh/mesh_service.dart';
 import 'package:nexus/ui/assistant_view.dart';
 import 'package:nexus/ui/components/nexus_ui.dart' show NexusPresence;
 import 'package:nexus/ui/theme.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// A recognizer that "hears" a fixed utterance (or nothing) — the test
 /// stand-in for Android's SpeechRecognizer. [hold] leaves the utterance open
@@ -846,6 +849,20 @@ void main() {
     // channel, which is unhandled here (answers "not available") — perfect
     // for asserting the confirmation gate, not the dial.
     final (store, mesh) = await boot(platform: 'android');
+    // An enrolled voiceprint keeps the voice yes/no confirmation flow; with
+    // no voiceprint a spoken action waits for a tap instead (tested elsewhere).
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'nexus.profile.onboarded': true,
+    });
+    SecureSecrets.setStoreForTesting(MemorySecretStore());
+    await Voiceprint.save(
+      Voiceprint(
+        embedding: List<double>.generate(
+          kVoiceprintDimensions,
+          (int i) => i == 0 ? 1.0 : 0.0,
+        ),
+      ),
+    );
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     var heard = 'call mom';
     SpeechInput.override = () => _FakeSpeechInput(heard);
@@ -860,6 +877,7 @@ void main() {
     try {
       await tester.pumpWidget(harness(mesh));
       await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
 
       // Spoken "call mom" must ask before dialing.
       await tester.tap(find.byTooltip('Speak your question'));
@@ -883,6 +901,7 @@ void main() {
       // It RAN straight away — no confirmation, right to the device.
       expect(find.textContaining('Calling mom (fake)'), findsWidgets);
     } finally {
+      SecureSecrets.setStoreForTesting(MemorySecretStore());
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(phone, null);
       debugDefaultTargetPlatformOverride = null;

@@ -106,15 +106,13 @@ Future<bool> isTailscaleAvailable() async {
 Future<TailscaleInfo?> detectTailscaleInfo() async {
   if (_tailscaleProbeDone) return _tailscaleInfoCache;
   try {
-    final result = await systemCommandRunner('tailscale', [
-      'status',
-      '--json',
-    ]).timeout(
-      const Duration(seconds: 3),
-      onTimeout: () {
-        throw TimeoutException('tailscale status timed out');
-      },
-    );
+    final result = await systemCommandRunner('tailscale', ['status', '--json'])
+        .timeout(
+          const Duration(seconds: 3),
+          onTimeout: () {
+            throw TimeoutException('tailscale status timed out');
+          },
+        );
     _tailscaleProbeDone = true;
     if (result.exitCode != 0) {
       _tailscaleInfoCache = null;

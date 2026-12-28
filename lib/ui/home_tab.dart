@@ -8,6 +8,11 @@
 
 part of '../main_ui.dart';
 
+/// What the phone says when a desktop command is spoken and the PC cannot be
+/// reached. One plain line, and never a drop.
+const String kPcNotReachableLine =
+    'Your PC is not reachable. Open Nexus on the PC and try again.';
+
 /// The Claude-shaped home screen: a greeting, a short thread, and the composer
 /// pinned at the bottom above the keyboard.
 class HomeTab extends StatefulWidget {
@@ -72,6 +77,29 @@ class HomeTab extends StatefulWidget {
   @visibleForTesting
   static Future<UpdateCheck> Function()? updateCheckOverride;
 
+  /// Test seam for the PC voice update check: returns the newer build and the
+  /// paired PC row, or null. The app never sets it.
+  @visibleForTesting
+  static Future<PcUpdateOffer?>? Function()? pcUpdateCheckOverride;
+
+  /// Test seam for the PC download step. The app never sets it.
+  @visibleForTesting
+  static Future<PcDownloadResult> Function(
+    PairedDevice device,
+    PcUpdateInfo info,
+  )?
+  pcUpdateDownloadOverride;
+
+  /// Test seam for the installed build number. The app never sets it.
+  @visibleForTesting
+  static Future<int> Function()? installedBuildOverride;
+
+  /// Test seam for a spoken desktop command. The app never sets it; a widget
+  /// test supplies the PC's answer instead of opening a socket.
+  @visibleForTesting
+  static Future<NexusRequestResult> Function(PairedDevice, String)?
+  wakePcSendOverride;
+
   @override
   State<HomeTab> createState() => _HomeTabState();
 }
@@ -89,7 +117,23 @@ typedef _Clarification = ({
   String key,
   String question,
   String? suggestion,
+  List<String> options,
 });
+
+/// A spoken "did you mean" question waiting for a choice.
+class _VoiceChoice {
+  const _VoiceChoice({
+    required this.question,
+    required this.heard,
+    required this.options,
+    required this.ambiguous,
+  });
+
+  final String question;
+  final String heard;
+  final List<VoiceCandidate> options;
+  final bool ambiguous;
+}
 
 /// The clarification key used when Nexus offers its nearest guess for a typo.
 /// The next message "yes" runs the suggestion; "no" cancels it.
@@ -120,12 +164,41 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// send answers it.
   _Clarification? _clarification;
 
+  /// A spoken "Did you mean …?" question waiting for its answer. Kept apart
+  /// from [_clarification] because its answer runs a voice candidate instead of
+  /// being merged into a typed command.
+  _VoiceChoice? _voiceChoice;
+
+  /// Identity for the clarification question in flight. A new question bumps
+  /// it so an old listen or a late speech-done event cannot answer the new one.
+  int _clarifyToken = 0;
+
+  /// How many times the current question has been asked again after a dropped
+  /// answer: one retry, then the buttons stay as the fallback.
+  int _clarifyAttempts = 0;
+
+  /// What the clarification recognizer heard so far, and whether it had a
+  /// voice in it, so silence can end the listen early and keep it off the field.
+  String _clarifyHeard = '';
+  bool _clarifyVoice = false;
+  Timer? _clarifyQuiet;
+  StreamSubscription<void>? _clarifySpeechDone;
+  Timer? _clarifySpeechTimer;
+
   /// Where the thread is scrolled to. The latest bubble is the one that matters
   /// — the user just sent it, or just got an answer to it — so every change to
   /// the thread is followed by a scroll to the end (see [_scrollToLatest]).
   /// Without it a phone-shaped screen leaves the new message below the fold and
   /// the reply looks like it never came.
   final ScrollController _threadScroll = ScrollController();
+
+  /// Answers run one after another, in the order the messages were sent. A
+  /// second quick message waits for the first answer instead of racing it.
+  final SerialQueue _answerQueue = SerialQueue();
+
+  /// Identity for each queued placeholder. Answers use this, not a list index,
+  /// so a pill or line inserted by an earlier reply cannot shift a later turn.
+  int _nextTurnId = 0;
 
   /// How often a streaming answer may rebuild the thread. Tokens can arrive
   /// far faster than the screen can paint, and a `setState` per token makes
@@ -180,6 +253,17 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// nothing to draw — either the check has not finished or there is no newer
   /// build.
   UpdateInfo? _startupUpdate;
+
+  /// Newer build on the paired PC, when the once-per-few-hours check finds one.
+  PcUpdateInfo? _pcUpdate;
+  PairedDevice? _pcUpdateDevice;
+  bool _pcUpdateBusy = false;
+  String? _pcUpdateError;
+  String? _pcUpdateNote;
+
+  /// Short "Updated to 199" line after the phone restarts on a new build.
+  String? _updatedNotice;
+  Timer? _updatedNoticeTimer;
 
   /// The user closed the banner. It stays closed for this session; the next
   /// launch checks again, which is what keeps a release from being forgotten.
@@ -303,15 +387,17 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// came back refused, and shown wherever the button can carry a sentence.
   String? _micRefusal;
 
-  /// How long the post-wake phrase may take. Four seconds is enough for one
-  /// short desktop command and short enough that an unanswered wake costs
-  /// little battery on a phone nobody is talking to.
-  static const Duration _wakeCommandWindow = Duration(seconds: 4);
+  /// How long the post-wake phrase may take. Six seconds covers a phrase said
+  /// a little after the wake word, and the system recognizer's first words can
+  /// take a second to arrive when it uses the network.
+  static const Duration _wakeCommandWindow = Duration(seconds: 8);
 
   /// How long a silence after speech ends the post-wake phrase early. The
   /// recognizer's own end-of-speech usually arrives first; this is the guard
   /// for a recognizer that keeps the microphone open after the words stop.
-  static const Duration _wakeSilenceGap = Duration(milliseconds: 1200);
+  /// Long enough that a short pause between words does not cut the phrase off
+  /// before the recognizer has reported any words.
+  static const Duration _wakeSilenceGap = Duration(milliseconds: 1300);
 
   /// The interim words heard since the wake fired, kept out of the composer:
   /// this phrase is a command or a message to send, not a draft to edit.
@@ -324,6 +410,48 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// Counts the quiet after speech in the post-wake phrase; fires once and
   /// asks the recognizer for its transcript.
   Timer? _wakeQuiet;
+
+  /// How long talking mode listens for one question before answering "I
+  /// didn't get that" and listening again.
+  static const Duration _talkingWindow = Duration(seconds: 4);
+
+  /// The resting line shown while talking mode is on.
+  static const String _talkingIdleLine =
+      'Talking mode — just talk. Ask "what time is it". '
+      'Desktop actions still need "Nexus".';
+
+  /// Talking mode: earphones are connected and the wake word setting is on, so
+  /// the phone listens for a question with no wake word. The wake-word loop is
+  /// stopped while this is true: the microphone belongs to the recognizer.
+  bool _talkingMode = false;
+
+  /// The shared no-wake question grammar for talking mode. Battery and alarm
+  /// questions reach the phone through the same device backend as wake paths.
+  late final OpenListenWindow _openQuestions = OpenListenWindow(
+    deviceAction: (String action, Map<String, dynamic> args) =>
+        deviceActionBackend().run(action, args),
+  );
+
+  /// Bumped whenever talking mode starts or stops, so a listening loop from
+  /// the previous run exits at its next check.
+  int _talkingGen = 0;
+
+  /// The one line the talking banner shows: what was heard and the reply, or
+  /// the refusal. Reset to [_talkingIdleLine] while listening again.
+  String _talkingStatus = '';
+
+  /// Shown for a short time after earphones are taken out ("back to the wake
+  /// word") so the switch is plain on screen.
+  String? _talkingNotice;
+  Timer? _talkingNoticeTimer;
+
+  /// Interim words and loudness of the question being heard in talking mode.
+  String _talkingHeard = '';
+  bool _talkingVoice = false;
+  Timer? _talkingQuiet;
+
+  /// The earphones route, watched for the whole life of this screen.
+  final EarphonesRoute _earphones = EarphonesRoute.instance;
 
   /// True while the finger is down on the mic button.
   ///
@@ -721,7 +849,32 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // exists is a banner the user can ignore, not a modal in front of the first
     // question they wanted to ask.
     unawaited(_checkStartupUpdate());
+    unawaited(_showUpdatedNotice());
+    unawaited(_checkPcUpdate());
     ChatLog.instance.addListener(_onChatLog);
+    // Routines: the shared list and history live in the device store, offers
+    // speak here, and steps run through the existing action handlers.
+    final MeshService? routineMesh = widget.mesh;
+    if (routineMesh != null) {
+      Routines.instance.attach(
+        store: routineMesh.store,
+        broadcastRoutine: routineMesh.broadcastRoutine,
+        onOffer: (Routine routine, String line) {
+          if (!mounted) return;
+          _say(line);
+          if (_maySpeak) unawaited(SpeechOutput.current.speak(line));
+        },
+        stepRunner: _runRoutineStep,
+      );
+      routineMesh.onRoutineReceived = (String line) {
+        unawaited(Routines.instance.adoptRemote(line));
+      };
+      unawaited(
+        Routines.instance.ensureLoaded().then((_) {
+          if (mounted) unawaited(Routines.instance.offerDue());
+        }),
+      );
+    }
     _wireReminders();
     _receivedFiles = FileTransferService.instance.incoming.listen(
       _onFileReceived,
@@ -747,14 +900,83 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     if (widget.mesh != null && WakeWord.supported) {
       final WakeWordController wake = WakeWord.ensure();
       wake.onWake = _onWakeWord;
+      wake.onVoiceRefused = _onVoiceRefused;
       wake.onSilenceTimeout = _onWakeSilence;
       if (widget.mesh!.store.wakeWord) unawaited(WakeWord.startIfSupported());
+      // Talking mode follows the earphones audio route. Watching it starts
+      // here; the first check runs after the frame so a message has a screen.
+      _earphones.addListener(_onEarphonesChanged);
+      unawaited(_earphones.start());
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _syncTalkingMode();
+      });
     }
+    // The one-time invitation to teach Nexus TV's voice. Reads a saved flag
+    // and the voiceprint, so it never shows twice and never over an existing
+    // voiceprint.
+    unawaited(_maybeShowVoicePrompt());
+  }
+
+  /// Whether the first-open "Teach Nexus your voice" card is on screen.
+  bool _voicePrompt = false;
+
+  /// Stops the same failure line ("Didn't catch that", "That did not sound
+  /// like you", "I didn't get that") from playing in the ear again and again.
+  final FailureGuard _failureGuard = FailureGuard();
+
+  /// Shows the voice prompt once, on the phone, when no voiceprint exists and
+  /// the prompt has never been answered.
+  Future<void> _maybeShowVoicePrompt() async {
+    if (!WakeWord.supported) return;
+    final bool show = await VoicePrompt.shouldShow();
+    if (!mounted || !show) return;
+    setState(() => _voicePrompt = true);
+    debugPrint('NEXUS voice: first-open prompt shown');
+  }
+
+  /// "Not now": hide the card and remember it, so it does not come back.
+  Future<void> _dismissVoicePrompt() async {
+    if (_voicePrompt) setState(() => _voicePrompt = false);
+    await VoicePrompt.complete();
+    debugPrint('NEXUS voice: first-open prompt dismissed');
+  }
+
+  /// "Say Nexus 5 times": open the existing training flow. The prompt is
+  /// finished as soon as the flow opens, so cancelling it does not bring the
+  /// card back; training saves the voiceprint as it does from Settings.
+  Future<void> _trainVoiceFromPrompt() async {
+    if (_voicePrompt) setState(() => _voicePrompt = false);
+    await VoicePrompt.complete();
+    if (!mounted) return;
+    debugPrint('NEXUS voice: first-open prompt -> training');
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => _VoiceTrainingPage(mesh: widget.mesh),
+      ),
+    );
   }
 
   /// Whether a wake that arrived just before the app returned to the front is
   /// still waiting to open the microphone.
   bool _wakePending = false;
+
+  /// One-use liveness challenge after a wake, if one is waiting.
+  String? _wakeChallenge;
+  final VoiceChallengeDeck _wakeChallenges = VoiceChallengeDeck();
+
+  /// The wake word was heard, but the voice check refused it (or could not
+  /// read the voice). Show a quiet line and do nothing else: no microphone,
+  /// no command, no action.
+  void _onVoiceRefused(double? similarity) {
+    _wakeChallenge = null;
+    if (!mounted) return;
+    debugPrint('NEXUS voice: refused wake');
+    const String line =
+        'That did not sound like you — say Nexus again to retry.';
+    // One refusal is one quiet line; the same line is not repeated in a burst.
+    if (!_failureGuard.shouldReport(line)) return;
+    _say(line);
+  }
 
   /// The wake word fired: bring Nexus forward, switch to Home, and open the
   /// microphone through the same path the mic button uses. The 5-second window
@@ -770,7 +992,18 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       unawaited(WakeWord.ensure().platform.bringToFront());
     }
     if (_listening || _liveOpen) return;
-    WakeWord.ensure().beginUtteranceWindow();
+    final WakeWordController wake = WakeWord.ensure();
+    if (wake.requiresVoiceChallenge) {
+      // Every wake gets a fresh word; never reuse a challenge that was shown
+      // but not answered (for example after a microphone refusal).
+      _wakeChallenge = _wakeChallenges.next();
+      final String prompt = 'Say $_wakeChallenge to continue.';
+      if (_maySpeak) {
+        unawaited(SpeechOutput.current.speak(prompt));
+      }
+      _say(prompt);
+    }
+    wake.beginUtteranceWindow();
     if (inFront) {
       unawaited(_startWakeListening());
     } else {
@@ -785,10 +1018,12 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       return;
     }
     if (!_micUsable) {
+      _wakeChallenge = null;
       if (_micRefusal != null) _offerMicSettings();
       return;
     }
     if (!await _ensureMicAllowed()) {
+      _wakeChallenge = null;
       _offerMicSettings();
       return;
     }
@@ -807,6 +1042,19 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     }
     final SpeechInput speech = SpeechInput.current;
     if (!speech.available) return;
+    // The wake-word loop holds the phone's microphone. Android gives the
+    // audio to one app at a time, so the recognizer hears silence while that
+    // loop runs. Put the loop down for the phrase and bring it back after,
+    // with a fresh engine so the word just spoken cannot re-fire it.
+    final WakeWordController? wake = WakeWord.current;
+    if (wake != null && wake.running) {
+      await wake.stop();
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+    if (!mounted || _listening || _liveOpen) {
+      _rearmWakeWord();
+      return;
+    }
     _focus.unfocus();
     final int session = ++_micSessions;
     _wakeHeard = '';
@@ -816,6 +1064,8 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       _micMode = _MicMode.wake;
     });
     _logMic('mic:start ${_stamp()} mode=wake');
+    // Cue first, then listening. Never cue a wake without opening the mic after.
+    unawaited(speech.playCue());
     unawaited(speech.setLanguage(VoiceSettings.instance.language));
     _watchPartials(session);
     _watchLevel(session);
@@ -830,12 +1080,13 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       _wakeCommandWindow + const Duration(seconds: 2),
       () => unawaited(speech.stop()),
     );
+    bool listenAgain = false;
     try {
       String? heard;
       try {
-        heard = await speech
-            .listen()
-            .timeout(_wakeCommandWindow + const Duration(seconds: 2));
+        heard = await speech.listen().timeout(
+          _wakeCommandWindow + const Duration(seconds: 2),
+        );
       } catch (_) {
         heard = null;
       }
@@ -846,16 +1097,330 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       final String text = heard?.trim() ?? '';
       final String partial = _wakeHeard.trim();
       final String finalText = text.isNotEmpty ? text : partial;
-      final bool ended = _endMic(session, finalText.isEmpty ? 'empty' : 'final');
+      final bool ended = _endMic(
+        session,
+        finalText.isEmpty ? 'empty' : 'final',
+      );
       if (!ended || !mounted) return;
-      if (finalText.isEmpty) return;
+      if (finalText.isEmpty) {
+        _wakeChallenge = null;
+        const String line =
+            'Didn\'t catch that. Say the command again after "Nexus".';
+        if (_failureGuard.shouldReport(line)) {
+          _say(line, error: true);
+        }
+        return;
+      }
+      final String? pendingChallenge = _wakeChallenge;
+      if (pendingChallenge != null) {
+        _wakeChallenge = null;
+        if (!voiceChallengeMatches(finalText, pendingChallenge)) {
+          const String line =
+              'That did not sound like you — say Nexus again to retry.';
+          if (_failureGuard.shouldReport(line)) {
+            _say(line, error: true);
+          }
+          return;
+        }
+        // Challenge passed: listen once more for the command itself.
+        listenAgain = true;
+        return;
+      }
+      // The recognizer caught only the wake word. Answer it once (never send
+      // "nexus" to the model) and keep the command window open for the words
+      // that come next, still within the 8-second post-wake window.
+      if (isBareWakePhrase(finalText)) {
+        NexusLog.line('NEXUS command: bare wake -> "$kBareWakeLine"');
+        if (_failureGuard.shouldReport(kBareWakeLine)) {
+          _say(kBareWakeLine);
+        }
+        listenAgain = true;
+        return;
+      }
       _voiceTurn = true;
       await _handleWakeTranscript(finalText);
     } finally {
       window.cancel();
       hardStop.cancel();
+      _wakeQuiet?.cancel();
+      _wakeQuiet = null;
+      if (_micSession == session) _endMic(session, 'error');
+      if (listenAgain) {
+        // Keep listening for the command after a bare wake word. The follow-up
+        // listen reuses the same 8-second command window and never goes back
+        // to the wake loop until the phrase is handled or times out.
+        unawaited(_listenForWakeCommand());
+      } else {
+        _rearmWakeWord();
+      }
+    }
+  }
+
+  /// Starts the wake-word microphone again after a post-wake phrase. Skipped
+  /// when the setting is off or another session now owns the microphone.
+  void _rearmWakeWord() {
+    final WakeWordController? wake = WakeWord.current;
+    if (wake == null || wake.running) return;
+    if (widget.mesh?.store.wakeWord != true) return;
+    // Talking mode owns the microphone while earphones are in.
+    if (_talkingMode || _earphones.connected) return;
+    if (_listening || _liveOpen) return;
+    unawaited(() async {
+      final bool ok = await wake.start();
+      // The phrase's tail and the room settling must not wake it again.
+      if (ok) wake.suppress(const Duration(seconds: 1));
+    }());
+  }
+
+  /// Earphones came in or went out: switch between talking mode and the wake
+  /// word. An earphones route with the wake word setting off stays quiet.
+  void _onEarphonesChanged() => _syncTalkingMode();
+
+  /// Keeps talking mode in step with the audio route, the wake word setting
+  /// and whether the app is in front.
+  void _syncTalkingMode() {
+    if (!mounted) return;
+    final bool earphones = _earphones.connected;
+    final bool wakeOn = widget.mesh?.store.wakeWord == true;
+    final bool want = earphones && wakeOn && _inForeground;
+    if (want && !_talkingMode) {
+      unawaited(_startTalkingMode());
+    } else if (!want && _talkingMode) {
+      unawaited(
+        _stopTalkingMode(earphonesGone: !earphones, quiet: !_inForeground),
+      );
+    }
+  }
+
+  /// Earphones in: the wake word loop lets go of the microphone, and the
+  /// phone listens for a question with no wake word.
+  Future<void> _startTalkingMode() async {
+    if (!mounted || _talkingMode) return;
+    final int gen = ++_talkingGen;
+    _talkingNoticeTimer?.cancel();
+    _talkingNoticeTimer = null;
+    _failureGuard.reset();
+    setState(() {
+      _talkingMode = true;
+      _talkingNotice = null;
+      _talkingStatus = _talkingIdleLine;
+    });
+    debugPrint('NEXUS talking: earphones in — talking mode on, wake word off');
+    // The wake loop holds the only microphone the phone gives out: stop it
+    // and give Android a moment to hand the microphone over.
+    final WakeWordController? wake = WakeWord.current;
+    if (wake != null && wake.running) {
+      await wake.stop();
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+    if (!mounted || gen != _talkingGen) return;
+    unawaited(_talkingLoop(gen));
+  }
+
+  /// Talking mode off. [earphonesGone] says the earphones were taken out, so
+  /// the screen says plainly that the wake word is back. [quiet] is the app
+  /// going to the background: no message, the loop returns on resume.
+  Future<void> _stopTalkingMode({
+    required bool earphonesGone,
+    bool quiet = false,
+  }) async {
+    final bool wasActive = _talkingMode;
+    _talkingGen++;
+    _failureGuard.reset();
+    _talkingQuiet?.cancel();
+    _talkingQuiet = null;
+    final int? session = _micSession;
+    if (session != null && _micMode == _MicMode.talking) {
+      _endMic(session, 'stopped');
+      unawaited(SpeechInput.current.stop());
+    }
+    if (wasActive) {
+      debugPrint(
+        'NEXUS talking: talking mode off'
+        '${earphonesGone ? ' — earphones out, wake word only' : ''}',
+      );
+    }
+    if (wasActive && mounted) {
+      setState(() {
+        _talkingMode = false;
+        _talkingStatus = '';
+        if (!quiet && earphonesGone) {
+          _talkingNotice =
+              'Earphones disconnected — back to the wake word. '
+              'Say "Nexus" to talk.';
+        }
+      });
+      if (_talkingNotice != null) {
+        _talkingNoticeTimer?.cancel();
+        _talkingNoticeTimer = Timer(const Duration(seconds: 6), () {
+          if (mounted) setState(() => _talkingNotice = null);
+        });
+      }
+    }
+    // Back to the wake word, unless another session now owns the microphone.
+    _rearmWakeWord();
+  }
+
+  /// The talking-mode listener: one short phrase, then the answer spoken and
+  /// on screen, then listen again. Runs until talking mode stops.
+  Future<void> _talkingLoop(int gen) async {
+    while (mounted && gen == _talkingGen && _talkingMode) {
+      // The wake word setting is the promise to keep listening; with it off,
+      // talking mode stops at the next turn.
+      if (widget.mesh?.store.wakeWord != true) {
+        unawaited(_stopTalkingMode(earphonesGone: false));
+        return;
+      }
+      final SpeechInput speech = SpeechInput.current;
+      if (!speech.available) return;
+      // The wake loop must not be running: only one capture gets audio.
+      final WakeWordController? wake = WakeWord.current;
+      if (wake != null && wake.running) {
+        await wake.stop();
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+      if (!mounted || gen != _talkingGen || !_talkingMode) return;
+      await speech.setLanguage(VoiceSettings.instance.language);
+      if (!mounted || gen != _talkingGen || !_talkingMode) return;
+      String? heard;
+      try {
+        heard = await _talkingListenOnce();
+      } catch (_) {
+        heard = null;
+      }
+      if (!mounted || gen != _talkingGen || !_talkingMode) return;
+      final String text = (heard ?? '').trim();
+      // Silence is not a failure. Say nothing, keep the resting line, and
+      // listen again: the old loop said "I didn't get that" in the ear every
+      // few seconds in a quiet room.
+      if (text.isEmpty) {
+        debugPrint('NEXUS talking: silence, listening again');
+        if (mounted && _talkingStatus != _talkingIdleLine) {
+          setState(() => _talkingStatus = _talkingIdleLine);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        continue;
+      }
+      final OpenListenReply reply = await _openQuestions.answer(text);
+      final bool failed = reply.blocked;
+      final String line = reply.blocked
+          ? reply.shown
+          : 'Heard "$text" — ${reply.shown}';
+      // One refused command or one unclear line is reported once: never again
+      // while the banner already shows it, and not again inside the cooldown.
+      if (failed &&
+          (_talkingStatus == line ||
+              !_failureGuard.shouldReport(reply.spoken))) {
+        debugPrint('NEXUS talking: phrase blocked (repeat suppressed)');
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        continue;
+      }
+      setState(() => _talkingStatus = line);
+      debugPrint(
+        'NEXUS talking: phrase -> ${reply.blocked ? 'blocked' : reply.kind!.name}',
+      );
+      bool speaking = false;
+      if (_maySpeak) {
+        speaking = await SpeechOutput.current.speak(reply.spoken);
+      }
+      await _talkingAfterReply(gen, speaking: speaking);
+    }
+  }
+
+  /// One talking-mode question. Opens the microphone, takes the transcript, and
+  /// closes the session. Returns null for silence or an engine error; the loop
+  /// turns that into "I didn't get that.".
+  Future<String?> _talkingListenOnce() async {
+    final SpeechInput speech = SpeechInput.current;
+    if (!mounted || _listening || _liveOpen || !_inForeground) return null;
+    _focus.unfocus();
+    final int session = ++_micSessions;
+    _talkingHeard = '';
+    _talkingVoice = false;
+    setState(() {
+      _micSession = session;
+      _micMode = _MicMode.talking;
+    });
+    _logMic('mic:start ${_stamp()} mode=talking');
+    // No chime here: the chime belongs to a real wake word only.
+    _watchPartials(session);
+    _watchLevel(session);
+    final Timer window = Timer(_talkingWindow, () {
+      _logMic('mic: talking window closed');
+      unawaited(speech.finish());
+    });
+    final Timer hardStop = Timer(
+      _talkingWindow + const Duration(seconds: 2),
+      () => unawaited(speech.stop()),
+    );
+    try {
+      String? heard;
+      try {
+        heard = await speech.listen().timeout(
+          _talkingWindow + const Duration(seconds: 2),
+        );
+      } catch (_) {
+        heard = null;
+      }
+      window.cancel();
+      hardStop.cancel();
+      _talkingQuiet?.cancel();
+      _talkingQuiet = null;
+      final String text = heard?.trim() ?? '';
+      final String finalText = text.isNotEmpty ? text : _talkingHeard.trim();
+      final bool ended = _endMic(
+        session,
+        finalText.isEmpty ? 'empty' : 'final',
+      );
+      if (!ended || !mounted) return null;
+      return finalText;
+    } finally {
+      window.cancel();
+      hardStop.cancel();
+      _talkingQuiet?.cancel();
+      _talkingQuiet = null;
       if (_micSession == session) _endMic(session, 'error');
     }
+  }
+
+  /// Waits for the spoken answer to finish, then a short quiet gap before the
+  /// microphone opens again, so the phone does not hear its own voice.
+  Future<void> _talkingAfterReply(int gen, {required bool speaking}) async {
+    if (speaking) {
+      try {
+        await SpeechOutput.current.spoken.first.timeout(
+          const Duration(seconds: 6),
+        );
+      } catch (_) {}
+    }
+    if (!mounted || gen != _talkingGen || !_talkingMode) return;
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
+  }
+
+  /// A loud or quiet reading in a talking-mode question: words prove there is
+  /// a voice, then the quiet after them ends the phrase early.
+  void _noteTalkingSound(double db) {
+    if (!mounted || _micMode != _MicMode.talking) return;
+    if (db >= kSpeechVoiceDb) {
+      _talkingVoice = true;
+      _armTalkingQuiet();
+      return;
+    }
+    if (_talkingVoice && db < kSpeechQuietDb) _armTalkingQuiet();
+  }
+
+  /// Restarts the pause that asks for the transcript once the question is over.
+  void _armTalkingQuiet() {
+    _talkingVoice = true;
+    _talkingQuiet?.cancel();
+    final int session = _micSession ?? -1;
+    _talkingQuiet = Timer(_wakeSilenceGap, () {
+      if (!mounted || _micSession != session || _micMode != _MicMode.talking) {
+        return;
+      }
+      _logMic('mic: talking silence, asking for the transcript');
+      unawaited(SpeechInput.current.finish());
+    });
   }
 
   /// A loud or quiet reading in the post-wake phrase: words prove there is a
@@ -884,33 +1449,785 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     });
   }
 
+  /// A loud or quiet reading during a clarification answer: a voice or an
+  /// interim word starts the short silence that asks for the transcript early.
+  void _noteClarifySound(double db) {
+    if (!mounted || _micMode != _MicMode.clarify) return;
+    if (db >= kSpeechVoiceDb) {
+      _clarifyVoice = true;
+      _armClarifyQuiet();
+      return;
+    }
+    if (_clarifyVoice && db < kSpeechQuietDb) _armClarifyQuiet();
+  }
+
+  void _armClarifyQuiet() {
+    _clarifyVoice = true;
+    _clarifyQuiet?.cancel();
+    final int session = _micSession ?? -1;
+    _clarifyQuiet = Timer(_wakeSilenceGap, () {
+      if (!mounted || _micSession != session || _micMode != _MicMode.clarify) {
+        return;
+      }
+      _logMic('mic: clarify silence, asking for the transcript');
+      unawaited(SpeechInput.current.finish());
+    });
+  }
+
   /// What the post-wake phrase means: a desktop command goes to the paired PC
   /// over the signed control path; anything else is sent as a normal Nexus
   /// chat message. The phone says what it heard and what it is doing.
   Future<void> _handleWakeTranscript(String text) async {
-    final WakeCommand? command = parseWakeCommand(text);
-    if (command == null) {
-      _say('Heard "$text"');
-      _message.text = text;
+    NexusLog.line('NEXUS command: transcript "$text"');
+    // Routines first: an answer to an open offer, a "what time did I … last
+    // time" question, or an explicit routine request. Nothing runs unless the
+    // utterance is one of those.
+    final RoutineReply? routineReply = await Routines.instance.handleUtterance(
+      text,
+    );
+    if (routineReply != null) {
+      if (!mounted) return;
+      _say(routineReply.text);
+      _message.clear();
+      setState(() {
+        _thread.add(NexusMockMessage(text, mine: true));
+        _thread.add(NexusMockMessage(routineReply.text, system: true));
+      });
+      _persistThread();
+      _scrollToLatest();
+      if (_maySpeak) unawaited(SpeechOutput.current.speak(routineReply.text));
+      return;
+    }
+    final List<SpokenCommandPlan> plans = planSpokenCommands(
+      text,
+      lastAction: _lastAction,
+    );
+    if (plans.length > 1) {
+      await _runSpokenParts(text, plans);
+      return;
+    }
+    final SpokenCommandPlan plan = plans.first;
+    NexusLog.line(
+      'NEXUS command: "${plan.phrase.isEmpty ? text : plan.phrase}" -> '
+      '${_planLogLine(plan)}',
+    );
+    // The whole-phrase sound-alike matcher runs over the real installed app
+    // list and the action grammar only when the exact router did not recognise
+    // an action. A recognised phone/PC/notice phrase must never be turned into
+    // an app guess (for example "turn the flashlight on" becoming an ambiguous
+    // torch guess, or "play music" matching a music app).
+    if (AppDictionary.phoneLoader != null ||
+        AppDictionary.pcLoader != null ||
+        AppDictionary.hasApps) {
+      await AppDictionary.ensureLoaded();
+    }
+    final bool phoneOpenPlan =
+        plan.target == SpokenTarget.phone &&
+        const <String>{
+          'open_app',
+          'open_music_folder',
+          'open_audio_file',
+        }.contains(plan.phoneCall?.action);
+    if (AppDictionary.hasApps &&
+        (plan.target == SpokenTarget.chat || phoneOpenPlan)) {
+      final bool audioPlan =
+          plan.target == SpokenTarget.phone &&
+          plan.phoneCall?.action == 'open_audio_file';
+      final String cleaned = VoiceMatcher.stripFillers(text);
+      final bool exactMusicOpen =
+          plan.target == SpokenTarget.phone &&
+          plan.phoneCall?.action == 'open_app' &&
+          RegExp(
+            r'^open\s+(?:music|musify|my\s+music\s+app)$',
+            caseSensitive: false,
+          ).hasMatch(cleaned);
+      if (!exactMusicOpen) {
+        final VoiceMatchResult match = VoiceMatcher.match(text);
+        final bool appMatch =
+            match.hasMatch &&
+            (match.best!.call?.action == 'open_app' ||
+                match.best!.pcText != null);
+        if (match.ambiguous) {
+          if (!audioPlan) {
+            await _askVoiceChoice(text, match.top, ambiguous: true);
+            return;
+          }
+        } else if (match.hasMatch && (!audioPlan || appMatch)) {
+          final VoiceCandidate top = match.best!;
+          if (match.guess) {
+            await _askVoiceChoice(text, <VoiceCandidate>[
+              top,
+            ], ambiguous: false);
+            return;
+          }
+          await _runVoiceCandidate(top);
+          return;
+        }
+      }
+    }
+    switch (plan.target) {
+      case SpokenTarget.phone:
+        final SystemActionCall call = plan.phoneCall!;
+        NexusLog.line(
+          'NEXUS command: "${plan.phrase}" -> phone action ${call.action}',
+        );
+        _say('Heard "${plan.phrase}"');
+        // The same bubble, speech and ACTION log a typed command gets. The
+        // phone answers here; the PC is not asked and not waited for.
+        _message.clear();
+        setState(() {
+          _thread.add(NexusMockMessage(plan.phrase, mine: true));
+          _thread.add(const NexusMockMessage(kNexusThinking, thinking: true));
+        });
+        _persistThread();
+        _scrollToLatest();
+        await _runActions(
+          NexusActionIntercept('', <SystemActionCall>[call]),
+          _thread.length - 1,
+          spoken: true,
+          clock: Stopwatch()..start(),
+        );
+        return;
+      case SpokenTarget.pc:
+        final String pcText = plan.pcText!;
+        final PairedDevice? pc = _wakePc();
+        if (pc == null) {
+          NexusLog.line(
+            'NEXUS command: "$pcText" result failed — PC not reachable',
+          );
+          _say(kPcNotReachableLine, error: true);
+          return;
+        }
+        NexusLog.line('NEXUS command: "$pcText" parsed, sending to ${pc.name}');
+        _say('Heard "${plan.phrase}" — sending to ${pc.name}…');
+        final Future<NexusRequestResult> Function(PairedDevice, String)? send =
+            HomeTab.wakePcSendOverride;
+        final NexusRequestResult result = send != null
+            ? await send(pc, pcText)
+            : await FileTransferService.instance.sendAction(pc, pcText);
+        if (result.ok) {
+          unawaited(
+            Routines.instance.recordAction('pc_action', <String, dynamic>{
+              'command': pcText,
+            }, label: pcText),
+          );
+        }
+        final bool unreachable =
+            !result.ok &&
+            (result.message.contains("isn't reachable") ||
+                result.message.contains("hasn't shared an address"));
+        NexusLog.line(
+          'NEXUS command: "$pcText" result ${result.ok ? 'ok' : 'failed'} — '
+          '${unreachable ? kPcNotReachableLine : result.message}',
+        );
+        if (!mounted) return;
+        if (unreachable) {
+          _say(kPcNotReachableLine, error: true);
+        } else {
+          _say('Heard "${plan.phrase}" — ${result.message}', error: !result.ok);
+        }
+        return;
+      case SpokenTarget.notice:
+        final String line = plan.noticeLine!;
+        NexusLog.line('NEXUS command: "${plan.phrase}" result notice — $line');
+        _say(line, error: true);
+        return;
+      case SpokenTarget.bareWake:
+        NexusLog.line('NEXUS command: bare wake -> "$kBareWakeLine"');
+        _say(kBareWakeLine);
+        return;
+      case SpokenTarget.chat:
+        NexusLog.line('NEXUS command: not a command, sending to chat');
+        _say('Heard "$text"');
+        _message.text = plan.phrase.isEmpty ? text : plan.phrase;
+        _send();
+        return;
+    }
+  }
+
+  /// Short one-line description of where a spoken phrase goes, for the log.
+  static String _planLogLine(SpokenCommandPlan plan) {
+    switch (plan.target) {
+      case SpokenTarget.phone:
+        final SystemActionCall call = plan.phoneCall!;
+        final String args = call.args.isEmpty
+            ? ''
+            : ' ${call.args.entries.map((MapEntry<String, Object?> e) => '${e.key}=${e.value}').join(' ')}';
+        return 'phone action ${call.action}$args';
+      case SpokenTarget.pc:
+        return 'pc "${plan.pcText}"';
+      case SpokenTarget.notice:
+        return 'notice "${plan.noticeLine}"';
+      case SpokenTarget.bareWake:
+        return 'bare wake';
+      case SpokenTarget.chat:
+        return 'chat';
+    }
+  }
+
+  /// Asks one short spoken question for an unclear command and waits for the
+  /// spoken answer before running anything. [ambiguous] means a close top two
+  /// (or no confident score); otherwise it is confirming a single sound-alike
+  /// guess ("I heard open Musify. Right?"). Every question/answer is logged.
+  Future<void> _askVoiceChoice(
+    String heard,
+    List<VoiceCandidate> options, {
+    required bool ambiguous,
+  }) async {
+    final List<VoiceCandidate> opts = options.take(2).toList();
+    if (opts.isEmpty) return;
+    final String question;
+    if (ambiguous) {
+      NexusLog.line(
+        'NEXUS command: ambiguous "$heard" '
+        'options=${opts.map((VoiceCandidate o) => o.label).join('|')}',
+      );
+      question = opts.length >= 2
+          ? 'Did you mean ${opts[0].label} or ${opts[1].label}?'
+          : 'Did you mean ${opts[0].label}?';
+    } else {
+      NexusLog.line('NEXUS command: guess "$heard" -> ${opts.first.canonical}');
+      question = 'I heard ${opts.first.canonical}. Right?';
+    }
+    _say(question);
+    _voiceChoice = _VoiceChoice(
+      question: question,
+      heard: heard,
+      options: opts,
+      ambiguous: ambiguous,
+    );
+    if (mounted) setState(() {});
+    await _engageClarification(question, speak: _maySpeak);
+  }
+
+  /// Shows a clarification question and opens the microphone for its answer.
+  ///
+  /// When Nexus reads the question out loud, the microphone waits for the
+  /// speech-end hook instead of opening under Nexus's own voice. When the
+  /// question was typed, listening starts at once.
+  Future<void> _engageClarification(
+    String question, {
+    required bool speak,
+  }) async {
+    if (!mounted) return;
+    final int token = ++_clarifyToken;
+    _clarifyAttempts = 0;
+    _cancelClarifySpeech();
+    if (_micMode == _MicMode.clarify) _stopListening(reason: 'stopped');
+    if (speak) {
+      await _speakQuestionThenListen(question, token);
+    } else {
+      await _listenForClarification(token, question);
+    }
+  }
+
+  void _cancelClarifySpeech() {
+    _clarifySpeechDone?.cancel();
+    _clarifySpeechDone = null;
+    _clarifySpeechTimer?.cancel();
+    _clarifySpeechTimer = null;
+  }
+
+  /// Reads [question] out loud and opens the microphone only when the
+  /// platform's `done` event arrives on [SpeechOutput.spoken].
+  Future<void> _speakQuestionThenListen(String question, int token) async {
+    _cancelClarifySpeech();
+    final SpeechOutput out = SpeechOutput.current;
+    if (!out.available) {
+      await _listenForClarification(token, question);
+      return;
+    }
+    final Completer<void> done = Completer<void>();
+    bool opened = false;
+    void open() {
+      if (opened) return;
+      opened = true;
+      _cancelClarifySpeech();
+      if (!mounted || token != _clarifyToken) {
+        if (!done.isCompleted) done.complete();
+        return;
+      }
+      unawaited(
+        _listenForClarification(token, question).whenComplete(() {
+          if (!done.isCompleted) done.complete();
+        }),
+      );
+    }
+
+    _clarifySpeechDone = out.spoken.listen((_) => open());
+    // A broken engine that says yes and never reports done must not leave the
+    // question waiting for an answer that can never be heard.
+    _clarifySpeechTimer = Timer(const Duration(seconds: 8), open);
+    bool spoke = false;
+    try {
+      spoke = await out.speak(question);
+    } catch (_) {
+      spoke = false;
+    }
+    if (!spoke) open();
+    await done.future;
+  }
+
+  /// Opens the microphone for the current clarification question, with a six
+  /// second silence window. No words closes the microphone and leaves the
+  /// buttons on screen; a dropped answer is asked once more and then falls back
+  /// to the buttons as well.
+  Future<void> _listenForClarification(int token, String question) async {
+    if (!mounted || token != _clarifyToken) return;
+    if (!_inForeground) return;
+    final SpeechInput speech = SpeechInput.current;
+    if (!_voiceAvailable || !speech.available) {
+      _logMic('mic: clarify fallback no recognizer');
+      return;
+    }
+    if (!await _ensureMicAllowed()) {
+      _logMic('mic: clarify fallback mic refused');
+      return;
+    }
+    if (!mounted || token != _clarifyToken) return;
+    if (_liveOpen) return;
+    if (_listening) {
+      _stopListening(reason: 'stopped');
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      if (!mounted || token != _clarifyToken || _listening) return;
+    }
+    final WakeWordController? wake = WakeWord.current;
+    if (wake != null && wake.running) {
+      await wake.stop();
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      if (!mounted || token != _clarifyToken || _listening) return;
+    }
+    _focus.unfocus();
+    final int session = ++_micSessions;
+    _clarifyHeard = '';
+    _clarifyVoice = false;
+    setState(() {
+      _micSession = session;
+      _micMode = _MicMode.clarify;
+    });
+    _logMic('mic:start ${_stamp()} mode=clarify attempt=$_clarifyAttempts');
+    unawaited(speech.playCue());
+    unawaited(speech.setLanguage(VoiceSettings.instance.language));
+    _watchPartials(session);
+    _watchLevel(session);
+    _syncLive();
+    final Timer window = Timer(const Duration(seconds: 6), () {
+      if (!mounted || _micSession != session) return;
+      _logMic('mic: clarify window closed');
+      if (_clarifyVoice) {
+        unawaited(speech.finish());
+      } else {
+        unawaited(speech.stop());
+        _endMic(session, 'timeout');
+      }
+    });
+    final Timer hardStop = Timer(const Duration(seconds: 7), () {
+      unawaited(speech.stop());
+      if (_micSession == session) _endMic(session, 'timeout');
+    });
+    try {
+      String? heard;
+      try {
+        heard = await speech.listen().timeout(const Duration(seconds: 7));
+      } catch (_) {
+        heard = null;
+      }
+      window.cancel();
+      hardStop.cancel();
+      _clarifyQuiet?.cancel();
+      _clarifyQuiet = null;
+      final String text = (heard?.trim().isNotEmpty ?? false)
+          ? heard!.trim()
+          : _clarifyHeard.trim();
+      final bool ended = _endMic(session, text.isEmpty ? 'timeout' : 'final');
+      if (!ended || !mounted || token != _clarifyToken) return;
+      if (text.isEmpty) {
+        _logMic('mic: clarify silence — buttons stay');
+        if (mounted) setState(() {});
+        return;
+      }
+      await _handleClarificationSpoken(text, token, question);
+    } finally {
+      window.cancel();
+      hardStop.cancel();
+      _clarifyQuiet?.cancel();
+      _clarifyQuiet = null;
+      if (_micSession == session) _endMic(session, 'error');
+      _rearmWakeWord();
+    }
+  }
+
+  Future<void> _handleClarificationSpoken(
+    String text,
+    int token,
+    String question,
+  ) async {
+    if (!mounted || token != _clarifyToken) return;
+    if (!clarificationAnswerValid(text)) {
+      NexusLog.line('NEXUS clarify: dropped "$text" by reply guard');
+      _retryClarificationOrFallback(token, question, cause: 'guard');
+      return;
+    }
+    final _VoiceChoice? choice = _voiceChoice;
+    if (choice != null) {
+      final List<String> labels = <String>[
+        for (final VoiceCandidate option in choice.options) option.label,
+      ];
+      final ClarificationReply reply = matchClarificationAnswer(text, labels);
+      if (reply.kind == ClarificationReplyKind.cancel) {
+        NexusLog.line('NEXUS command: answer "$text" picked=none');
+        _clearClarificationState();
+        return;
+      }
+      if (reply.kind == ClarificationReplyKind.option) {
+        final VoiceCandidate picked = choice.options[reply.index];
+        NexusLog.line('NEXUS command: answer "$text" picked=${picked.label}');
+        _clearClarificationState();
+        await _runVoiceCandidate(picked);
+        return;
+      }
+      _retryClarificationOrFallback(token, question, cause: 'unmatched');
+      return;
+    }
+    final _Clarification? asked = _clarification;
+    if (asked == null) return;
+    final ClarificationReply reply = matchClarificationAnswer(
+      text,
+      asked.options,
+    );
+    if (reply.kind == ClarificationReplyKind.cancel) {
+      NexusLog.line('NEXUS clarify: cancelled by "$text"');
+      if (asked.key == _nearClarificationKey) {
+        _voiceTurn = true;
+        _message.text = 'no';
+        _send();
+      } else {
+        _clearClarificationState();
+      }
+      return;
+    }
+    String? answerText;
+    if (reply.kind == ClarificationReplyKind.option) {
+      answerText = reply.option;
+    } else if (asked.options.isEmpty) {
+      // A free-form question ("How long?") accepts the heard words as they are.
+      answerText = text;
+    }
+    if (answerText == null) {
+      _retryClarificationOrFallback(token, question, cause: 'unmatched');
+      return;
+    }
+    NexusLog.line('NEXUS clarify: voice answer "$text" -> "$answerText"');
+    _voiceTurn = true;
+    _message.text = answerText;
+    _send();
+  }
+
+  void _retryClarificationOrFallback(
+    int token,
+    String question, {
+    required String cause,
+  }) {
+    if (!mounted || token != _clarifyToken) return;
+    if (_clarifyAttempts >= 1) {
+      NexusLog.line('NEXUS clarify: $cause again — buttons stay');
+      if (mounted) setState(() {});
+      return;
+    }
+    _clarifyAttempts++;
+    NexusLog.line('NEXUS clarify: $cause — asking once more');
+    if (_maySpeak) {
+      unawaited(_speakQuestionThenListen(question, token));
+    } else {
+      unawaited(_listenForClarification(token, question));
+    }
+  }
+
+  void _clearClarificationState() {
+    _cancelClarifySpeech();
+    _clarifyQuiet?.cancel();
+    _clarifyQuiet = null;
+    _clarifyToken++;
+    _voiceChoice = null;
+    _clarification = null;
+    if (mounted) setState(() {});
+  }
+
+  /// Tapping one of the clarification buttons answers the question directly,
+  /// on the same path a typed answer takes.
+  void _tapClarificationAnswer(String answer) {
+    if (_micMode == _MicMode.clarify) _stopListening(reason: 'stopped');
+    _cancelClarifySpeech();
+    _clarifyQuiet?.cancel();
+    _clarifyQuiet = null;
+    _clarifyToken++;
+    _voiceTurn = false;
+    _message.text = answer;
+    _send();
+  }
+
+  void _tapVoiceChoice(VoiceCandidate option) {
+    if (_micMode == _MicMode.clarify) _stopListening(reason: 'stopped');
+    _cancelClarifySpeech();
+    _clarifyQuiet?.cancel();
+    _clarifyQuiet = null;
+    _clarifyToken++;
+    _voiceChoice = null;
+    if (mounted) setState(() {});
+    unawaited(_runVoiceCandidate(option));
+  }
+
+  void _cancelClarification() {
+    if (_micMode == _MicMode.clarify) _stopListening(reason: 'stopped');
+    _cancelClarifySpeech();
+    _clarifyQuiet?.cancel();
+    _clarifyQuiet = null;
+    _clarifyToken++;
+    if (_voiceChoice != null) {
+      NexusLog.line('NEXUS command: answer "cancel" picked=none');
+      _voiceChoice = null;
+      if (mounted) setState(() {});
+      return;
+    }
+    final _Clarification? asked = _clarification;
+    if (asked != null && asked.key == _nearClarificationKey) {
+      _message.text = 'no';
       _send();
       return;
     }
-    final PairedDevice? pc = _wakePc();
-    if (pc == null) {
-      _say(
-        'Heard "${command.text}" — no paired PC. Nothing was sent.',
-        error: true,
+    _clarification = null;
+    if (mounted) setState(() {});
+    _say('Okay.');
+  }
+
+  /// Runs the candidate the matcher or the spoken answer picked.
+  Future<void> _runVoiceCandidate(VoiceCandidate candidate) async {
+    final SystemActionCall? call = candidate.call;
+    if (call != null) {
+      NexusLog.line(
+        'NEXUS command: "${candidate.canonical}" -> phone action ${call.action}',
+      );
+      _message.clear();
+      if (!mounted) return;
+      setState(() {
+        _thread.add(NexusMockMessage(candidate.canonical, mine: true));
+        _thread.add(const NexusMockMessage(kNexusThinking, thinking: true));
+      });
+      _persistThread();
+      _scrollToLatest();
+      await _runActions(
+        NexusActionIntercept('', <SystemActionCall>[call]),
+        _thread.length - 1,
+        spoken: true,
+        clock: Stopwatch()..start(),
       );
       return;
     }
-    _say('Heard "${command.text}" — sending to ${pc.name}…');
-    final NexusRequestResult result = await FileTransferService.instance
-        .sendAction(pc, command.text);
-    if (!mounted) return;
-    _say(
-      'Heard "${command.text}" — ${result.message}',
-      error: !result.ok,
+    final String? pcText = candidate.pcText;
+    if (pcText == null) return;
+    final PairedDevice? pc = _wakePc();
+    if (pc == null) {
+      NexusLog.line(
+        'NEXUS command: "$pcText" result failed — PC not reachable',
+      );
+      _say(kPcNotReachableLine, error: true);
+      return;
+    }
+    NexusLog.line('NEXUS command: "$pcText" parsed, sending to ${pc.name}');
+    _say('Heard "${candidate.label}" — sending to ${pc.name}…');
+    final Future<NexusRequestResult> Function(PairedDevice, String)? send =
+        HomeTab.wakePcSendOverride;
+    final NexusRequestResult result = send != null
+        ? await send(pc, pcText)
+        : await FileTransferService.instance.sendAction(pc, pcText);
+    if (result.ok) {
+      unawaited(
+        Routines.instance.recordAction('pc_action', <String, dynamic>{
+          'command': pcText,
+        }, label: pcText),
+      );
+    }
+    final bool unreachable =
+        !result.ok &&
+        (result.message.contains("isn't reachable") ||
+            result.message.contains("hasn't shared an address"));
+    NexusLog.line(
+      'NEXUS command: "$pcText" result ${result.ok ? 'ok' : 'failed'} — '
+      '${unreachable ? kPcNotReachableLine : result.message}',
     );
+    if (!mounted) return;
+    if (unreachable) {
+      _say(kPcNotReachableLine, error: true);
+    } else {
+      _say('Heard "${candidate.label}" — ${result.message}', error: !result.ok);
+    }
+  }
+
+  /// Runs one non-alarm routine step through the existing action handlers.
+  /// Alarm steps are scheduled by [Routines] itself through Nexus's own alarm
+  /// engine before this is called.
+  Future<RoutineStepResult> _runRoutineStep(RoutineStep step) async {
+    switch (step.action) {
+      case 'open_app':
+      case 'app_open':
+        return _runSystemRoutineStep(
+          SystemActionCall('open_app', <String, Object?>{
+            'app_name': step.params['app_name'] ?? step.params['query'] ?? '',
+          }),
+        );
+      case 'timer_set':
+        return _runSystemRoutineStep(
+          SystemActionCall('set_timer', <String, Object?>{
+            'seconds': step.params['seconds'] ?? 0,
+          }),
+        );
+      case 'play_music':
+        return _runSystemRoutineStep(const SystemActionCall('play_music'));
+      case 'flashlight':
+        return _runSystemRoutineStep(
+          SystemActionCall('set_flashlight', <String, Object?>{
+            'state': step.params['state'] ?? step.params['mode'] ?? 'on',
+          }),
+        );
+      case 'open_music_folder':
+        return _runSystemRoutineStep(
+          const SystemActionCall('open_music_folder'),
+        );
+      case 'leave':
+        return RoutineStepResult(true, step.label ?? 'leave');
+      case 'pc_action':
+        final String pcText =
+            step.params['command']?.toString() ?? step.label ?? '';
+        if (pcText.trim().isEmpty) {
+          return const RoutineStepResult(false, 'no PC command');
+        }
+        final PairedDevice? pc = _wakePc();
+        if (pc == null) {
+          return const RoutineStepResult(false, 'PC not reachable');
+        }
+        final Future<NexusRequestResult> Function(PairedDevice, String)? send =
+            HomeTab.wakePcSendOverride;
+        final NexusRequestResult result = send != null
+            ? await send(pc, pcText)
+            : await FileTransferService.instance.sendAction(pc, pcText);
+        if (result.ok) {
+          unawaited(
+            Routines.instance.recordAction('pc_action', <String, dynamic>{
+              'command': pcText,
+            }, label: pcText),
+          );
+        }
+        return RoutineStepResult(result.ok, result.message);
+      default:
+        return RoutineStepResult(false, 'no handler for ${step.action}');
+    }
+  }
+
+  Future<RoutineStepResult> _runSystemRoutineStep(SystemActionCall call) async {
+    final SystemActionOutcome outcome = await SystemActions.current.execute(
+      call,
+    );
+    return RoutineStepResult(outcome.ok, outcome.message);
+  }
+
+  /// Runs several commands from one utterance, in the order they were said.
+  ///
+  /// Each part is logged and shown on its own line. The purple tick is only on
+  /// the bubbles when every part succeeded: a partial success is not a success
+  /// for the request. An unclear part says so for that part alone.
+  Future<void> _runSpokenParts(
+    String text,
+    List<SpokenCommandPlan> plans,
+  ) async {
+    NexusLog.line('NEXUS command: transcript "$text" (${plans.length} parts)');
+    final List<(String, bool)> lines = <(String, bool)>[];
+    for (final SpokenCommandPlan plan in plans) {
+      switch (plan.target) {
+        case SpokenTarget.phone:
+          final SystemActionCall call = plan.phoneCall!;
+          NexusLog.line(
+            'NEXUS command: "${plan.phrase}" -> phone action ${call.action}',
+          );
+          final SystemActionOutcome outcome = await SystemActions.current
+              .execute(call);
+          _rememberAction(call, outcome.ok);
+          LogService.instance.log(
+            'ACTION: ${call.action} ${outcome.ok ? 'ok' : 'failed'} — '
+            '${outcome.message}',
+          );
+          NexusLog.line(
+            'NEXUS command: result ${call.action} '
+            '${outcome.ok ? 'ok' : 'failed'} — ${outcome.message}',
+          );
+          lines.add((outcome.message, outcome.ok));
+          break;
+        case SpokenTarget.pc:
+          final String pcText = plan.pcText!;
+          final PairedDevice? pc = _wakePc();
+          if (pc == null) {
+            NexusLog.line(
+              'NEXUS command: "$pcText" result failed — PC not reachable',
+            );
+            lines.add((kPcNotReachableLine, false));
+            break;
+          }
+          final Future<NexusRequestResult> Function(PairedDevice, String)?
+          send = HomeTab.wakePcSendOverride;
+          final NexusRequestResult result = send != null
+              ? await send(pc, pcText)
+              : await FileTransferService.instance.sendAction(pc, pcText);
+          if (result.ok) {
+            unawaited(
+              Routines.instance.recordAction('pc_action', <String, dynamic>{
+                'command': pcText,
+              }, label: pcText),
+            );
+          }
+          final bool unreachable =
+              !result.ok &&
+              (result.message.contains("isn't reachable") ||
+                  result.message.contains("hasn't shared an address"));
+          final String line = unreachable
+              ? kPcNotReachableLine
+              : result.message;
+          NexusLog.line(
+            'NEXUS command: "$pcText" result ${result.ok ? 'ok' : 'failed'} '
+            '— $line',
+          );
+          lines.add((line, result.ok));
+          break;
+        case SpokenTarget.notice:
+          final String line = plan.noticeLine!;
+          NexusLog.line(
+            'NEXUS command: "${plan.phrase}" result notice — $line',
+          );
+          lines.add((line, false));
+          break;
+        case SpokenTarget.bareWake:
+          NexusLog.line('NEXUS command: bare wake -> "$kBareWakeLine"');
+          lines.add((kBareWakeLine, true));
+          break;
+        case SpokenTarget.chat:
+          final String line = 'I didn\'t get "${plan.phrase}".';
+          NexusLog.line('NEXUS command: "${plan.phrase}" not understood');
+          lines.add((line, false));
+          break;
+      }
+    }
+    if (!mounted) return;
+    final bool allOk = lines.isNotEmpty && lines.every((l) => l.$2);
+    _message.clear();
+    setState(() {
+      _thread.add(NexusMockMessage(text, mine: true));
+      for (final (String line, bool _) in lines) {
+        _thread.add(NexusMockMessage(line, system: true, ok: allOk));
+      }
+    });
+    _persistThread();
+    _scrollToLatest();
+    if (_maySpeak && lines.isNotEmpty) {
+      unawaited(SpeechOutput.current.speak(lines.map((l) => l.$1).join(' ')));
+    }
   }
 
   /// The paired PC a spoken desktop command may act on, or null when none is
@@ -967,6 +2284,13 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       // that was on another Wi-Fi, has changed. Re-reading the route here is
       // what lets the chip and the one-time banner be true without a poll.
       unawaited(_readBrain());
+      // Earphones may have been plugged or taken out while the app was away;
+      // re-read the route and let talking mode follow it.
+      unawaited(
+        _earphones.refresh().then((_) {
+          if (mounted) _syncTalkingMode();
+        }),
+      );
       if (_wakePending) {
         _wakePending = false;
         if (!_listening && !_liveOpen) unawaited(_startWakeListening());
@@ -1017,6 +2341,11 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       _closeLive(reason: 'background');
       return;
     }
+    // A recognizer cannot listen from the background; talking mode returns
+    // when the app does.
+    if (_talkingMode) {
+      unawaited(_stopTalkingMode(earphonesGone: false, quiet: true));
+    }
     if (_listening) _stopListening(reason: 'background');
   }
 
@@ -1026,6 +2355,8 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       call.action == 'set_timer' ||
       call.action == 'set_alarm' ||
       call.action == 'open_app' ||
+      call.action == 'open_music_folder' ||
+      call.action == 'open_audio_file' ||
       call.action == 'play_music' ||
       // The Core-15 additions that put something else in front of the user:
       // the SMS and mail composers, the map chooser, the projection dialog and
@@ -1089,11 +2420,30 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     _speechDone = null;
     _autoListen?.cancel();
     _autoListen = null;
+    _clarifySpeechDone?.cancel();
+    _clarifySpeechDone = null;
+    _clarifySpeechTimer?.cancel();
+    _clarifySpeechTimer = null;
+    _clarifyQuiet?.cancel();
+    _clarifyQuiet = null;
     _liveActionGuard?.cancel();
     _liveActionGuard = null;
     if (_speaking) unawaited(SpeechOutput.current.stop());
+    _earphones.removeListener(_onEarphonesChanged);
+    _talkingGen++;
+    _talkingQuiet?.cancel();
+    _talkingQuiet = null;
+    _talkingNoticeTimer?.cancel();
+    _talkingNoticeTimer = null;
+    if (_talkingMode) {
+      _talkingMode = false;
+      // The microphone is released above; give the wake word back if it is on.
+      _rearmWakeWord();
+    }
+    _wakeChallenge = null;
     WakeWord.current
       ?..onWake = null
+      ..onVoiceRefused = null
       ..onSilenceTimeout = null;
     _live.dispose();
     _micLevel.dispose();
@@ -1121,6 +2471,8 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     widget.mesh?.onReminderReceived = null;
     _hiveWatch?.cancel();
     _hiveWatch = null;
+    _updatedNoticeTimer?.cancel();
+    _updatedNoticeTimer = null;
     _message
       ..removeListener(_onChanged)
       ..dispose();
@@ -1179,10 +2531,25 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// send owns the index of its own placeholder, so two answers in flight can
   /// never land in each other's bubble.
   void _send() {
+    // A giant paste or a restored draft is bounded before it can reach a model,
+    // the memory extractor or the chat file.
+    final String rawInput = _message.text.trim();
+    final String boundedInput = rawInput.length > kMaxUserMessageChars
+        ? capUserMessage(rawInput)
+        : rawInput;
+    if (boundedInput != rawInput) {
+      _message.text = boundedInput;
+      _message.selection = TextSelection.collapsed(offset: boundedInput.length);
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(
+          content: Text('Message cut to $kMaxUserMessageChars characters.'),
+        ),
+      );
+    }
     // A tag the user typed is a command to the vault rather than a message:
     // `[remember: …]` is taken out of the bubble (and out of what the model is
     // asked) and applied, exactly as the model's own tags are.
-    final MemoryTagSplit typed = splitMemoryTags(_message.text.trim());
+    final MemoryTagSplit typed = splitMemoryTags(boundedInput);
     final String text = typed.text.trim();
     final List<_PendingAttachment> pending = List<_PendingAttachment>.of(
       _pendingAttachments,
@@ -1215,17 +2582,21 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // not what the user said.
     final _Clarification? asked = _clarification;
     _clarification = null;
+    if (_micMode == _MicMode.clarify) _stopListening(reason: 'stopped');
+    _cancelClarifySpeech();
+    _clarifyQuiet?.cancel();
+    _clarifyQuiet = null;
+    _clarifyToken++;
+    _voiceChoice = null;
     final bool declinedNear =
-        asked != null &&
-        asked.key == _nearClarificationKey &&
-        _isNoReply(text);
+        asked != null && asked.key == _nearClarificationKey && _isNoReply(text);
     final String read = asked == null ? text : _answered(asked, text);
     // Anything the user just told Nexus about themselves is remembered before
     // the answer is asked for, so the same turn can already be answered with it.
     // The original text, tags included: [absorb] applies a typed tag as a
     // command, and the sentence detector reads the words around it.
     // Fire-and-forget: a file write must never delay the bubble.
-    unawaited(MemoryService.instance.absorb(_message.text));
+    unawaited(MemoryService.instance.absorb(boundedInput));
     if (pending.isNotEmpty) {
       _sendPending(
         pending,
@@ -1235,9 +2606,12 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       );
       return;
     }
+    final int turnId = ++_nextTurnId;
     setState(() {
       _thread.add(NexusMockMessage(text, mine: true));
-      _thread.add(const NexusMockMessage(kNexusThinking, thinking: true));
+      _thread.add(
+        NexusMockMessage(kNexusThinking, thinking: true, turnId: turnId),
+      );
       _message.clear();
     });
     // Written before the answer exists, on purpose: the question is the half of
@@ -1273,7 +2647,13 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // forecast invents one. The sentence is canned, instant, and says why.
     final String? canned = fastPathReply(read);
     if (canned != null) {
-      _sayLocally(canned, _thread.length - 1, spoken: spoken);
+      _sayLocally(
+        canned,
+        _thread.length - 1,
+        spoken: spoken,
+        prompt: read,
+        clock: sendClock,
+      );
       debugPrint('FAST: reply in ${sendClock.elapsedMilliseconds}ms');
       return;
     }
@@ -1284,7 +2664,13 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // the shell works it out and the model is not asked.
     final String? sum = nexusMathAnswer(read);
     if (sum != null) {
-      _sayLocally(sum, _thread.length - 1, spoken: spoken);
+      _sayLocally(
+        sum,
+        _thread.length - 1,
+        spoken: spoken,
+        prompt: read,
+        clock: sendClock,
+      );
       return;
     }
     // A fact the user told Nexus is the shell's to answer, not the model's.
@@ -1292,14 +2678,14 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // answered "I don't know that yet" while the vault held it. Only when the
     // vault really has the fact: a question with no note behind it still goes
     // to the model, so this can add an answer and never take one away.
-    final MemoryNote? remembered = MemoryService.instance.noteForQuestion(
-      read,
-    );
+    final MemoryNote? remembered = MemoryService.instance.noteForQuestion(read);
     if (remembered != null) {
       _sayLocally(
         memoryAnswerSentence(remembered),
         _thread.length - 1,
         spoken: spoken,
+        prompt: read,
+        clock: sendClock,
       );
       return;
     }
@@ -1326,12 +2712,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         followUpAction(read, _lastAction) ?? fastPathAction(read);
     if (known != null) {
       unawaited(
-        _runAction(
-          known,
-          _thread.length - 1,
-          spoken: spoken,
-          clock: sendClock,
-        ),
+        _runAction(known, _thread.length - 1, spoken: spoken, clock: sendClock),
       );
       return;
     }
@@ -1357,6 +2738,8 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
           'or "remind me to stretch in 20 minutes".',
           _thread.length - 1,
           spoken: spoken,
+          prompt: read,
+          clock: sendClock,
         );
       } else {
         _reminderEngine.register(split.$1, split.$2);
@@ -1365,10 +2748,12 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
           'then.',
           _thread.length - 1,
           spoken: spoken,
+          prompt: read,
+          clock: sendClock,
         );
       }
       debugPrint(
-        'FAST: reminder ${split == null ? 'needs time' : split.$1} in '
+        'FAST: reminder ${split == null ? 'needs time' : 'set'} in '
         '${sendClock.elapsedMilliseconds}ms',
       );
       return;
@@ -1387,11 +2772,19 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         ),
         _thread.length - 1,
         spoken: spoken,
+        prompt: read,
+        clock: sendClock,
       );
       return;
     }
     if (declinedNear) {
-      _sayLocally('Okay.', _thread.length - 1, spoken: spoken);
+      _sayLocally(
+        'Okay.',
+        _thread.length - 1,
+        spoken: spoken,
+        prompt: read,
+        clock: sendClock,
+      );
       return;
     }
     // A question that quotes something ("How long is \"five\"?") is the
@@ -1409,8 +2802,19 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         key: half.missingArgKey!,
         question: half.question!,
         suggestion: null,
+        options: const <String>[],
       );
-      _sayLocally(half.question!, _thread.length - 1, spoken: spoken);
+      _sayLocally(
+        half.question!,
+        _thread.length - 1,
+        spoken: spoken,
+        speak: false,
+        prompt: read,
+        clock: sendClock,
+      );
+      unawaited(
+        _engageClarification(half.question!, speak: spoken && _maySpeak),
+      );
       return;
     }
     // A typo of a command Nexus knows is guessed here, in plain code, before
@@ -1434,16 +2838,21 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
           key: _nearClarificationKey,
           question: question,
           suggestion: meaning,
+          options: const <String>['yes'],
         );
         _sayLocally(
           '$question Reply "yes" to run it, or "no" to cancel.',
           _thread.length - 1,
           spoken: spoken,
+          speak: false,
+          prompt: read,
+          clock: sendClock,
         );
+        unawaited(_engageClarification(question, speak: spoken && _maySpeak));
         return;
       }
     }
-    unawaited(_answer(read, _thread.length - 1, spoken: spoken));
+    unawaited(_answer(read, turnId, spoken: spoken));
   }
 
   /// Sends the attachment and the words together.
@@ -1605,7 +3014,13 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       );
     }
     if (!mounted || index >= _thread.length) return;
-    _sayLocally(answer, index, spoken: spoken);
+    _sayLocally(
+      answer,
+      index,
+      spoken: spoken,
+      prompt: question,
+      clock: Stopwatch()..start(),
+    );
   }
 
   /// Writes what ML Kit found under the bubble that carries [path].
@@ -1696,12 +3111,51 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     ),
   );
 
-  void _sayLocally(String answer, int index, {required bool spoken}) {
+  /// The route a chat request is expected to take, without generating. The
+  /// reply line below uses the route reported while the request runs.
+  Future<ChatRoute> _chatRouteHint(LocalAiService brain) async {
+    if (brain is HiveRouter) return brain.describeRoute();
+    if (brain is FallbackAiService) {
+      final LocalAiService device = brain.onDevice;
+      if (device is LocalModelPresence &&
+          await (device as LocalModelPresence).isModelPresent()) {
+        return chatRouteForService(device);
+      }
+      return chatRouteForService(brain.pc, extra: 'fallback=pc');
+    }
+    return chatRouteForService(brain);
+  }
+
+  static const ChatRoute _localRoute = ChatRoute(
+    endpoint: 'local',
+    model: 'local',
+  );
+
+  void _sayLocally(
+    String answer,
+    int index, {
+    required bool spoken,
+    bool speak = true,
+    String? prompt,
+    Stopwatch? clock,
+  }) {
+    if (prompt != null) {
+      final String surface = spoken ? 'voice' : 'chat';
+      ChatDiagnostics.request(prompt, _localRoute, surface);
+      ChatDiagnostics.reply(
+        model: _localRoute.model,
+        chars: answer.length,
+        ms: clock?.elapsedMilliseconds ?? 0,
+        text: answer,
+      );
+    }
     if (!mounted || index >= _thread.length) return;
     setState(() => _thread[index] = NexusMockMessage(answer));
     _persistThread();
     _scrollToLatest();
-    if (spoken && _maySpeak) unawaited(SpeechOutput.current.speak(answer));
+    if (spoken && speak && _maySpeak) {
+      unawaited(SpeechOutput.current.speak(answer));
+    }
   }
 
   /// The composer's camera button: the phone's own camera app, one shot, and
@@ -1870,8 +3324,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     );
     if (messenger == null) return;
     final NexusUiColors c = context.ui;
+    // Replace immediately: a wake challenge prompt or "sending…" line must
+    // not queue in front of the result the user is waiting to read.
     messenger
-      ..hideCurrentSnackBar()
+      ..removeCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
           content: Text(
@@ -1897,6 +3353,125 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     }
     if (!mounted || check.info == null) return;
     setState(() => _startupUpdate = check.info);
+  }
+
+  Future<int> _installedBuild() async {
+    final Future<int> Function()? buildOverride =
+        HomeTab.installedBuildOverride;
+    if (buildOverride != null) return buildOverride();
+    return installedAppBuildNumber();
+  }
+
+  /// Shows one short "Updated to 199" line after an update install, once.
+  Future<void> _showUpdatedNotice() async {
+    final String? line = await PcUpdate.takeUpdatedNotice(
+      await _installedBuild(),
+    );
+    if (!mounted || line == null) return;
+    setState(() => _updatedNotice = line);
+    _updatedNoticeTimer?.cancel();
+    _updatedNoticeTimer = Timer(const Duration(seconds: 8), () {
+      if (mounted) setState(() => _updatedNotice = null);
+    });
+  }
+
+  /// Asks the paired PC once every few hours for its newest build. Silent on
+  /// no Wi-Fi, no paired PC, no answer, or no newer build.
+  Future<void> _checkPcUpdate() async {
+    final Future<PcUpdateOffer?>? Function()? pcCheck =
+        HomeTab.pcUpdateCheckOverride;
+    if (pcCheck != null) {
+      final PcUpdateOffer? found = await pcCheck();
+      if (!mounted || found == null) return;
+      setState(() {
+        _pcUpdate = found.info;
+        _pcUpdateDevice = found.device;
+        _pcUpdateError = null;
+        _pcUpdateNote = null;
+      });
+      return;
+    }
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    if (!await PcUpdate.shouldCheck()) return;
+    // Airplane mode or mobile data: no request, no message, and no timestamp
+    // so the next open on Wi-Fi can still check straight away.
+    if (!await PcUpdate.isOnWifi()) return;
+    await PcUpdate.markChecked();
+    final PairedDevice? device = PcUpdate.findPairedPcFor(mesh: widget.mesh);
+    if (device == null) return;
+    final int currentBuild = await _installedBuild();
+    final String controlKey =
+        await widget.mesh?.controlKeyFor(device.id) ?? '';
+    final PcUpdateInfo? info = await PcUpdate.fetchManifest(
+      device,
+      controlKey: controlKey,
+    );
+    if (!mounted || info == null) return;
+    if (info.versionCode <= currentBuild) return;
+    setState(() {
+      _pcUpdate = info;
+      _pcUpdateDevice = device;
+      _pcUpdateError = null;
+      _pcUpdateNote = null;
+    });
+    debugPrint('NEXUS update: PC has ${info.label}');
+  }
+
+  /// Update tapped: download from the PC, verify size and sha256, then hand
+  /// the checked file to Android's PackageInstaller. A bad file is deleted by
+  /// PcUpdate.download and never reaches the installer.
+  Future<void> _updateFromPc() async {
+    if (_pcUpdateBusy) return;
+    final PcUpdateInfo? info = _pcUpdate;
+    final PairedDevice? device = _pcUpdateDevice;
+    if (info == null || device == null) return;
+    setState(() {
+      _pcUpdateBusy = true;
+      _pcUpdateError = null;
+      _pcUpdateNote = null;
+    });
+    PcDownloadResult result;
+    try {
+      final Future<PcDownloadResult> Function(PairedDevice, PcUpdateInfo)?
+      downloadOverride = HomeTab.pcUpdateDownloadOverride;
+      final String controlKey =
+          await widget.mesh?.controlKeyFor(device.id) ?? '';
+      result = downloadOverride != null
+          ? await downloadOverride(device, info)
+          : await PcUpdate.download(
+              device,
+              info,
+              controlKey: controlKey,
+              onProgress: (double p) {
+                debugPrint('NEXUS update: downloading ${(p * 100).round()}%');
+              },
+            );
+    } catch (error) {
+      debugPrint('NEXUS update: download threw ${error.runtimeType}');
+      result = const PcDownloadResult.failed(
+        kBadDownloadMessage,
+        badDownload: true,
+      );
+    }
+    if (!mounted) return;
+    if (!result.ok || result.path == null) {
+      setState(() {
+        _pcUpdateBusy = false;
+        _pcUpdateError = result.message;
+      });
+      debugPrint('NEXUS update: refused — ${result.message}');
+      return;
+    }
+    await PcUpdate.markPendingInstall(info);
+    final UpdateApply outcome = await Updater.applyUpdate(result.path!);
+    if (!mounted) return;
+    setState(() {
+      _pcUpdateBusy = false;
+      _pcUpdateError = outcome == UpdateApply.failed
+          ? 'Could not open the Android installer. Try again.'
+          : null;
+      _pcUpdateNote = updateHandoffNote(outcome);
+    });
   }
 
   /// Puts the conversation from the last launch back on screen.
@@ -2222,8 +3797,22 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// The failure is a [NexusErrorBubble] and not a reply: it is red, it is not
   /// spoken, and it cannot be replayed, because it is the shell talking about
   /// itself rather than the assistant answering.
-  Future<void> _answer(String prompt, int index, {required bool spoken}) async {
+  Future<void> _answer(String prompt, int turnId, {required bool spoken}) {
+    return _answerQueue.run(() => _answerNow(prompt, turnId, spoken: spoken));
+  }
+
+  Future<void> _answerNow(
+    String prompt,
+    int turnId, {
+    required bool spoken,
+  }) async {
+    // Resolve the placeholder only when this queued turn starts: earlier
+    // replies may have inserted or removed lines since the message was sent.
+    int index = _thread.indexWhere((NexusMockMessage m) => m.turnId == turnId);
+    if (index < 0) return;
     final Stopwatch clock = Stopwatch()..start();
+    ChatRoute route = await _chatRouteHint(LocalAiService.current);
+    ChatDiagnostics.request(prompt, route, spoken ? 'voice' : 'chat');
     final StringBuffer buffer = StringBuffer();
     // Whether any of the answer has been shown yet: until it has, the bubble is
     // still the placeholder and may be replaced under us; after it has, the
@@ -2235,13 +3824,19 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // model sees both what was asked and the current facts the user allowed it
     // to look up. A search that fails leaves the prompt exactly as it was.
     String asked = prompt;
+    // Web results are untrusted external content: they may shape the prose, but
+    // a reply they drove must never execute an action or write a memory tag.
+    bool externalContext = false;
     // The switch says what the user wants; the capability says what this brain
     // can use. A locked feature appends nothing at all — a page of snippets
     // handed to a 0.5B model is a question it answers about the snippets.
     if (ComposerSettings.instance.webSearchEnabled &&
         ModelCapabilities.current.supportsWebSearch) {
       final List<WebResult> results = await nexusWebSearch(prompt);
-      if (results.isNotEmpty) asked = '$prompt\n\n${webContextBlock(results)}';
+      if (results.isNotEmpty) {
+        asked = '$prompt\n\n${webContextBlock(results)}';
+        externalContext = true;
+      }
       if (!mounted) return;
     }
     // Read before the request goes out: the history is everything said before
@@ -2259,6 +3854,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // PC is off, unreachable or refuses, one plain short line says why and the
     // phone's own model answers below.
     bool splitAnswered = false;
+    ChatFailureInfo? failure;
     final SplitLabService? splitLab = widget.splitLab;
     if (splitLab != null) {
       final SplitChatOutcome split = await splitLab.answerChat(prompt);
@@ -2288,12 +3884,20 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     }
     // Two attempts at most: a model that does not fit is retried once on the
     // smaller one the user has, and a guard that fires again is the answer.
+    // A prompt echo or template gets one fresh retry, then an honest sentence.
+    int badReplies = 0;
     for (int attempt = 0; !splitAnswered; attempt++) {
       sourceLabel = null;
+      failure = null;
       try {
         final LocalAiService brain = LocalAiService.current;
-        final SourceAwareAiService? sourceAware =
-            brain is SourceAwareAiService ? brain as SourceAwareAiService : null;
+        route = await _chatRouteHint(brain);
+        if (attempt > 0 && route.endpoint == 'phone') {
+          route = route.withNote('fallback=phone');
+        }
+        final SourceAwareAiService? sourceAware = brain is SourceAwareAiService
+            ? brain as SourceAwareAiService
+            : null;
         final Stream<String> stream = sourceAware != null
             ? sourceAware.generateResponseStreamWithSource(
                 asked,
@@ -2303,15 +3907,40 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                     sourceLabel = source.trim();
                   }
                 },
+                onRoute: (ChatRoute actual) => route = actual,
               )
             : brain.generateResponseStream(asked, history: history);
+        bool badStream = false;
         await for (final String piece in stream) {
           // The screen may be gone, and the bubble may have been answered
           // already by a seam that resolved twice: a replaced bubble is left
           // alone.
           if (!mounted || index >= _thread.length) return;
           if (!shown && !_thread[index].thinking) return;
+          if (badStream) continue;
           buffer.write(piece);
+          // Never paint a prompt echo or a chat template, even for one frame.
+          final NexusReplyStreamState guard = nexusReplyStreamState(
+            buffer.toString(),
+          );
+          if (guard == NexusReplyStreamState.bad) {
+            badStream = true;
+            buffer.clear();
+            _paintStreamSoon(() {
+              if (!mounted || index >= _thread.length) return;
+              setState(
+                () => _thread[index] = NexusMockMessage(
+                  kNexusThinking,
+                  thinking: true,
+                  turnId: turnId,
+                ),
+              );
+            });
+            continue;
+          }
+          if (guard == NexusReplyStreamState.hold) {
+            continue;
+          }
           // A reply that has reached a `{` may be an action request, and half a
           // JSON object is not a sentence: the visible text stops at the brace
           // and the placeholder stays until the request is whole and the
@@ -2344,10 +3973,38 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                 visible.isEmpty ? kNexusThinking : visible,
                 thinking: true,
                 reasoning: reasoning.isEmpty ? null : reasoning,
+                turnId: turnId,
               ),
             );
             _scrollToLatestSoon();
           });
+        }
+        if (badStream || nexusReplyLooksBad(buffer.toString())) {
+          if (badReplies == 0) {
+            badReplies = 1;
+            NexusLog.line('NEXUS chat: dropped bad reply; retry 1/1');
+            buffer.clear();
+            shown = false;
+            sourceLabel = null;
+            failure = null;
+            if (!mounted || index >= _thread.length) return;
+            setState(
+              () => _thread[index] = NexusMockMessage(
+                kNexusThinking,
+                thinking: true,
+                turnId: turnId,
+              ),
+            );
+            continue;
+          }
+          ChatDiagnostics.error(
+            ChatFailureKind.model,
+            'dropped prompt-like, template or empty reply',
+          );
+          buffer.clear();
+          buffer.write(kNexusBadReplyText);
+          failed = true;
+          break;
         }
         break;
       } on InsufficientMemoryException catch (error) {
@@ -2359,20 +4016,26 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
           shown = false;
           continue;
         }
+        failure = classifyChatFailure(error);
         _appendFailure(buffer, kNexusNotEnoughMemoryText);
         failed = true;
         break;
       } on OllamaException catch (error) {
-        _appendFailure(buffer, error.message);
+        failure = classifyChatFailure(error);
+        if (failure.kind != ChatFailureKind.no_endpoint || buffer.isNotEmpty) {
+          _appendFailure(buffer, error.message);
+        }
         failed = true;
         break;
       } on OnDeviceAiException catch (error) {
         // The model stopped mid-answer: the words it managed are kept, and the
         // sentence that says so is what the bubble ends with.
+        failure = classifyChatFailure(error);
         _appendFailure(buffer, error.message);
         failed = true;
         break;
-      } catch (_) {
+      } catch (error) {
+        failure = classifyChatFailure(error);
         _appendFailure(buffer, kNexusOllamaUnreachableText);
         failed = true;
         break;
@@ -2390,11 +4053,25 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         ? null
         : thought.reasoning.trim();
     String reply = thought.answer;
-    if (reply.isEmpty) {
+    if (failure == null && reply.isEmpty && !splitAnswered) {
       // Nothing at all came back and nothing threw: a brain that answered with
       // silence is not an answer, and the user is owed the notice.
-      reply = kNexusOllamaUnreachableText;
-      failed = true;
+      failure = const ChatFailureInfo(
+        ChatFailureKind.empty_reply,
+        'model returned no text',
+      );
+    }
+    if (failure != null) {
+      ChatDiagnostics.error(failure.kind, failure.detail);
+      if (failure.kind == ChatFailureKind.no_endpoint) {
+        // No model answered, so no answer may be invented: the exact sentence
+        // below replaces anything that would otherwise stand in for a reply.
+        reply = kNoModelEndpointText;
+        failed = true;
+      } else if (reply.isEmpty) {
+        reply = kNexusOllamaUnreachableText;
+        failed = true;
+      }
     }
     // The vault's tags come out before anything else reads the words: a tag is
     // a balanced `[...]` region, and the JSON reader below reads every one of
@@ -2407,10 +4084,12 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // Grounded in the question, not just in the model's confidence: a tag for
     // a fact the user never wrote is the model describing itself, and the
     // vault is the user's, not the model's (see [memoryGroundedIn]).
-    final List<String> memoryLines = await MemoryService.instance.applyTags(
-      memory.tags,
-      said: prompt,
-    );
+    final List<String> memoryLines = failed || externalContext
+        ? const <String>[]
+        : await MemoryService.instance.applyTags(
+            memory.tags,
+            said: prompt,
+          );
     // An answer that contains an action request is not an answer: it is the
     // model asking this phone to do something. The request is stripped and run
     // here, before anything is shown, and the thread gets whatever prose was
@@ -2419,8 +4098,18 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // missing argument, an object that is not an action at all — has no calls
     // to run and becomes the bubble below, with its JSON read into words.
     if (!failed && reply.isNotEmpty) {
-      final NexusActionIntercept intercept = interceptSystemActions(reply);
-      if (intercept.acted) {
+      final NexusActionIntercept intercept = interceptSystemActions(
+        reply,
+        prompt: prompt,
+      );
+      if (intercept.acted && !externalContext) {
+        ChatDiagnostics.reply(
+          model: route.model,
+          chars: reply.length,
+          ms: clock.elapsedMilliseconds,
+          text: reply,
+          note: route.note,
+        );
         await _runActions(
           intercept,
           index,
@@ -2446,9 +4135,18 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       // the bubble shows what it returned, never the reply as it arrived. Asked
       // "what is two plus two", a 1B model answers `{"result": 4}`, and "4" is
       // the answer — the object is how it was said, not what it said.
-      reply = intercept.text.trim().isEmpty
-          ? kNexusNoAnswerText
-          : intercept.text;
+      if (intercept.acted) {
+        // A web-driven reply asked for an action. It is stripped and refused:
+        // only the owner's own request may start an action.
+        final String prose = intercept.text.trim();
+        reply = prose.isEmpty
+            ? kWebActionBlockedText
+            : '$prose\n$kWebActionBlockedText';
+      } else {
+        reply = intercept.text.trim().isEmpty
+            ? kNexusNoAnswerText
+            : intercept.text;
+      }
     }
     if (!mounted || index >= _thread.length) return;
     if (reply.isEmpty && memoryLines.isNotEmpty) {
@@ -2471,12 +4169,22 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       // purpose; say the one sentence instead.
       reply = kNexusNoAnswerText;
     }
+    if (!failed) {
+      ChatDiagnostics.reply(
+        model: route.model,
+        chars: reply.length,
+        ms: clock.elapsedMilliseconds,
+        text: reply,
+        note: route.note,
+      );
+    }
     setState(
       () => _thread[index] = NexusMockMessage(
         reply,
         failed: failed,
         reasoning: reasoning,
         sourceLabel: failed ? null : sourceLabel,
+        turnId: turnId,
       ),
     );
     if (memoryLines.isNotEmpty) {
@@ -2499,7 +4207,11 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // words on the bubble. A failure is never spoken either — a machine
     // apologising for itself is noise, and half a sentence read aloud is worse
     // than one that is read.
-    if (!failed && spoken && _maySpeak) {
+    if (failure?.kind == ChatFailureKind.no_endpoint) {
+      // No model behind the answer: say so out loud rather than showing a
+      // sentence nobody will read on a locked screen.
+      unawaited(SpeechOutput.current.speak(reply));
+    } else if (!failed && spoken && _maySpeak) {
       unawaited(SpeechOutput.current.speak(reply));
     }
   }
@@ -2577,10 +4289,14 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         'ACTION: ${call.action} ${outcome.ok ? 'ok' : 'failed'} — '
         '${outcome.message}',
       );
+      NexusLog.line(
+        'NEXUS command: result ${call.action} '
+        '${outcome.ok ? 'ok' : 'failed'} — ${outcome.message}',
+      );
       if (clock != null) {
         debugPrint(
           'FAST: ${call.action} ${outcome.ok ? 'ok' : 'failed'} in '
-          '${clock.elapsedMilliseconds}ms — ${outcome.message}',
+          '${clock.elapsedMilliseconds}ms',
         );
       }
       if (!mounted) return;
@@ -2708,12 +4424,22 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // are editable again the moment Stop or X ends the session (see
     // [_Composer], whose field is read-only for exactly this window).
     _focus.unfocus();
+    // The wake-word loop holds the microphone. Android gives audio to one
+    // app at a time, so the recognizer hears silence while that loop runs.
+    // Put the loop down for this session and bring it back when it ends.
+    final WakeWordController? wake = WakeWord.current;
+    if (wake != null && wake.running) {
+      await wake.stop();
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      if (!mounted || _listening) return;
+    }
     final int session = ++_micSessions;
     setState(() {
       _micSession = session;
       _micMode = mode;
     });
     _logMic('mic:start ${_stamp()} mode=${mode.name}');
+    unawaited(speech.playCue());
     // Apply the chosen language on every session, not only when the dropdown
     // changes. Sent before `listen` on the same channel, and deliberately not
     // awaited: the listening state must appear in the frame the finger asked
@@ -2769,6 +4495,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       // its session; this is for the one that returns early, and for the one a
       // later edit might introduce — no exit may leave the session open.
       if (_micSession == session) _endMic(session, 'error');
+      _rearmWakeWord();
     }
   }
 
@@ -2787,7 +4514,22 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       final String text = heard.trim();
       if (text.isEmpty) return;
       WakeWord.current?.heardSpeech();
-      _logMic('mic:partial $text');
+      // Wake speech can be the challenge answer: never write it to the log.
+      _logMic(
+        _micMode == _MicMode.wake
+            ? 'mic:partial [redacted]'
+            : 'mic:partial $text',
+      );
+      if (_micMode == _MicMode.talking) {
+        _talkingHeard = text;
+        _armTalkingQuiet();
+        return;
+      }
+      if (_micMode == _MicMode.clarify) {
+        _clarifyHeard = text;
+        _armClarifyQuiet();
+        return;
+      }
       // Words the recognizer produced are what make the next send a spoken
       // turn. Set here rather than when the microphone opened, so a session
       // that heard nothing cannot speak for the message the user then types.
@@ -2833,6 +4575,8 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       _micLevel.value = rmsToLevel(db);
       if (_micMode == _MicMode.live) _noteLiveSound(session, db);
       if (_micMode == _MicMode.wake) _noteWakeSound(db);
+      if (_micMode == _MicMode.talking) _noteTalkingSound(db);
+      if (_micMode == _MicMode.clarify) _noteClarifySound(db);
     });
   }
 
@@ -3028,8 +4772,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       _offerMicSettings();
       return;
     }
-    if (!mounted || _listening) return;
-    await _listen(_MicMode.continuous);
+    if (!mounted || _listening || !_inForeground) return;
+    // A tap is the same one-phrase command listening the wake word opens:
+    // hold the wake loop, listen with the cue, then act on what was said.
+    await _listenForWakeCommand();
   }
 
   /// The finger came up on a hold.
@@ -3281,7 +5027,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// is also where the 1.5 s hand-back is scheduled.
   void _onLiveHeard(String text) {
     if (!_liveOpen || !mounted) return;
-    final String prompt = text.trim();
+    final String prompt = capUserMessage(text.trim());
     setState(() {
       _livePartial = '';
       _liveIdle = _LivePhase.waiting;
@@ -3298,7 +5044,21 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
 
   /// Puts [text] on the live page as the answer, says it, and hands the turn
   /// back — the shell answering as itself, with something it worked out.
-  void _answerLiveLocally(String text, int turn) {
+  void _answerLiveLocally(
+    String text,
+    int turn, {
+    String? prompt,
+    Stopwatch? clock,
+  }) {
+    if (prompt != null) {
+      ChatDiagnostics.request(prompt, _localRoute, 'voice');
+      ChatDiagnostics.reply(
+        model: _localRoute.model,
+        chars: text.length,
+        ms: clock?.elapsedMilliseconds ?? 0,
+        text: text,
+      );
+    }
     if (!mounted || !_liveOpen || turn != _liveTurns) return;
     setState(() {
       _liveThinking = false;
@@ -3322,6 +5082,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// is information the user needs, not something to hide behind a state that
   /// looks like listening.
   Future<void> _liveAnswer(String prompt, int turn) async {
+    final Stopwatch clock = Stopwatch()..start();
     // A spoken clock question gets the same treatment as a typed one: the shell
     // answers from the phone's clock, and the model — which would invent a time
     // — is never asked. It is shown and said exactly as an action result is.
@@ -3341,6 +5102,13 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         );
       });
       _syncLive();
+      ChatDiagnostics.request(prompt, _localRoute, 'voice');
+      ChatDiagnostics.reply(
+        model: _localRoute.model,
+        chars: outcome.message.length,
+        ms: clock.elapsedMilliseconds,
+        text: outcome.message,
+      );
       _speakThenListen(outcome.message);
       return;
     }
@@ -3349,7 +5117,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // service, and the model would guess.
     final String? canned = fastPathReply(prompt);
     if (canned != null) {
-      _answerLiveLocally(canned, turn);
+      _answerLiveLocally(canned, turn, prompt: prompt, clock: clock);
       return;
     }
     // And arithmetic is the shell's here too. A spoken "what is six times
@@ -3357,7 +5125,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // question said out loud is the same question.
     final String? sum = nexusMathAnswer(prompt);
     if (sum != null) {
-      _answerLiveLocally(sum, turn);
+      _answerLiveLocally(sum, turn, prompt: prompt, clock: clock);
       return;
     }
     // And the phrase bridge: a request the shell already understands is run
@@ -3367,11 +5135,16 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     final SystemActionCall? known =
         followUpAction(prompt, _lastAction) ?? fastPathAction(prompt);
     if (known != null) {
+      NexusLog.line('NEXUS command: "$prompt" -> phone action ${known.action}');
       if (_leavesTheApp(known)) _holdLiveForAction();
       final SystemActionOutcome outcome = await SystemActions.current.execute(
         known,
       );
       _rememberAction(known, outcome.ok);
+      NexusLog.line(
+        'NEXUS command: result ${known.action} '
+        '${outcome.ok ? 'ok' : 'failed'} — ${outcome.message}',
+      );
       if (!mounted || !_liveOpen || turn != _liveTurns) return;
       setState(() {
         _liveThinking = false;
@@ -3392,10 +5165,14 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // same question, and a switch that only worked in text would be a switch
     // the user has to remember is missing here.
     String asked = prompt;
+    bool externalContext = false;
     if (ComposerSettings.instance.webSearchEnabled &&
         ModelCapabilities.current.supportsWebSearch) {
       final List<WebResult> results = await nexusWebSearch(prompt);
-      if (results.isNotEmpty) asked = '$prompt\n\n${webContextBlock(results)}';
+      if (results.isNotEmpty) {
+        asked = '$prompt\n\n${webContextBlock(results)}';
+        externalContext = true;
+      }
       if (!mounted || !_liveOpen || turn != _liveTurns) return;
     }
     // Read once, before the request goes out: the history is the conversation
@@ -3406,16 +5183,33 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // notice is the shell talking, and hearing a machine apologise for its PC is
     // worse than reading it.
     bool spoken = true;
+    bool forceSpeak = false;
+    ChatFailureInfo? failure;
+    LocalAiService brain = LocalAiService.current;
+    ChatRoute route = await _chatRouteHint(brain);
+    ChatDiagnostics.request(prompt, route, 'voice');
     // Same one-retry rule as the thread: a model that does not fit is answered
     // by the smaller one the user has, and the live turn keeps going — the mic
     // stays closed for the whole of it, so nothing is heard twice.
     for (int attempt = 0; ; attempt++) {
+      failure = null;
       try {
-        await for (final String piece
-            in LocalAiService.current.generateResponseStream(
-              asked,
-              history: history,
-            )) {
+        brain = LocalAiService.current;
+        route = await _chatRouteHint(brain);
+        if (attempt > 0 && route.endpoint == 'phone') {
+          route = route.withNote('fallback=phone');
+        }
+        final SourceAwareAiService? sourceAware = brain is SourceAwareAiService
+            ? brain as SourceAwareAiService
+            : null;
+        final Stream<String> stream = sourceAware != null
+            ? sourceAware.generateResponseStreamWithSource(
+                asked,
+                history: history,
+                onRoute: (ChatRoute actual) => route = actual,
+              )
+            : brain.generateResponseStream(asked, history: history);
+        await for (final String piece in stream) {
           // Dropped when the page is gone or the user has already moved on: an
           // answer belongs to the turn that asked for it.
           if (!mounted || !_liveOpen || turn != _liveTurns) return;
@@ -3460,6 +5254,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
           }
           continue;
         }
+        failure = classifyChatFailure(error);
         buffer.write(
           buffer.isEmpty
               ? kNexusNotEnoughMemoryText
@@ -3468,14 +5263,19 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         spoken = false;
         break;
       } on OllamaException catch (error) {
-        buffer.write(buffer.isEmpty ? error.message : '\n\n${error.message}');
+        failure = classifyChatFailure(error);
+        if (failure.kind != ChatFailureKind.no_endpoint || buffer.isNotEmpty) {
+          buffer.write(buffer.isEmpty ? error.message : '\n\n${error.message}');
+        }
         spoken = false;
         break;
       } on OnDeviceAiException catch (error) {
+        failure = classifyChatFailure(error);
         buffer.write(buffer.isEmpty ? error.message : '\n\n${error.message}');
         spoken = false;
         break;
-      } catch (_) {
+      } catch (error) {
+        failure = classifyChatFailure(error);
         buffer.write(
           buffer.isEmpty
               ? kNexusOllamaUnreachableText
@@ -3486,9 +5286,23 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       }
     }
     _flushStreamPaint();
-    if (buffer.isEmpty) {
-      buffer.write(kNexusOllamaUnreachableText);
-      spoken = false;
+    if (failure == null && buffer.isEmpty) {
+      failure = const ChatFailureInfo(
+        ChatFailureKind.empty_reply,
+        'model returned no text',
+      );
+    }
+    if (failure != null) {
+      ChatDiagnostics.error(failure.kind, failure.detail);
+      if (failure.kind == ChatFailureKind.no_endpoint) {
+        buffer.clear();
+        buffer.write(kNoModelEndpointText);
+        spoken = true;
+        forceSpeak = true;
+      } else if (buffer.isEmpty) {
+        buffer.write(kNexusOllamaUnreachableText);
+        spoken = false;
+      }
     }
     if (!mounted || !_liveOpen || turn != _liveTurns) return;
     // An action asked for out loud is run here too, and its line takes the
@@ -3497,10 +5311,19 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // whether the model wrote strict JSON or the loose `{action: …}` a small
     // model actually produces.
     final String spokenText = splitNexusThought(buffer.toString()).answer;
+    if (failure == null) {
+      ChatDiagnostics.reply(
+        model: route.model,
+        chars: spokenText.length,
+        ms: clock.elapsedMilliseconds,
+        text: spokenText,
+        note: route.note,
+      );
+    }
     final NexusActionIntercept intercept = spoken
-        ? interceptSystemActions(spokenText)
+        ? interceptSystemActions(spokenText, prompt: prompt)
         : const NexusActionIntercept('', <SystemActionCall>[]);
-    if (intercept.acted) {
+    if (intercept.acted && !externalContext) {
       // Some of these actions open Android's own app — the clock, the music
       // player, another app — and that background moment must not be read as
       // the user ending live conversation. Nothing else about the turn changes:
@@ -3509,8 +5332,9 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       if (intercept.calls.any(_leavesTheApp)) _holdLiveForAction();
       final List<SystemActionOutcome> outcomes = <SystemActionOutcome>[];
       for (final SystemActionCall call in intercept.calls) {
-        final SystemActionOutcome outcome = await SystemActions.current
-            .execute(call);
+        final SystemActionOutcome outcome = await SystemActions.current.execute(
+          call,
+        );
         _rememberAction(call, outcome.ok);
         outcomes.add(outcome);
         if (!mounted || !_liveOpen || turn != _liveTurns) return;
@@ -3555,6 +5379,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // failure is not a reply and is left exactly as the shell wrote it.
     final String answer = !spoken
         ? buffer.toString()
+        : intercept.acted
+        ? (intercept.text.trim().isEmpty
+              ? kWebActionBlockedText
+              : '${intercept.text.trim()}\n$kWebActionBlockedText')
         : (intercept.text.trim().isEmpty ? kNexusNoAnswerText : intercept.text);
     setState(() {
       _liveThinking = false;
@@ -3567,7 +5395,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       // A failure joins it too, marked as one: it is a line the user has to be
       // able to read back in the thread, it is just not something the model
       // said (see [_liveHistory]).
-      _addLiveTurn(NexusMockMessage(answer, failed: !spoken));
+      _addLiveTurn(NexusMockMessage(answer, failed: failure != null));
     });
     _syncLive();
     // The answer is said once it is whole, and the page is already in the grey
@@ -3576,7 +5404,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     // neither of which is a microphone that could still be open. The microphone
     // comes back 1.5 s after the voice stops, which is what makes this a
     // conversation rather than a page that needs a tap after every answer.
-    if (spoken && _maySpeak) {
+    if (forceSpeak || (spoken && _maySpeak)) {
       _speakThenListen(answer);
     }
   }
@@ -3641,7 +5469,12 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       question: kScreenshotPrompt,
     );
     if (!mounted || !_liveOpen || turn != _liveTurns) return;
-    _answerLiveLocally(answer, turn);
+    _answerLiveLocally(
+      answer,
+      turn,
+      prompt: kScreenshotPrompt,
+      clock: Stopwatch()..start(),
+    );
   }
 
   /// A photo from the gallery, described in the live room.
@@ -3699,7 +5532,12 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       question: kLivePhotoPrompt,
     );
     if (!mounted || !_liveOpen || turn != _liveTurns) return;
-    _answerLiveLocally(answer, turn);
+    _answerLiveLocally(
+      answer,
+      turn,
+      prompt: kLivePhotoPrompt,
+      clock: Stopwatch()..start(),
+    );
   }
 
   /// Pushes the overlay and keeps a handle on it.
@@ -3826,6 +5664,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     if (route != null && mounted && route.isActive) {
       Navigator.of(context).removeRoute(route);
     }
+    _rearmWakeWord();
   }
 
   /// Tells the overlay what the session is doing right now.
@@ -3931,7 +5770,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     if (!SpeechInput.current.available) {
       return 'Voice input isn’t set up on this device';
     }
-    return 'Tap to dictate, hold to talk';
+    return 'Tap to talk, hold to dictate';
   }
 
   /// The composer's note line: why the microphone cannot be used, and otherwise
@@ -3941,7 +5780,99 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// Silent on a device with no microphone, because there is nothing there to
   /// explain: the refusal is about a button the user can see, and this is a
   /// button that is not drawn.
-  String? get _micNotice => _voiceAvailable ? _micRefusal : null;
+  String? get _micNotice {
+    if (!_voiceAvailable) return null;
+    if (_refusalIsListeningNotice) return 'Listening…';
+    return _micRefusal;
+  }
+
+  // The clarification bar above the composer shows its own "Listening…"
+  // line while it waits for a spoken yes/no, so the composer does not repeat
+  // the same status a second time on the same screen.
+  bool get _refusalIsListeningNotice =>
+      _listening &&
+      (_micMode == _MicMode.wake || _micMode == _MicMode.continuous);
+
+  /// The tappable answers under a clarification question. They stay on screen
+  /// while the microphone is open and after it closes on silence or on a
+  /// dropped answer, so a voice answer that fails is never a dead end.
+  Widget _clarificationBar() {
+    final _VoiceChoice? choice = _voiceChoice;
+    final _Clarification? asked = _clarification;
+    if (choice == null && asked == null) return const SizedBox.shrink();
+    final bool listening = _listening && _micMode == _MicMode.clarify;
+    final List<Widget> chips = <Widget>[];
+    if (choice != null) {
+      for (final VoiceCandidate option in choice.options) {
+        chips.add(
+          ActionChip(
+            key: ValueKey<String>('clarification-option-${option.label}'),
+            label: Text(option.label),
+            onPressed: () => _tapVoiceChoice(option),
+          ),
+        );
+      }
+      chips.add(
+        ActionChip(
+          key: const ValueKey<String>('clarification-cancel'),
+          label: const Text('Cancel'),
+          onPressed: _cancelClarification,
+        ),
+      );
+    } else if (asked != null) {
+      if (asked.key == _nearClarificationKey) {
+        chips.add(
+          ActionChip(
+            key: const ValueKey<String>('clarification-yes'),
+            label: const Text('Yes'),
+            onPressed: () => _tapClarificationAnswer('yes'),
+          ),
+        );
+        chips.add(
+          ActionChip(
+            key: const ValueKey<String>('clarification-no'),
+            label: const Text('No'),
+            onPressed: () => _tapClarificationAnswer('no'),
+          ),
+        );
+      } else {
+        for (final String option in asked.options) {
+          chips.add(
+            ActionChip(
+              key: ValueKey<String>('clarification-option-$option'),
+              label: Text(option),
+              onPressed: () => _tapClarificationAnswer(option),
+            ),
+          );
+        }
+        chips.add(
+          ActionChip(
+            key: const ValueKey<String>('clarification-cancel'),
+            label: const Text('Cancel'),
+            onPressed: _cancelClarification,
+          ),
+        );
+      }
+    }
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          if (listening)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 4, left: 4),
+              child: Text(
+                'Listening…',
+                key: const ValueKey<String>('clarification-listening'),
+                style: Theme.of(context).textTheme.labelMedium,
+              ),
+            ),
+          Wrap(spacing: 8, runSpacing: 4, children: chips),
+        ],
+      ),
+    );
+  }
 
   /// What the live button says about itself. Deliberately not the dictation
   /// button's sentence, even when both are inert: two buttons reading the same
@@ -4031,6 +5962,9 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     _wakeQuiet?.cancel();
     _wakeQuiet = null;
     _wakeVoice = false;
+    _clarifyQuiet?.cancel();
+    _clarifyQuiet = null;
+    _clarifyVoice = false;
     if (mounted) _micLevel.value = 0;
     // The X throws the words away in either dictation mode — that is the whole
     // difference between it and the stop square. The guard does the same only for
@@ -4052,7 +5986,7 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
   /// One line per session boundary, on the stream Flutter's own logs use —
   /// `adb logcat | grep mic:` — because the failures worth catching here happen
   /// on a phone with no debugger attached.
-  static void _logMic(String line) => debugPrint(line);
+  static void _logMic(String line) => NexusLog.line(line);
 
   /// The phone's own clock, so a log line can be lined up with what is on
   /// screen at that moment.
@@ -4126,7 +6060,32 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                       ? null
                       : () => _homeScaffold.currentState?.openDrawer(),
                 ),
+              if (!cramped &&
+                  _voicePrompt &&
+                  MediaQuery.sizeOf(context).height >= 560)
+                _VoicePromptCard(
+                  onTrain: () => unawaited(_trainVoiceFromPrompt()),
+                  onDismiss: () => unawaited(_dismissVoicePrompt()),
+                ),
+              if (!cramped && _updatedNotice != null)
+                _PcUpdatedLine(text: _updatedNotice!),
+              if (!cramped && _pcUpdate != null)
+                _PcUpdateLine(
+                  info: _pcUpdate!,
+                  busy: _pcUpdateBusy,
+                  note: _pcUpdateNote,
+                  error: _pcUpdateError,
+                  onUpdate: () => unawaited(_updateFromPc()),
+                ),
               if (!cramped) _ChatSyncChip(mesh: widget.mesh),
+              if (!cramped && (_talkingMode || _talkingNotice != null))
+                _TalkingBanner(
+                  text: _talkingMode
+                      ? (_talkingStatus.isEmpty
+                            ? _talkingIdleLine
+                            : _talkingStatus)
+                      : _talkingNotice!,
+                ),
               if (!cramped && _hiveBanner)
                 _PcConnectedBanner(
                   onDismiss: () => setState(() => _hiveBanner = false),
@@ -4283,6 +6242,8 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                   ),
                 ),
               ),
+              _clarificationBar(),
+              if (widget.mesh != null) SyncApprovalCard(mesh: widget.mesh!),
               _Composer(
                 controller: _message,
                 focusNode: _focus,
@@ -4364,14 +6325,19 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       }
     }
     if (prompt == null) return;
+    final int turnId = ++_nextTurnId;
     setState(() {
-      _thread[index] = const NexusMockMessage(kNexusThinking, thinking: true);
+      _thread[index] = NexusMockMessage(
+        kNexusThinking,
+        thinking: true,
+        turnId: turnId,
+      );
       _liked.remove(index);
       _disliked.remove(index);
     });
     _persistThread();
     _scrollToLatestSoon();
-    unawaited(_answer(prompt, index, spoken: false));
+    unawaited(_answer(prompt, turnId, spoken: false));
   }
 
   /// The hold on one of the user's own messages: copy it, read it in a
@@ -4422,7 +6388,10 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
             backgroundColor: c.surface,
             title: Text('Select text', style: NexusType.rowTitle(c)),
             content: SingleChildScrollView(
-              child: SelectableText(message.text, style: NexusType.bubble(c)),
+              child: SelectableText(
+                stripBidiControls(message.text),
+                style: NexusType.bubble(c),
+              ),
             ),
             actions: <Widget>[
               TextButton(
@@ -4465,13 +6434,231 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
       final File file = File(path);
       if (await file.exists()) await file.delete();
     } catch (error) {
-      debugPrint('ATTACH: could not remove the discarded file ($error)');
+      debugPrint(
+        'ATTACH: could not remove the discarded file (${error.runtimeType})',
+      );
     }
   }
 }
 
 /// The quiet update notice above the thread: one line, one install action, and
 /// an X that makes it go away without another check.
+/// The one-time invitation to teach Nexus TV's voice, shown on Home.
+///
+/// A quiet card in the thread column rather than a dialog: the greeting and the
+/// composer stay readable behind it, and "Not now" is a plain answer that puts
+/// it away for good. Shown only while [HomeTab] asks for it (see
+/// `VoicePrompt.shouldShow`).
+class _VoicePromptCard extends StatelessWidget {
+  const _VoicePromptCard({required this.onTrain, required this.onDismiss});
+
+  final VoidCallback onTrain;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.ui;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: NexusLayout.content),
+          child: Material(
+            key: const ValueKey<String>('voice-prompt-card'),
+            color: c.raised,
+            shape: RoundedRectangleBorder(
+              borderRadius: const BorderRadius.all(NexusLayout.tile),
+              side: BorderSide(color: c.accent.withValues(alpha: 0.3)),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 10, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      Icon(
+                        Icons.graphic_eq_rounded,
+                        size: NexusLayout.icon,
+                        color: c.accent,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Teach Nexus your voice',
+                          style: NexusType.rowTitle(
+                            c,
+                          ).copyWith(fontSize: 16, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Nexus wakes to your voice and no one else\'s.',
+                    style: NexusType.lede(c).copyWith(fontSize: 13.5),
+                  ),
+                  const SizedBox(height: 8),
+                  OverflowBar(
+                    alignment: MainAxisAlignment.end,
+                    overflowAlignment: OverflowBarAlignment.end,
+                    spacing: 6,
+                    children: <Widget>[
+                      TextButton(
+                        key: const ValueKey<String>('voice-prompt-not-now'),
+                        onPressed: onDismiss,
+                        child: const Text('Not now'),
+                      ),
+                      FilledButton(
+                        key: const ValueKey<String>('voice-prompt-train'),
+                        onPressed: onTrain,
+                        child: const Text('Say Nexus 5 times'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// One short line when the paired PC has a newer Nexus build, with an Update
+/// button. A bad download, no space, or the installer step is shown in the
+/// same line's second row so the user sees exactly what happened.
+class _PcUpdateLine extends StatelessWidget {
+  const _PcUpdateLine({
+    required this.info,
+    required this.busy,
+    required this.note,
+    required this.error,
+    required this.onUpdate,
+  });
+
+  final PcUpdateInfo info;
+  final bool busy;
+  final String? note;
+  final String? error;
+  final VoidCallback onUpdate;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.ui;
+    final String? detail = error ?? note ?? info.homeDetail;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: NexusLayout.content),
+          child: Material(
+            key: const ValueKey<String>('pc-update-line'),
+            color: c.raised,
+            shape: RoundedRectangleBorder(
+              borderRadius: const BorderRadius.all(NexusLayout.tile),
+              side: BorderSide(color: c.accent.withValues(alpha: 0.3)),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      Icon(
+                        Icons.system_update_rounded,
+                        size: 20,
+                        color: error != null ? c.danger : c.accent,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          info.homeLine,
+                          key: const ValueKey<String>('pc-update-text'),
+                          style: NexusType.rowTitle(
+                            c,
+                          ).copyWith(fontSize: 14, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      FilledButton(
+                        key: const ValueKey<String>('pc-update-button'),
+                        onPressed: busy ? null : onUpdate,
+                        style: FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                        ),
+                        child: busy
+                            ? SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: c.background,
+                                ),
+                              )
+                            : const Text('Update'),
+                      ),
+                    ],
+                  ),
+                  if (detail != null) ...<Widget>[
+                    const SizedBox(height: 4),
+                    Text(
+                      detail,
+                      key: const ValueKey<String>('pc-update-detail'),
+                      style: NexusType.rowMeta(
+                        c,
+                      ).copyWith(color: error != null ? c.danger : c.textMuted),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The short "Updated to 199" line after a successful PC update and restart.
+class _PcUpdatedLine extends StatelessWidget {
+  const _PcUpdatedLine({required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.ui;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: NexusLayout.content),
+          child: Row(
+            key: const ValueKey<String>('pc-updated-line'),
+            children: <Widget>[
+              Icon(Icons.check_circle_rounded, size: 18, color: c.accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  text,
+                  style: NexusType.rowMeta(c)
+                      .copyWith(color: c.accent, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _UpdateBanner extends StatelessWidget {
   const _UpdateBanner({
     required this.info,
@@ -4705,18 +6892,19 @@ class _PcUpgradeBanner extends StatelessWidget {
                               tooltip: 'Copy command',
                               visualDensity: VisualDensity.compact,
                               onPressed: () async {
-                                await Clipboard.setData(
-                                  const ClipboardData(
-                                    text: kNexusPcUpgradeCommand,
-                                  ),
-                                );
+                                final bool ok =
+                                    await NexusClipboard.setSensitiveText(
+                                      kNexusPcUpgradeCommand,
+                                    );
                                 if (!context.mounted) return;
                                 ScaffoldMessenger.of(context)
                                   ..hideCurrentSnackBar()
                                   ..showSnackBar(
                                     SnackBar(
                                       content: Text(
-                                        'Copied “$kNexusPcUpgradeCommand”.',
+                                        ok
+                                            ? 'Copied “$kNexusPcUpgradeCommand”.'
+                                            : 'Could not copy.',
                                       ),
                                       duration: const Duration(seconds: 2),
                                     ),
@@ -4902,6 +7090,49 @@ class _HiveChip extends StatelessWidget {
 /// Tapping it opens the chat settings sheet; the pill is the always-visible
 /// answer to "will this conversation sync?" even weeks after the switch was
 /// set.
+/// The talking-mode line, shown under the header while earphones are in (or
+/// for a few seconds after they come out). One plain sentence: what mode the
+/// phone is in, what it heard, and the answer or refusal.
+class _TalkingBanner extends StatelessWidget {
+  const _TalkingBanner({required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.ui;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: NexusLayout.content),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: c.raised,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(Icons.headphones_rounded, size: 16, color: c.accent),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    text,
+                    style: TextStyle(color: c.textStrong, fontSize: 13),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _ChatSyncChip extends StatelessWidget {
   const _ChatSyncChip({this.mesh});
 
@@ -4933,6 +7164,22 @@ class _ChatSyncChip extends StatelessWidget {
                     (PairedDevice d) => !d.isThisDevice,
                   ) ||
                   (mesh?.pairedDevices.isNotEmpty ?? false);
+              // Synced means the link is up, not merely that a device was
+              // paired once. A dropped PC link or airplane mode must not claim
+              // a synced copy while nothing can reach it.
+              final bool hasOnlinePairedDevice =
+                  PairedDevices.instance.devices.any((PairedDevice d) {
+                    if (d.isThisDevice || !d.online) return false;
+                    final MeshService? m = mesh;
+                    if (m != null &&
+                        m.pairedDevices.any((p) => p.id == d.id) &&
+                        !m.isOnline(d.id)) {
+                      return false;
+                    }
+                    return true;
+                  }) ||
+                  (mesh?.pairedDevices.any((d) => mesh.isOnline(d.id)) ??
+                      false);
               return ValueListenableBuilder<bool>(
                 valueListenable: ChatSyncBridge.enabled,
                 builder: (BuildContext context, bool syncOn, Widget? _) {
@@ -4964,14 +7211,22 @@ class _ChatSyncChip extends StatelessWidget {
                     label = 'Sync on';
                     ink = c.textMuted;
                     bg = c.raised;
+                  } else if (!hasOnlinePairedDevice) {
+                    icon = Icons.cloud_off_rounded;
+                    label = 'Offline';
+                    ink = c.textMuted;
+                    bg = c.raised;
                   } else {
                     icon = Icons.cloud_done_outlined;
                     label = 'Synced';
                     ink = c.accent;
                     bg = c.accent.withValues(alpha: 0.10);
                   }
+                  final bool offlineChip = label == 'Offline';
                   return Tooltip(
-                    message: 'Chat sync settings',
+                    message: offlineChip
+                        ? 'Connection details'
+                        : 'Chat sync settings',
                     child: Material(
                       color: Colors.transparent,
                       child: InkWell(
@@ -4979,42 +7234,54 @@ class _ChatSyncChip extends StatelessWidget {
                         borderRadius: const BorderRadius.all(
                           Radius.circular(20),
                         ),
-                        onTap: session == null
+                        onTap: offlineChip
+                            ? () => showConnectionDetailsSheet(
+                                context,
+                                mesh: mesh,
+                              )
+                            : session == null
                             ? null
                             : () => showChatSettingsSheet(
                                 context,
                                 sessionId: session.id,
                               ),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 4,
-                          ),
-                          decoration: BoxDecoration(
-                            color: bg,
-                            borderRadius: const BorderRadius.all(
-                              Radius.circular(20),
-                            ),
-                            border: Border.all(
-                              color: ink.withValues(alpha: 0.24),
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Icon(icon, size: 13, color: ink),
-                              const SizedBox(width: 5),
-                              Text(
-                                label,
-                                maxLines: 1,
-                                style: NexusType.rowMeta(c).copyWith(
-                                  fontSize: 11.5,
-                                  height: 1.1,
-                                  color: ink,
-                                  fontWeight: FontWeight.w600,
+                        child: SizedBox(
+                          height: 48,
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            widthFactor: 1,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                color: bg,
+                                borderRadius: const BorderRadius.all(
+                                  Radius.circular(20),
+                                ),
+                                border: Border.all(
+                                  color: ink.withValues(alpha: 0.24),
                                 ),
                               ),
-                            ],
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Icon(icon, size: 13, color: ink),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    label,
+                                    maxLines: 1,
+                                    style: NexusType.rowMeta(c).copyWith(
+                                      fontSize: 11.5,
+                                      height: 1.1,
+                                      color: ink,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           ),
                         ),
                       ),
@@ -5118,24 +7385,20 @@ class _Welcome extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
-    final bool french = nexusIsFrench(context);
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         Text(
-          french
-              ? 'Bonjour, comment puis-je aider ?'
-              : 'Hey, what do you need?',
+          context.tr('Hey, what do you need?'),
           textAlign: TextAlign.center,
           style: NexusType.greeting(c),
         ),
         const SizedBox(height: 8),
         Text(
-          french
-              ? 'Demandez-moi n’importe quoi. Vos appareils répondent '
-                    'directement — sans compte, sans cloud.'
-              : 'Ask me anything. Your devices answer directly — no account, '
-                    'no cloud.',
+          context.tr(
+            'Ask me anything. Your devices answer directly — no account, '
+            'no cloud.',
+          ),
           textAlign: TextAlign.center,
           style: NexusType.lede(c),
         ),
@@ -5237,14 +7500,14 @@ const Key kNexusErrorBubble = Key('nexus-error-bubble');
 /// missed. It replaces the previous one rather than queueing, so a second copy
 /// does not put the first message's snack bar in front of it.
 Future<void> nexusCopyMessage(BuildContext context, String text) async {
-  await Clipboard.setData(ClipboardData(text: text));
+  final bool ok = await NexusClipboard.setSensitiveText(text);
   if (!context.mounted) return;
   ScaffoldMessenger.of(context)
     ..hideCurrentSnackBar()
     ..showSnackBar(
-      const SnackBar(
-        content: Text(kNexusCopied),
-        duration: Duration(milliseconds: 1400),
+      SnackBar(
+        content: Text(ok ? context.tr(kNexusCopied) : 'Could not copy.'),
+        duration: const Duration(milliseconds: 1400),
       ),
     );
 }

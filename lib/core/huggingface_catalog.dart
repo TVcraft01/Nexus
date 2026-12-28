@@ -236,16 +236,12 @@ class HuggingFaceCatalog {
     final bool ownsClient = client == null;
     try {
       final List<_FetchResult> results = await Future.wait(
-        _specs.map(
-          (_HfSpec spec) => _fetchOne(httpClient, spec, timeout),
-        ),
+        _specs.map((_HfSpec spec) => _fetchOne(httpClient, spec, timeout)),
       );
       final bool anyLive = results.any((_FetchResult r) => r.live);
       final bool allLive = results.every((_FetchResult r) => r.live);
       final List<GalleryModel> models = results
-          .map(
-            (_FetchResult r) => r.live ? r.model : r.fallback,
-          )
+          .map((_FetchResult r) => r.live ? r.model : r.fallback)
           .toList(growable: false);
       String? notice;
       if (!anyLive) {
@@ -300,7 +296,8 @@ class HuggingFaceCatalog {
       if (decoded is! Map<String, dynamic>) {
         return _FetchResult(live: false, model: fallback, fallback: fallback);
       }
-      final String commit = (decoded['sha'] as String?)?.trim().isNotEmpty == true
+      final String commit =
+          (decoded['sha'] as String?)?.trim().isNotEmpty == true
           ? (decoded['sha'] as String).trim()
           : 'main';
       final List<dynamic> siblings =

@@ -15,6 +15,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'text_safety.dart' show redactUrlsInText;
+
 import 'package:flutter/services.dart' show MethodChannel;
 
 /// One reminder tied to a place instead of a time. A fired one stays with
@@ -47,9 +49,9 @@ class LocationReminder {
 
   Map<String, dynamic> toJson() => {
     'id': id,
-    'what': what,
-    'whereQuery': whereQuery,
-    'placeName': placeName,
+    'what': redactUrlsInText(what),
+    'whereQuery': redactUrlsInText(whereQuery),
+    'placeName': redactUrlsInText(placeName),
     'lat': lat,
     'lng': lng,
     'radiusM': radiusM,
@@ -80,13 +82,12 @@ class LocationReminder {
       }
       return LocationReminder(
         id: id,
-        what: what,
-        whereQuery: whereQuery,
-        placeName: placeName,
+        what: redactUrlsInText(what),
+        whereQuery: redactUrlsInText(whereQuery),
+        placeName: redactUrlsInText(placeName),
         lat: lat,
         lng: lng,
-        radiusM:
-            (data['radiusM'] as num?)?.toDouble() ?? defaultRadiusM,
+        radiusM: (data['radiusM'] as num?)?.toDouble() ?? defaultRadiusM,
         fired: data['fired'] == true,
       );
     } catch (_) {
@@ -124,11 +125,7 @@ class PlaceMatch {
 /// Resolves a place name to coordinates. One call per new place; a
 /// repeat visit to a known place never reaches the network.
 abstract class PlaceLookup {
-  Future<PlaceMatch?> search(
-    String query, {
-    double? nearLat,
-    double? nearLng,
-  });
+  Future<PlaceMatch?> search(String query, {double? nearLat, double? nearLng});
 }
 
 /// The place-name lookup, against OpenStreetMap's Nominatim.
@@ -216,9 +213,9 @@ typedef CurrentFix = Future<(double, double)?> Function();
 /// bridge, no permission, or no fix yet.
 Future<(double, double)?> deviceFix({MethodChannel? channel}) async {
   try {
-    final raw = await (channel ??
-            const MethodChannel('dev.nexus.nexus/location'))
-        .invokeMapMethod<String, dynamic>('currentLocation');
+    final raw =
+        await (channel ?? const MethodChannel('dev.nexus.nexus/location'))
+            .invokeMapMethod<String, dynamic>('currentLocation');
     final lat = (raw?['lat'] as num?)?.toDouble();
     final lng = (raw?['lon'] as num?)?.toDouble();
     if (raw?['ok'] == true && lat != null && lng != null) {
@@ -237,8 +234,7 @@ Future<(double, double)?> deviceFix({MethodChannel? channel}) async {
 /// bridge a place reminder is stored but cannot fire, and says so.
 class LocationGeofences {
   LocationGeofences({MethodChannel? channel})
-    : _channel =
-          channel ?? const MethodChannel('dev.nexus.nexus/location');
+    : _channel = channel ?? const MethodChannel('dev.nexus.nexus/location');
 
   final MethodChannel _channel;
 
@@ -297,9 +293,7 @@ class LocationGeofences {
   /// the store marks it spent.
   Future<List<String>> takeFiredIds() async {
     try {
-      final raw = await _channel.invokeMethod<dynamic>(
-        'takeFiredLocationIds',
-      );
+      final raw = await _channel.invokeMethod<dynamic>('takeFiredLocationIds');
       if (raw is List) {
         return [for (final id in raw) id.toString()];
       }
@@ -316,9 +310,7 @@ class LocationGeofences {
   Future<void> removeIds(List<String> ids) async {
     if (ids.isEmpty) return;
     _synced.removeAll(ids);
-    await _call('removeLocationGeofences', {
-      'ids': ids,
-    });
+    await _call('removeLocationGeofences', {'ids': ids});
   }
 
   /// Forgets everything without touching the platform: the owner was
@@ -408,7 +400,10 @@ class LocationReminderSetup {
     // list is the store's mirror): fence by id, so the new fence is
     // armed exactly once either way.
     await _geofences.sync([
-      ...{for (final other in known) other.id: other, reminder.id: reminder}.values,
+      ...{
+        for (final other in known) other.id: other,
+        reminder.id: reminder,
+      }.values,
     ]);
     return 'I will remind you to $task when you arrive at '
         '${match.displayName}. Finding it sent \u201c$place\u201d to '

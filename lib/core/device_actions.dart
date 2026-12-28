@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart'
 import 'package:flutter/services.dart' show MethodChannel;
 
 import 'agent_contract.dart';
+import 'open_url_safety.dart';
 import 'screen_capture.dart';
 import 'system_command.dart';
 
@@ -180,10 +181,12 @@ class RealDeviceActionBackend implements DeviceActionBackend {
 
   @override
   Future<bool> openLinkChooser(String url, String title) async {
+    final Uri? uri = safeOpenUri(url);
+    if (uri == null) return false;
     try {
       final raw = await _channel.invokeMapMethod<String, dynamic>(
         'openChooser',
-        {'url': url, 'title': title},
+        {'url': uri.toString(), 'title': title},
       );
       return raw?['ok'] == true;
     } catch (_) {
@@ -222,6 +225,7 @@ class RealDeviceActionBackend implements DeviceActionBackend {
           AgentActions.webSearch => 'webSearch',
           AgentActions.volumeSet => 'volume',
           AgentActions.batteryGet => 'battery',
+          'alarmsStatus' => 'alarmsStatus',
           AgentActions.flashlightToggle => 'torch',
           AgentActions.lockScreen => 'lock',
           AgentActions.wifiToggle => 'wifi',
@@ -229,6 +233,8 @@ class RealDeviceActionBackend implements DeviceActionBackend {
           AgentActions.alarmSet => 'setAlarm',
           AgentActions.brightnessSet => 'brightness',
           AgentActions.appOpen => 'openApp',
+          AgentActions.musicFolderOpen => 'openMusicFolder',
+          AgentActions.audioFileOpen => 'openAudioFile',
           AgentActions.appClose => 'closeApp',
           AgentActions.musicPlay => 'playMusic',
           AgentActions.callPlace => 'callNumber',
@@ -250,6 +256,7 @@ class RealDeviceActionBackend implements DeviceActionBackend {
           // system-actions layer sends this for "play" and "pause" — see
           // MainActivity.mediaKey — because opening a player is not playback.
           'mediaKey' => 'mediaKey',
+          'phoneGesture' => 'phoneSwipe',
           _ => 'unknown',
         },
         args,

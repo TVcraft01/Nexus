@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 
 import '../core/capabilities.dart';
 import '../core/device_actions.dart' show gapAnswer;
+import '../core/earphones_route.dart';
 import '../core/location_access.dart';
 import '../core/services/icon_service.dart';
 import '../mesh/wake_word.dart';
@@ -121,6 +122,9 @@ class _SettingsViewState extends State<SettingsView> {
       await WakeWord.ensure().stop();
       if (!mounted) return;
       _setBool(() => mesh.store.wakeWord = false);
+      // Talking mode follows this toggle while earphones are in; let Home
+      // look at the route again.
+      unawaited(EarphonesRoute.instance.recheck());
       return;
     }
     // The switch is a promise, so it goes through the one gate that knows
@@ -131,6 +135,7 @@ class _SettingsViewState extends State<SettingsView> {
     if (!mounted) return;
     if (started) {
       _setBool(() => mesh.store.wakeWord = true);
+      unawaited(EarphonesRoute.instance.recheck());
       return;
     }
     final supported = WakeWord.supported;

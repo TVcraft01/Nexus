@@ -150,6 +150,7 @@ class ServerExplorer {
   Future<ServerReport> explore(
     SshTarget target, {
     void Function(String line)? onLine,
+    bool remember = false,
   }) async {
     final SshRunner runner =
         await (connect?.call(target) ??
@@ -192,18 +193,22 @@ class ServerExplorer {
       summaryError =
           'No local model answered, so there is no summary. The raw output '
           'above is everything the server said.';
-      debugPrint('EXPLORE: no summary ($error)');
+      debugPrint('EXPLORE: no summary (${error.runtimeType})');
     }
 
+    // Server output is external content, and the summary is model-written from
+    // it. It is shown for the owner to read, but it is not written into the
+    // Memory Vault automatically: an injected line in a server's output would
+    // then become a fact the assistant trusts, and sync to every paired device.
     var remembered = false;
-    if (summary != null) {
+    if (remember && summary != null) {
       try {
         remembered = await (memory ?? MemoryService.instance).rememberFact(
           withoutSummary.topic,
           summary,
         );
       } catch (error) {
-        debugPrint('EXPLORE: could not remember the summary ($error)');
+        debugPrint('EXPLORE: could not remember the summary (${error.runtimeType})');
       }
     }
 

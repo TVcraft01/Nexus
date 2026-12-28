@@ -31,6 +31,7 @@ import '../mesh/mesh_service.dart';
 import '../mesh/offline_pairing.dart' show PairingIdentity;
 import '../split/split_lab_service.dart';
 import 'identity_seed_store.dart';
+import 'voiceprint.dart';
 import 'agent/agent_dashboard.dart';
 import 'agent/agent_records.dart' show AgentDefinition;
 import 'agent/agent_runner.dart';
@@ -51,7 +52,27 @@ import 'text_generation_backend.dart';
 import 'capability_probe.dart' show CapabilityProbe;
 import 'identity.dart';
 import 'pair_invite.dart' show PairIdentity;
+import 'pair_token.dart';
+import 'pc_update.dart' show PcUpdate;
+import 'secret_store.dart';
 import 'store.dart';
+
+/// A safe log form for a bearer token: never print the full value.
+String maskDashboardUrl(String url) {
+  final Uri? uri = Uri.tryParse(url);
+  if (uri == null) return '(invalid dashboard url)';
+  final List<String> segments = uri.pathSegments;
+  if (segments.isEmpty) return url;
+  final String masked = maskBridgeToken(segments.first);
+  return uri.replace(pathSegments: <String>[masked, ...segments.skip(1)]).toString();
+}
+
+String maskBridgeToken(String token) {
+  final String trimmed = token.trim();
+  if (trimmed.isEmpty) return '(empty)';
+  if (trimmed.length <= 4) return '****';
+  return '${trimmed.substring(0, 4)}... (${trimmed.length} chars)';
+}
 
 /// Everything a launched Nexus owns for as long as it runs.
 ///
@@ -150,16 +171,41 @@ Future<AppServices> startAppServices({
   );
   await store.load();
 
+  // Move legacy plaintext secrets out of state.json / SharedPreferences on
+  // every launch, even on a phone that never starts the desktop bridge.
+  await SecureSecrets.migrateLegacyBridgeToken(store);
+  await SecureSecrets.migratePeerTransferTokens(store);
+  await SecureSecrets.migratePeerPairingSecrets(store);
+  await PairToken.current();
+  // Move any old plain voiceprint out of SharedPreferences on every launch,
+  // not only when the wake-word screen or service happens to load it.
+  await Voiceprint.load();
+  // Remove a half-written update from a crash before any screen can offer an
+  // update again; a verified APK is kept until the installer has used it.
+  await PcUpdate.cleanupPartialDownloads();
+
   DeviceInfo identity = store.identity;
-  if (identity.id.isEmpty || identity.id == 'unknown') {
-    final String platform = appPlatformToken();
+  final String platformToken = appPlatformToken();
+  final String resolvedModel = await resolveDefaultDeviceName(
+    platform: platformToken,
+  );
+  if (!isValidDeviceId(identity.id)) {
     identity = DeviceInfo(
       id: generateDeviceId(),
-      name: defaultDeviceName(platform),
-      platform: platform,
+      name: resolvedModel,
+      platform: platformToken,
     );
     store.setIdentity(identity);
     await store.save();
+  } else if (identity.name == 'My phone' || identity.name == 'My device') {
+    // A fresh Android identity used to say "My phone"; prefer the real model
+    // name now that the platform channel can read it.
+    final String clean = cleanDeviceName(resolvedModel);
+    if (clean.isNotEmpty) {
+      identity.name = clean;
+      store.setIdentity(identity);
+      await store.save();
+    }
   }
 
   // Every surface that names this device reads this one id from here on.
@@ -229,9 +275,7 @@ Future<AppServices> startAppServices({
   if (agentRunner != null) {
     runner = agentRunner;
     runsAgentsHere = true;
-  } else if (agentBackend != null ||
-      agentTools != null ||
-      _wiresRealAgents()) {
+  } else if (agentBackend != null || agentTools != null || _wiresRealAgents()) {
     // The desktop path: the installed Ollama model plans and the real network
     // tools run. On a phone neither is built unless a caller states one — a
     // phone has no Ollama here, and its honest answer is that it has no model
@@ -277,12 +321,12 @@ Future<AppServices> startAppServices({
     try {
       final String url = await candidate.start();
       dashboard = candidate;
-      // The URL carries a per-launch key, so it can only be read here; the
-      // developer log is where the user finds it.
-      debugPrint('NEXUS agents dashboard: $url');
+      // The URL carries a per-launch key: print only its masked form so a
+      // release logcat or crash report never holds the bearer token.
+      debugPrint('NEXUS agents dashboard: ${maskDashboardUrl(url)}');
     } catch (error) {
       // A port that is taken is not worth the launch: the agents still run.
-      debugPrint('NEXUS agents: dashboard not started: $error');
+      debugPrint('NEXUS agents: dashboard not started: ${error.runtimeType}');
     }
   }
   // The bridge answers on loopback only, so nothing outside this machine can
@@ -291,12 +335,10 @@ Future<AppServices> startAppServices({
   // an agent run.
   NexusBridge? bridge;
   if (startBridge ?? _servesBridge()) {
-    String token = store.bridgeToken;
-    if (token.isEmpty) {
-      token = NexusBridge.newToken(Random.secure());
-      store.bridgeToken = token;
-      await store.save();
-    }
+    final String token = await SecureSecrets.bridgeToken(
+      store,
+      () => NexusBridge.newToken(Random.secure()),
+    );
     final NexusBridge candidate = NexusBridge(
       deviceId: identity.id,
       deviceName: identity.name,
@@ -335,13 +377,15 @@ Future<AppServices> startAppServices({
         store.bridgePort = candidate.boundPort;
         await store.save();
       }
-      // The URL and the token are only knowable here, and an automation needs
-      // both: the developer log is where they are found, as with the dashboard.
-      debugPrint('NEXUS bridge: ${candidate.baseUrl} token ${candidate.token}');
+      // Never write the bearer token to the log: release logcat can be read
+      // on a device that is not ours. Print only the URL and that it is set.
+      debugPrint(
+        'NEXUS bridge: ${candidate.baseUrl} token ${maskBridgeToken(candidate.token)}',
+      );
     } catch (error) {
       // A bridge that could not bind is worth a log line, not a failed launch:
       // the assistant, the mesh and the agents all still work.
-      debugPrint('NEXUS bridge: not started: $error');
+      debugPrint('NEXUS bridge: not started: ${error.runtimeType}');
     }
   }
 
@@ -429,8 +473,7 @@ Future<void> stopAppServices(AppServices services) async {
 /// than inventing an identity that would change on the next launch.
 Future<List<int>?> irohSecretForThisDevice({IdentitySeedStore? store}) async {
   try {
-    final IdentitySeedStore seeds =
-        store ?? identitySeedStoreForThisPlatform();
+    final IdentitySeedStore seeds = store ?? identitySeedStoreForThisPlatform();
     Map<String, dynamic>? saved = await seeds.read();
     if (saved == null) {
       final PairingIdentity fresh = await PairingIdentity.generate();

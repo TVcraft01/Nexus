@@ -8,11 +8,13 @@ import 'package:nexus/core/agent_contract.dart';
 import 'package:nexus/core/command_service.dart';
 import 'package:nexus/core/capability_probe.dart';
 import 'package:nexus/core/device_permissions.dart';
+import 'package:nexus/core/pair_scope.dart';
 import 'package:nexus/core/resource_map.dart';
 import 'package:nexus/core/identity.dart';
 import 'package:nexus/core/memory.dart';
 import 'package:nexus/core/protocol.dart';
 import 'package:nexus/core/store.dart';
+import 'package:nexus/core/secret_store.dart';
 import 'package:nexus/core/serial_transport.dart';
 import 'package:nexus/core/version.dart';
 import 'package:nexus/mesh/gateway.dart';
@@ -45,6 +47,7 @@ Future<int> loopbackPort() async {
 }
 
 void main() {
+  SecureSecrets.setStoreForTesting(MemorySecretStore());
   late Directory tmp;
   late NexusStore storeA;
   late NexusStore storeB;
@@ -70,6 +73,12 @@ void main() {
     // device_permissions_test.dart.
     storeA.grantPermission('device-b', NexusPermission.readFiles);
     storeB.grantPermission('device-a', NexusPermission.readFiles);
+    // Round 59: legacy transport tests tick every scope right after pairing.
+    // The scope model itself is tested in round59_scope_test.dart.
+    debugAfterPairHook = (MeshService m, String peer) async {
+      await m.store.applyScopeChange(peer, PairScope.values.toList(), source: 'legacy-test');
+      m.store.setGrantedPermissions(peer, PairScope.values.map((sc) => sc.permission));
+    };
     await storeA.save();
     await storeB.save();
 
@@ -105,6 +114,7 @@ void main() {
   });
 
   tearDown(() async {
+    debugAfterPairHook = null;
     await meshA.stop();
     await meshB.stop();
     try {
@@ -1870,6 +1880,15 @@ void main() {
       'call tvcraft01 〘✘δτκ⑤⑦〙',
     );
 
+    await _waitFor(
+      () => meshB.pendingSyncOffers.any((o) => o.kind.name == 'learned'),
+    );
+    expect(seenPhrase, isNull, reason: 'nothing adopts before approval');
+    expect(meshB.store.agentLearned, isEmpty);
+    final offer = meshB.pendingSyncOffers.firstWhere(
+      (o) => o.kind.name == 'learned',
+    );
+    expect(await meshB.approveSyncOffer(offer.id), isTrue);
     await _waitFor(() => seenPhrase != null);
     expect(seenPhrase, 'call tvcraft');
     expect(seenMeaning, 'call tvcraft01 〘✘δτκ⑤⑦〙');
@@ -1901,20 +1920,27 @@ void main() {
       await meshA.broadcastDefault('timer.set.seconds', '5 minutes');
       await meshA.broadcastProfile(userName: 'Sam', assistantName: 'Nexus');
 
-      await _waitFor(
-        () =>
-            meshB.store.agentLearned.containsKey('call tvcraft') &&
-            meshB.store.agentFacts.isNotEmpty &&
-            meshB.store.agentDefaults.containsKey('timer.set.seconds') &&
-            meshB.store.profileAssistantName != null,
+      await _waitFor(() => meshB.pendingSyncOffers.length == 4);
+      // Every shared item waits for the owner's one-tap approval.
+      expect(meshB.store.agentLearned, isEmpty);
+      expect(meshB.store.agentFacts, isEmpty);
+      expect(meshB.store.agentDefaults, isEmpty);
+      expect(meshB.store.profileAssistantName, isNull);
+      final factOffer = meshB.pendingSyncOffers.firstWhere(
+        (offer) => offer.kind.name == 'fact',
       );
+      expect(factOffer.preview, 'my wifi password is nexus');
+      for (final offer in List.of(meshB.pendingSyncOffers)) {
+        expect(await meshB.approveSyncOffer(offer.id), isTrue);
+      }
+      expect(meshB.pendingSyncOffers, isEmpty);
       expect(meshB.store.agentLearned['call tvcraft'], 'call bob');
       expect(
         [for (final fact in meshB.store.agentFacts) fact.text],
         ['my wifi password is nexus'],
       );
-      // The mesh wrote these itself, with no assistant listening — and each
-      // one still records where it came from rather than being a bare value.
+      // The mesh wrote this itself, with no assistant listening — and it
+      // still records where it came from rather than being a bare value.
       expect(meshB.store.agentFacts.single.stamp.origin, MemoryOrigin.device);
       expect(meshB.store.agentFacts.single.stamp.source.trim(), isNotEmpty);
       expect(
@@ -1982,6 +2008,19 @@ void main() {
 
     await meshA.broadcastFact('my wifi password is nexus');
 
+    await _waitFor(
+      () => meshB.pendingSyncOffers.any((o) => o.kind.name == 'fact'),
+    );
+    expect(
+      seenFact,
+      isNull,
+      reason: 'nothing adopts before the owner says yes',
+    );
+    expect(meshB.store.agentFacts, isEmpty);
+    final offer = meshB.pendingSyncOffers.firstWhere(
+      (o) => o.kind.name == 'fact',
+    );
+    expect(await meshB.approveSyncOffer(offer.id), isTrue);
     await _waitFor(() => seenFact != null);
     expect(seenFact, 'my wifi password is nexus');
     // Persisted by the claiming listener's funnel, deduplicated on delivery.
@@ -2023,6 +2062,7 @@ void main() {
       // Nothing may adopt (or re-add) — the fact is already there.
       await Future<void>.delayed(const Duration(milliseconds: 300));
       expect(adopted, isFalse);
+      expect(meshB.pendingSyncOffers, isEmpty);
       expect(
         [for (final fact in meshB.store.agentFacts) fact.text],
         ['my wifi password is nexus'],
@@ -2044,7 +2084,7 @@ void main() {
 
     const line =
         '{"id":"r-1","text":"take out the trash",'
-        '"dueAt":"2026-09-05T20:00:00.000"}';
+        '"dueAt":"2027-09-05T20:00:00.000"}';
 
     String? seenLine;
     // The live assistant claims the reminder: it adopts it and its funnel
@@ -2056,6 +2096,19 @@ void main() {
 
     await meshA.broadcastReminder(line);
 
+    await _waitFor(
+      () => meshB.pendingSyncOffers.any((o) => o.kind.name == 'reminder'),
+    );
+    expect(
+      seenLine,
+      isNull,
+      reason: 'nothing adopts before the owner says yes',
+    );
+    expect(meshB.store.agentReminders, isEmpty);
+    final offer = meshB.pendingSyncOffers.firstWhere(
+      (o) => o.kind.name == 'reminder',
+    );
+    expect(await meshB.approveSyncOffer(offer.id), isTrue);
     await _waitFor(() => seenLine != null);
     expect(seenLine, line);
     expect(meshB.store.agentReminders, [line]);
@@ -2085,6 +2138,15 @@ void main() {
 
     await meshA.broadcastDefault('timer.set.seconds', '5 minutes');
 
+    await _waitFor(
+      () => meshB.pendingSyncOffers.any((o) => o.kind.name == 'defaultValue'),
+    );
+    expect(seenKey, isNull, reason: 'nothing adopts before approval');
+    expect(meshB.store.agentDefaults, isEmpty);
+    final offer = meshB.pendingSyncOffers.firstWhere(
+      (o) => o.kind.name == 'defaultValue',
+    );
+    expect(await meshB.approveSyncOffer(offer.id), isTrue);
     await _waitFor(() => seenKey != null);
     expect(seenKey, 'timer.set.seconds');
     expect(seenValue, '5 minutes');
@@ -2118,6 +2180,15 @@ void main() {
 
       await meshA.broadcastProfile(userName: 'Sam', assistantName: 'Nexus');
 
+      await _waitFor(
+        () => meshB.pendingSyncOffers.any((o) => o.kind.name == 'profile'),
+      );
+      expect(seenAssistant, isNull, reason: 'nothing adopts before approval');
+      expect(meshB.store.profileAssistantName, isNull);
+      final offer = meshB.pendingSyncOffers.firstWhere(
+        (o) => o.kind.name == 'profile',
+      );
+      expect(await meshB.approveSyncOffer(offer.id), isTrue);
       await _waitFor(() => seenAssistant != null);
       expect(seenUser, 'Sam');
       expect(seenAssistant, 'Nexus');
@@ -2153,6 +2224,15 @@ void main() {
 
     await meshA.broadcastProfile(assistantName: 'Atlas');
 
+    await _waitFor(
+      () => meshB.pendingSyncOffers.any((o) => o.kind.name == 'profile'),
+    );
+    expect(delivered, isFalse, reason: 'nothing adopts before approval');
+    expect(meshB.store.profileAssistantName, isNull);
+    final offer = meshB.pendingSyncOffers.firstWhere(
+      (o) => o.kind.name == 'profile',
+    );
+    expect(await meshB.approveSyncOffer(offer.id), isTrue);
     await _waitFor(() => delivered);
     expect(seenUser, isNull); // no user name was sent — nothing to adopt
     expect(seenAssistant, 'Atlas');

@@ -123,13 +123,17 @@ class PlatformVisionEngine implements VisionEngine {
 
   @override
   Future<List<String>> labelObjects(String path) async {
-    final List<Object?>? raw = await _invoke<List<Object?>>('labelObjects', path);
+    final List<Object?>? raw = await _invoke<List<Object?>>(
+      'labelObjects',
+      path,
+    );
     if (raw == null) return const <String>[];
     final List<String> labels = <String>[];
     for (final Object? entry in raw) {
       if (entry is Map) {
         final Object? label = entry['label'];
-        if (label is String && label.trim().isNotEmpty) labels.add(label.trim());
+        if (label is String && label.trim().isNotEmpty)
+          labels.add(label.trim());
       } else if (entry is String && entry.trim().isNotEmpty) {
         // Tolerated so a simpler platform side is not a breaking change: the
         // contract allows bare strings, and reading them costs one branch.
@@ -147,13 +151,13 @@ class PlatformVisionEngine implements VisionEngine {
   /// this path without a phone.
   Future<T?> _invoke<T>(String method, String path) async {
     try {
-      return await channel.invokeMethod<T>(method, <String, Object?>{'path': path});
+      return await channel.invokeMethod<T>(method, <String, Object?>{
+        'path': path,
+      });
     } on MissingPluginException catch (error) {
       throw VisionUnavailable('$method: no handler ($error)');
     } on PlatformException catch (error) {
-      throw VisionFailed(
-        error.message ?? '${error.code}: $method failed',
-      );
+      throw VisionFailed(error.message ?? '${error.code}: $method failed');
     }
   }
 }

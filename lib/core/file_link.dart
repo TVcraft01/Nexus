@@ -83,7 +83,8 @@ class FileLink {
   static FileLink? _instance;
 
   /// The app-wide link.
-  static FileLink get instance => override?.call() ?? (_instance ??= FileLink());
+  static FileLink get instance =>
+      override?.call() ?? (_instance ??= FileLink());
 
   /// Forgets the app-wide instance. Tests use it; the app never does.
   @visibleForTesting
@@ -105,11 +106,7 @@ class FileLink {
   }) async {
     final FileTransport? real = transport;
     if (real != null) {
-      return real.send(
-        path: path,
-        device: device,
-        onProgress: onProgress,
-      );
+      return real.send(path: path, device: device, onProgress: onProgress);
     }
     final File source = File(path);
     if (!await source.exists()) {
@@ -126,9 +123,7 @@ class FileLink {
       );
     }
     final String name = path.split(RegExp(r'[/\\]')).last;
-    final File target = File(
-      '${folder.path}/${_stamp()}-${device.id}-$name',
-    );
+    final File target = File('${folder.path}/${_stamp()}-${device.id}-$name');
     try {
       final int total = await source.length();
       final RandomAccessFile reader = await source.open();
@@ -160,7 +155,7 @@ class FileLink {
         path: target.path,
       );
     } catch (error) {
-      debugPrint('FILE LINK: could not prepare the file ($error)');
+      debugPrint('FILE LINK: could not prepare the file (${error.runtimeType})');
       return FileSendResult(
         ok: false,
         message: 'The file could not be prepared ($error).',
@@ -173,11 +168,10 @@ class FileLink {
   static Future<Directory?> _defaultOutbox() async {
     try {
       final Directory documents = await getApplicationDocumentsDirectory();
-      return await Directory('${documents.path}/outbox').create(
-        recursive: true,
-      );
+      return await Directory('${documents.path}/outbox')
+          .create(recursive: true);
     } catch (error) {
-      debugPrint('FILE LINK: no outbox folder ($error)');
+      debugPrint('FILE LINK: no outbox folder (${error.runtimeType})');
       return null;
     }
   }

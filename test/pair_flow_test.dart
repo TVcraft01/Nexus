@@ -470,53 +470,41 @@ void main() {
       expect(find.text('Phone · 192.168.1.44:51820'), findsOneWidget);
     });
 
-    testWidgets('tapping a heard device pairs it, with the address it used', (
-      tester,
-    ) async {
+    testWidgets('tapping a heard device opens the real pairing sheet and '
+        'never pairs from an unauthenticated announce', (tester) async {
       NearbyDevices.debugOverride = () =>
           _FakeNearby(<DiscoveredDevice>[_kettle]);
       addTearDown(NearbyDevices.debugReset);
       await _pumpDevices(tester, paired: paired);
 
-      // The Nearby section sits under the paired rows, below an 800x600 frame:
-      // a thumb would scroll to it, and so does this.
       final Finder row = find.byKey(ValueKey<String>('nearby-${_kettle.id}'));
       await _revealDevices(tester, row);
       await tester.tap(row);
       await tester.pumpAndSettle();
 
-      expect(find.text('Paired with Kitchen tablet'), findsOneWidget);
-      expect(paired.contains(_kettle.id), isTrue);
-      final PairedDevice stored = paired.devices.firstWhere(
-        (PairedDevice d) => d.id == _kettle.id,
-      );
-      expect(stored.addresses, <String>['192.168.1.44']);
-      expect(stored.port, 51820);
+      expect(find.textContaining('answered discovery'), findsOneWidget);
+      expect(find.text(kNexusScanQrLabel), findsOneWidget);
+      expect(paired.contains(_kettle.id), isFalse,
+          reason: 'discovery alone can never create a pairing');
+      expect(paired.devices.any((PairedDevice d) => d.id == _kettle.id), isFalse);
     });
 
-    testWidgets('forgetting a heard device removes it from Nearby too', (
+    testWidgets('forgetting a paired device removes it from Nearby too', (
       tester,
     ) async {
       final _FakeNearby nearby = _FakeNearby(<DiscoveredDevice>[_kettle]);
       NearbyDevices.debugOverride = () => nearby;
       addTearDown(NearbyDevices.debugReset);
+      paired.add(
+        PairInvite(
+          deviceName: _kettle.name,
+          deviceId: _kettle.id,
+          publicKey: 'kettle-key',
+          addresses: <String>[_kettle.address],
+          port: _kettle.port,
+        ),
+      );
       await _pumpDevices(tester, paired: paired);
-
-      // Pair it by tapping the Nearby row, then forget it: the paired row goes
-      // away, and so must the Nearby row — otherwise the next announcement puts
-      // the deleted device back on screen a second later.
-      final Finder heardRow = find.byKey(
-        ValueKey<String>('nearby-${_kettle.id}'),
-      );
-      await _revealDevices(tester, heardRow);
-      await tester.tap(heardRow);
-      await tester.pumpAndSettle();
-      // Paired rows and Nearby rows are different sections, so the same device
-      // that moved up is no longer listed as heard-but-unpaired.
-      expect(
-        find.byKey(ValueKey<String>('nearby-${_kettle.id}')),
-        findsNothing,
-      );
 
       await tester.tap(find.byKey(ValueKey<String>('forget-${_kettle.id}')));
       await tester.pumpAndSettle();
@@ -832,11 +820,15 @@ void main() {
       final PairInvite? parsed = PairInvite.parse(
         tester.state<PairQrPageState>(find.byType(PairQrPage)).currentPayload,
       );
-      // Both secrets in one code: the transfer token under `code`, and the
-      // five-minute mesh code under `mesh_code` with the port it dials.
-      expect(parsed?.code, isNotEmpty);
+      // The QR carries the short-lived mesh code, never the long-lived file
+      // transfer token: that token is exchanged inside the encrypted pairing.
+      expect(parsed?.code, isEmpty);
       expect(parsed?.meshCode, isNotEmpty);
       expect(parsed?.meshCode, isNot(parsed?.code));
+      expect(
+        tester.state<PairQrPageState>(find.byType(PairQrPage)).currentPayload,
+        isNot(contains('FILE-TOKEN')),
+      );
       expect(parsed?.meshPort, 51820);
       expect(parsed?.port, kFileTransferPort);
       expect(find.text(kNexusQrValidity), findsOneWidget);
@@ -916,9 +908,15 @@ void main() {
             .currentPayload,
       );
       expect(parsed?.deviceId, _me.id);
-      expect(parsed?.code, 'FILE-TOKEN');
+      expect(parsed?.code, isEmpty);
       expect(parsed?.meshCode, isNotEmpty);
       expect(parsed?.meshCode, isNot(parsed?.code));
+      expect(
+        tester
+            .state<PairPhonePageState>(find.byType(PairPhonePage))
+            .currentPayload,
+        isNot(contains('FILE-TOKEN')),
+      );
       expect(parsed?.meshPort, 51820);
     });
 
@@ -983,6 +981,11 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text(kNexusScanQrLabel));
       await tester.pumpAndSettle();
+      // Round 59: a fresh pairing asks what the device may do before the
+      // notice. Save with nothing ticked: the new device starts with no access.
+      expect(find.byKey(const ValueKey<String>('pair-scope-sheet')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey<String>('pair-scope-save')));
+      await tester.pumpAndSettle();
 
       expect(find.text('Paired with Ocean Phone'), findsOneWidget);
       // The row is in the list behind the notice, and it is there because the
@@ -1011,6 +1014,11 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text(kNexusScanQrLabel));
         await tester.pumpAndSettle();
+        final Finder save = find.byKey(const ValueKey<String>('pair-scope-save'));
+        if (save.evaluate().isNotEmpty) {
+          await tester.tap(save);
+          await tester.pumpAndSettle();
+        }
       }
 
       expect(find.text('Ocean Phone is already paired.'), findsOneWidget);

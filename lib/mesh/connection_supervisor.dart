@@ -108,6 +108,7 @@ class ConnectionSupervisor extends ChangeNotifier {
     required this.transport,
     this.networkChanges,
     DateTime Function()? clock,
+    this.onNetworkChange,
     this.tickInterval = const Duration(seconds: 1),
     this.heartbeatInterval = const Duration(seconds: 3),
     this.heartbeatTimeout = const Duration(seconds: 9),
@@ -122,7 +123,12 @@ class ConnectionSupervisor extends ChangeNotifier {
   /// Where a network change is heard (see `mesh/connectivity_monitor.dart`).
   /// Null off Android, where nothing reports one: the heartbeat's timeout is
   /// then the only thing that notices a dead link.
-  final Stream<void>? networkChanges;
+  final Stream<bool>? networkChanges;
+
+  /// Called before every network-change pass so the transport can forget
+  /// routes from the network that just went away (cached sockets, stale
+  /// addresses) even when the link has not been marked down yet.
+  final void Function()? onNetworkChange;
 
   /// How often the supervisor looks at the links. [start] runs the timer;
   /// tests pass a value no real timer reaches and drive [tick] by hand.
@@ -153,8 +159,14 @@ class ConnectionSupervisor extends ChangeNotifier {
 
   final Map<String, _LinkState> _links = {};
   Timer? _timer;
-  StreamSubscription<void>? _subscription;
+  StreamSubscription<bool>? _subscription;
   bool _running = false;
+
+  /// When the default network was lost, if it is gone now. It makes every
+  /// observation older than the loss stale, so a link cannot come back just
+  /// because the old heartbeat window has not expired yet — it needs a real
+  /// frame or handshake after the network returns.
+  DateTime? _networkLostAt;
   bool _ticking = false;
 
   /// Whether the supervisor is watching. The Android foreground service keeps
@@ -193,10 +205,13 @@ class ConnectionSupervisor extends ChangeNotifier {
   Future<void> start() async {
     if (_running) return;
     _running = true;
-    _subscription = networkChanges?.listen((_) {
-      unawaited(onNetworkChanged());
+    _subscription = networkChanges?.listen((bool available) {
+      unawaited(onNetworkChanged(available: available));
     });
-    _timer = Timer.periodic(tickInterval, (_) => unawaited(tick(reason: 'timer')));
+    _timer = Timer.periodic(
+      tickInterval,
+      (_) => unawaited(tick(reason: 'timer')),
+    );
     // Look now rather than a tick from now: a mesh that starts next to a
     // device it has paired with should not spend its first second "offline".
     await tick(reason: 'start');
@@ -213,6 +228,7 @@ class ConnectionSupervisor extends ChangeNotifier {
     _subscription = null;
     final had = _links.isNotEmpty;
     _links.clear();
+    _networkLostAt = null;
     if (had) notifyListeners();
   }
 
@@ -220,8 +236,28 @@ class ConnectionSupervisor extends ChangeNotifier {
   /// a network that no longer exists, so throw the waits away and try at once.
   /// A 60 s wait for a WiFi that is already back would be exactly the kind of
   /// silent delay this class exists to remove.
-  Future<void> onNetworkChanged() async {
+  Future<void> onNetworkChanged({bool available = true}) async {
     if (!_running) return;
+    onNetworkChange?.call();
+    if (!available) {
+      _networkLostAt = _clock();
+      var changed = false;
+      for (final state in _links.values) {
+        if (state.up) {
+          state.up = false;
+          changed = true;
+        }
+        state.attempts = 0;
+        state.nextAttemptAt = null;
+        state.lastBeatAt = null;
+      }
+      debugPrint(
+        '$supervisorLogTag: network lost - marking ${_links.length} '
+        'link(s) offline at once',
+      );
+      if (changed) notifyListeners();
+      return;
+    }
     debugPrint(
       '$supervisorLogTag: network changed - resetting ${_links.length} '
       'wait(s) and retrying now',
@@ -230,6 +266,8 @@ class ConnectionSupervisor extends ChangeNotifier {
       state.attempts = 0;
       state.nextAttemptAt = null;
       state.lastBeatAt = null;
+      // A link marked down by the loss must prove itself again. It stays down
+      // until a frame after the loss moves lastHeardAt.
     }
     await tick(reason: 'network-change');
   }
@@ -267,8 +305,14 @@ class ConnectionSupervisor extends ChangeNotifier {
           () => _LinkState(name: peer.name),
         );
         state.name = peer.name;
-        final seen = transport.lastHeardAt(peer.id);
-        state.lastHeard = seen;
+        final DateTime? heard = transport.lastHeardAt(peer.id);
+        final DateTime? lostAt = _networkLostAt;
+        // Proof from before the network dropped proves nothing about the new
+        // network: require a fresh frame/handshake after the loss.
+        final seen = lostAt != null && heard != null && !heard.isAfter(lostAt)
+            ? null
+            : heard;
+        state.lastHeard = heard;
         final silence = seen == null ? null : now.difference(seen);
 
         if (silence != null && silence <= heartbeatTimeout) {
@@ -310,7 +354,7 @@ class ConnectionSupervisor extends ChangeNotifier {
           final why = silence == null
               ? 'never heard from it'
               : '${silence.inSeconds}s of silence, past the '
-                  '${heartbeatTimeout.inSeconds}s heartbeat timeout';
+                    '${heartbeatTimeout.inSeconds}s heartbeat timeout';
           debugPrint('$supervisorLogTag: peer ${peer.id} is down - $why');
         }
         final due = state.nextAttemptAt;

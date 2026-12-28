@@ -24,9 +24,7 @@ class PlanFastPath {
 
   /// A fast path that never plans anything: for a test, or a call site, that
   /// wants every ask to go through the model.
-  const PlanFastPath.off()
-    : enabled = false,
-      currentConnection = null;
+  const PlanFastPath.off() : enabled = false, currentConnection = null;
 
   final String? Function()? currentConnection;
 
@@ -128,7 +126,10 @@ class PlanFastPath {
     }
     final connection = _connection();
     if (connection == null) {
-      return _question(goal, 'Which Wi-Fi connection should I change the band on?');
+      return _question(
+        goal,
+        'Which Wi-Fi connection should I change the band on?',
+      );
     }
     return _changePlan(
       goal: goal,

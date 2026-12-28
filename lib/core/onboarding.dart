@@ -12,8 +12,7 @@
 // through is a screen standing between the user and the app they already met.
 library;
 
-import 'package:flutter/foundation.dart'
-    show debugPrint, visibleForTesting;
+import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Whether the first-run screen has been shown and answered.
@@ -42,7 +41,7 @@ abstract final class Onboarding {
     try {
       return (await SharedPreferences.getInstance()).getBool(key) ?? false;
     } on Object catch (error) {
-      debugPrint('ONBOARDING: no preferences store ($error)');
+      debugPrint('ONBOARDING: no preferences store (${error.runtimeType})');
       return true;
     }
   }
@@ -55,7 +54,7 @@ abstract final class Onboarding {
     try {
       await (await SharedPreferences.getInstance()).setBool(key, true);
     } on Object catch (error) {
-      debugPrint('ONBOARDING: could not record it ($error)');
+      debugPrint('ONBOARDING: could not record it (${error.runtimeType})');
     }
   }
 }

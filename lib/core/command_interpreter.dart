@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'agent_contract.dart';
 import 'intent.dart';
+import 'multilingual_commands.dart';
 
 /// How an input was understood. These are genuinely different findings, and
 /// collapsing any two of them loses something a caller needs:
@@ -85,10 +86,7 @@ class InterpretResult {
       );
 
   factory InterpretResult.unsupported(String explanation) =>
-      InterpretResult._(
-        InterpretOutcome.unsupported,
-        explanation: explanation,
-      );
+      InterpretResult._(InterpretOutcome.unsupported, explanation: explanation);
 
   factory InterpretResult.unknown() =>
       const InterpretResult._(InterpretOutcome.unknown);
@@ -255,9 +253,10 @@ class CommandInterpreter {
     Map<String, String> candidates,
   ) {
     if (normalizedInput.length < 6) return null;
-    final List<String> inputDigits = RegExp(
-      r'\d+',
-    ).allMatches(normalizedInput).map((RegExpMatch m) => m.group(0)!).toList();
+    final List<String> inputDigits = RegExp(r'\d+')
+        .allMatches(normalizedInput)
+        .map((RegExpMatch m) => m.group(0)!)
+        .toList();
     final List<String> inputTokens = normalizedInput.split(' ');
     String? bestMeaning;
     var bestScore = 0.0;
@@ -265,9 +264,10 @@ class CommandInterpreter {
       final candidate = normalizePhrase(entry.key);
       if (candidate == normalizedInput) continue;
       // A different number is a different request (10 minutes is not 5).
-      final List<String> candidateDigits = RegExp(
-        r'\d+',
-      ).allMatches(candidate).map((RegExpMatch m) => m.group(0)!).toList();
+      final List<String> candidateDigits = RegExp(r'\d+')
+          .allMatches(candidate)
+          .map((RegExpMatch m) => m.group(0)!)
+          .toList();
       if (inputDigits.isNotEmpty &&
           candidateDigits.join(',') != inputDigits.join(',')) {
         continue;
@@ -316,34 +316,113 @@ class CommandInterpreter {
   /// "dollars", "quid", "yen", "euros"… A conversion only qualifies when
   /// both sides are known, so "2 points in the game" never becomes one.
   static const Set<String> _currencyWords = {
-    'usd', 'dollar', 'dollars', 'buck', 'bucks',
-    'eur', 'euro', 'euros',
-    'gbp', 'pound', 'pounds', 'quid', 'quids',
-    'jpy', 'yen', 'yens',
-    'chf', 'franc', 'francs',
-    'cad', 'aud', 'cny', 'yuan', 'renminbi', 'inr', 'rupee', 'rupees',
-    'btc', 'bitcoin', 'bitcoins',
+    'usd',
+    'dollar',
+    'dollars',
+    'buck',
+    'bucks',
+    'eur',
+    'euro',
+    'euros',
+    'gbp',
+    'pound',
+    'pounds',
+    'quid',
+    'quids',
+    'jpy',
+    'yen',
+    'yens',
+    'chf',
+    'franc',
+    'francs',
+    'cad',
+    'aud',
+    'cny',
+    'yuan',
+    'renminbi',
+    'inr',
+    'rupee',
+    'rupees',
+    'btc',
+    'bitcoin',
+    'bitcoins',
   };
 
   /// Unit words the converter knows (mirrors _convertUnit's table):
   /// length, weight, temperature, speed and volume.
   static const Set<String> _unitWords = {
-    'km', 'kilometer', 'kilometers', 'm', 'meter', 'meters',
-    'cm', 'centimeter', 'centimeters', 'mm', 'millimeter', 'millimeters',
-    'mile', 'miles', 'mi', 'yard', 'yards', 'yd', 'foot', 'feet', 'ft',
-    'inch', 'inches', 'kg', 'kilogram', 'kilograms', 'g', 'gram', 'grams',
-    'mg', 'milligram', 'milligrams', 'lb', 'lbs', 'pound', 'pounds',
-    'ounce', 'ounces', 'oz', 'stone', 'stones',
-    'c', 'celsius', 'f', 'fahrenheit', 'k', 'kelvin',
-    'kmh', 'kph', 'km/h', 'mph',
-    'liter', 'liters', 'litre', 'litres', 'l', 'gallon', 'gallons',
-    'cup', 'cups', 'pint', 'pints', 'quart', 'quarts',
+    'km',
+    'kilometer',
+    'kilometers',
+    'm',
+    'meter',
+    'meters',
+    'cm',
+    'centimeter',
+    'centimeters',
+    'mm',
+    'millimeter',
+    'millimeters',
+    'mile',
+    'miles',
+    'mi',
+    'yard',
+    'yards',
+    'yd',
+    'foot',
+    'feet',
+    'ft',
+    'inch',
+    'inches',
+    'kg',
+    'kilogram',
+    'kilograms',
+    'g',
+    'gram',
+    'grams',
+    'mg',
+    'milligram',
+    'milligrams',
+    'lb',
+    'lbs',
+    'pound',
+    'pounds',
+    'ounce',
+    'ounces',
+    'oz',
+    'stone',
+    'stones',
+    'c',
+    'celsius',
+    'f',
+    'fahrenheit',
+    'k',
+    'kelvin',
+    'kmh',
+    'kph',
+    'km/h',
+    'mph',
+    'liter',
+    'liters',
+    'litre',
+    'litres',
+    'l',
+    'gallon',
+    'gallons',
+    'cup',
+    'cups',
+    'pint',
+    'pints',
+    'quart',
+    'quarts',
   };
 
   /// True when [from]/[to] are symbols or known unit/currency words.
   static bool _knownConvertWords(String from, String to) {
     bool known(String w) =>
-        w == r'$' || w == '€' || w == '£' ||
+        w == r'$' ||
+        w == '€' ||
+        w == '£' ||
         _currencyWords.contains(w.toLowerCase()) ||
         _unitWords.contains(w.toLowerCase());
     return known(from) && known(to);
@@ -649,7 +728,9 @@ class CommandInterpreter {
   }
 
   InterpretResult interpret(String input) {
-    final norm = segmentUnspaced(normalizePhrase(input));
+    final norm = segmentUnspaced(
+      normalizePhrase(canonicalMultilingualCommand(input)),
+    );
 
     // --- Greetings
     if (_oneOf(norm, const [
@@ -701,7 +782,8 @@ class CommandInterpreter {
     ).firstMatch(norm);
     if (setName != null) {
       final name = _titleCase(setName.group(1)!.trim());
-      final isPlausible = name.isNotEmpty &&
+      final isPlausible =
+          name.isNotEmpty &&
           name.length <= 32 &&
           !RegExp(
             r'^(?:tomorrow|later|tonight|back|soon|now|again|when|'
@@ -947,9 +1029,7 @@ class CommandInterpreter {
       final place = IntentArgs.cleanWeatherPlace(
         weather.group(1)?.trim() ?? weather.group(2)?.trim() ?? '',
       );
-      final rainy = RegExp(
-        r'rain|pleuvoir|pleut',
-      ).hasMatch(norm);
+      final rainy = RegExp(r'rain|pleuvoir|pleut').hasMatch(norm);
       return InterpretResult.matched(
         ParsedCommand(
           action: AgentActions.weatherGet,
@@ -973,12 +1053,7 @@ class CommandInterpreter {
         ParsedCommand(
           action: AgentActions.appDefault,
           target: 'local',
-          arguments: {
-            'verb': verb,
-            'domain': domain,
-            'app': app,
-            'name': name,
-          },
+          arguments: {'verb': verb, 'domain': domain, 'app': app, 'name': name},
         ),
       );
     }
@@ -1088,20 +1163,23 @@ class CommandInterpreter {
       // question — but "what is on netflix" is not. Only treat it as a
       // calendar read when nothing follows or a calendar-ish word does;
       // otherwise fall through to the other rules.
-      final isCalendarRest = rest.isEmpty ||
-          rest.contains(RegExp(
-            r'calendar|agenda|schedule|calendrier|tomorrow|demain|week|semaine',
-          ));
+      final isCalendarRest =
+          rest.isEmpty ||
+          rest.contains(
+            RegExp(
+              r'calendar|agenda|schedule|calendrier|tomorrow|demain|week|semaine',
+            ),
+          );
       if (prefix != 'what is on' || isCalendarRest) {
         final when = rest.contains('tomorrow') || rest.contains('demain')
             ? 'tomorrow'
             : (rest.contains('week') ||
-                    rest.contains('semaine') ||
-                    RegExp(
-                      r'(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)',
-                    ).hasMatch(rest))
-                ? 'week'
-                : 'today';
+                  rest.contains('semaine') ||
+                  RegExp(
+                    r'(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)',
+                  ).hasMatch(rest))
+            ? 'week'
+            : 'today';
         return InterpretResult.matched(
           ParsedCommand(
             action: AgentActions.calendarRead,
@@ -1158,7 +1236,10 @@ class CommandInterpreter {
       'ma liste',
     ])) {
       return InterpretResult.matched(
-        const ParsedCommand(action: AgentActions.shoppingListGet, target: 'local'),
+        const ParsedCommand(
+          action: AgentActions.shoppingListGet,
+          target: 'local',
+        ),
       );
     }
 
@@ -1170,16 +1251,12 @@ class CommandInterpreter {
     ).firstMatch(norm);
     if (sun != null) {
       final which = sun.group(1) ?? sun.group(2) ?? '';
-      final isRise =
-          which.contains('rise') || which.contains('leve');
+      final isRise = which.contains('rise') || which.contains('leve');
       return InterpretResult.matched(
         ParsedCommand(
           action: AgentActions.weatherGet,
           target: 'local',
-          arguments: {
-            'place': '',
-            'kind': isRise ? 'sunrise' : 'sunset',
-          },
+          arguments: {'place': '', 'kind': isRise ? 'sunrise' : 'sunset'},
         ),
       );
     }
@@ -1187,7 +1264,8 @@ class CommandInterpreter {
     // --- Timezone questions ("what time is it in tokyo") — a curated
     // city map answers inline via a live time service; unmapped places
     // honestly fall back to a web search.
-    final tz = RegExp(r'^what time is it in (.+)$').firstMatch(norm) ??
+    final tz =
+        RegExp(r'^what time is it in (.+)$').firstMatch(norm) ??
         RegExp(r'^quelle heure est il (?:a|dans|en) (.+)$').firstMatch(norm);
     if (tz != null) {
       return InterpretResult.matched(
@@ -1563,9 +1641,16 @@ class CommandInterpreter {
       'show timers',
       'show my timers',
       'show the timers',
+      'show the timer',
+      'show my timer',
       'open my timers',
       'open the timers',
+      'open timers',
+      'open timer',
+      'open the timer',
+      'open my timer',
       'view my timers',
+      'view the timer',
       'liste des minuteurs',
       'montre mes minuteurs',
     ])) {
@@ -1806,10 +1891,7 @@ class CommandInterpreter {
         ParsedCommand(
           action: AgentActions.memoryQuestion,
           target: 'local',
-          arguments: {
-            'topic': whyKnow.group(1)!.trim(),
-            'kind': 'provenance',
-          },
+          arguments: {'topic': whyKnow.group(1)!.trim(), 'kind': 'provenance'},
         ),
       );
     }
@@ -2061,9 +2143,9 @@ class CommandInterpreter {
 
     // --- Volume to a level: "volume 50" / "set volume to 50%" — Siri's
     // numeric phrasing, mapped to a set mode the executor can honor.
-    final volumeNum = RegExp(
-      r'^(?:set )?(?:the )?volume (?:to |at )?(\d{1,3})(?:\s*%)?$',
-    ).firstMatch(norm) ??
+    final volumeNum =
+        RegExp(r'^(?:set )?(?:the )?volume (?:to |at )?(\d{1,3})(?:\s*%)?$')
+            .firstMatch(norm) ??
         RegExp(r'^mets (?:le |la )?volume (?:a|sur) (\d{1,3})(?:\s*%)?$')
             .firstMatch(norm);
     if (volumeNum != null) {
@@ -2350,10 +2432,7 @@ class CommandInterpreter {
         return InterpretResult.needsInfo(
           'call.contact',
           AgentAsks.whoToCall,
-          const ParsedCommand(
-            action: AgentActions.callPlace,
-            target: 'local',
-          ),
+          const ParsedCommand(action: AgentActions.callPlace, target: 'local'),
         );
       }
       return InterpretResult.matched(
@@ -2561,7 +2640,7 @@ class CommandInterpreter {
     const fileFetchVerbs = 'get|fetch|send me|copy';
     final fileFromDevice = RegExp(
       '^($fileFetchVerbs) (?:the |a )?'
-      r'([\w][\w .\-]*\.[a-z0-9]{1,8}) from (?:my |the |your )?(.+)$',
+      r'([\w\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF][\w\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF .\-]*\.[a-z0-9]{1,8}) from (?:my |the |your )?(.+)$',
     ).firstMatch(norm);
     if (fileFromDevice != null) {
       return InterpretResult.matched(
@@ -2577,7 +2656,7 @@ class CommandInterpreter {
     }
     final fileNoDevice = RegExp(
       '^($fileFetchVerbs) (?:the |a )?'
-      r'([\w][\w .\-]*\.[a-z0-9]{1,8})$',
+      r'([\w\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF][\w\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF .\-]*\.[a-z0-9]{1,8})$',
     ).firstMatch(norm);
     if (fileNoDevice != null) {
       final filename = fileNoDevice.group(2)!.trim();
@@ -2641,7 +2720,8 @@ class CommandInterpreter {
       // be a value. "send this to my PC" names a demonstrative with no referent,
       // and "send to mary jane on my phone" names a recipient — neither is
       // text, so neither may become the text pushed to every paired device.
-      final isValue = !IntentArgs.isUnattachedValue(text) &&
+      final isValue =
+          !IntentArgs.isUnattachedValue(text) &&
           !IntentArgs.carriesRecipient(text);
       return InterpretResult.matched(
         ParsedCommand(
@@ -2803,7 +2883,6 @@ class CommandInterpreter {
       'previous',
       'previous track',
       'previous song',
-      'go back',
       'last track',
       'last song',
       'back a track',
@@ -2851,20 +2930,27 @@ class CommandInterpreter {
     // ("love on the brain on spotify" → "love on the brain"), then a
     // lenient split for an empty title ("play on spotify").
     final appTarget =
-        _appTargetAtLast(norm,
-            prefix: _playPrefix, connector: _musicConnectors, apps: musicApps) ??
-            _appTargetAtFirst(norm,
-                prefix: _playPrefix,
-                connector: _musicConnectors,
-                apps: musicApps,
-                allowEmptyTitle: true);
+        _appTargetAtLast(
+          norm,
+          prefix: _playPrefix,
+          connector: _musicConnectors,
+          apps: musicApps,
+        ) ??
+        _appTargetAtFirst(
+          norm,
+          prefix: _playPrefix,
+          connector: _musicConnectors,
+          apps: musicApps,
+          allowEmptyTitle: true,
+        );
     if (appTarget != null) {
       final (song, app) = appTarget;
       // A generic "some music"-style song part — or a pronoun with no
       // resolvable context ("play it on spotify") — opens the player
       // itself; a named song deep-links into its search. Searching for the
       // literal word "it" would be nonsense.
-      final generic = song.isEmpty ||
+      final generic =
+          song.isEmpty ||
           song == 'my playlist' ||
           song == 'playlist' ||
           song == 'it' ||
@@ -2885,7 +2971,8 @@ class CommandInterpreter {
     // "play my playlist" stays a control command (no library search); a
     // named song or vibe searches the real catalog (Deezer, free API) and
     // opens the top hit — never a fake "playing!".
-    final playQuery = RegExp(r'^play (.+)$').firstMatch(norm) ??
+    final playQuery =
+        RegExp(r'^play (.+)$').firstMatch(norm) ??
         RegExp(r'^joue (?:moi )?(?:ma |la |de la )?(.+)$').firstMatch(norm);
     if (playQuery != null) {
       var target = playQuery.group(1)!.trim();
@@ -2934,7 +3021,8 @@ class CommandInterpreter {
     }
 
     // "wake me up at 7" — Siri's phrasing for setting an alarm.
-    final wake = RegExp(r'^wake me (?:up )?(?:at|for)? ?(.+)$').firstMatch(norm);
+    final wake = RegExp(r'^wake me (?:up )?(?:at|for)? ?(.+)$')
+        .firstMatch(norm);
     if (wake != null) {
       final parsed = parseClockTime(wake.group(1)!.trim());
       if (parsed != null) {
@@ -3051,7 +3139,8 @@ class CommandInterpreter {
     final convert = RegExp(
       r'^(?:convert|convertis|how (?:many|much)|what is) (\d+(?:\.\d+)?)\s*(\$|€|£|\w+)\s+(?:to|in|into|en|vers) (\$|€|£|\w+)$',
     ).firstMatch(norm);
-    if (convert != null && _knownConvertWords(convert.group(2)!, convert.group(3)!)) {
+    if (convert != null &&
+        _knownConvertWords(convert.group(2)!, convert.group(3)!)) {
       return InterpretResult.matched(
         ParsedCommand(
           action: AgentActions.unitConvert,
@@ -3201,9 +3290,55 @@ class CommandInterpreter {
   }
 
   static int? parseDurationSeconds(String raw) {
+    // Spoken durations are often words: "five minutes", "an hour". Turn the
+    // small number words into digits first, so the one parser below handles
+    // both "5 minutes" and "five minutes".
+    String text = raw.trim().toLowerCase();
+    const Map<String, int> ones = <String, int>{
+      'one': 1,
+      'two': 2,
+      'three': 3,
+      'four': 4,
+      'five': 5,
+      'six': 6,
+      'seven': 7,
+      'eight': 8,
+      'nine': 9,
+      'ten': 10,
+      'eleven': 11,
+      'twelve': 12,
+      'thirteen': 13,
+      'fourteen': 14,
+      'fifteen': 15,
+      'sixteen': 16,
+      'seventeen': 17,
+      'eighteen': 18,
+      'nineteen': 19,
+      'twenty': 20,
+      'thirty': 30,
+      'forty': 40,
+      'fifty': 50,
+      'sixty': 60,
+    };
+    text = text.replaceAllMapped(
+      RegExp(
+        r'\b(twenty|thirty|forty|fifty)[\s-]+(one|two|three|four|five|six|seven|eight|nine)\b',
+      ),
+      (Match m) => '${ones[m.group(1)!]! + ones[m.group(2)!]!}',
+    );
+    text = text.replaceAllMapped(
+      RegExp('\\b(${ones.keys.join('|')})\\b'),
+      (Match m) => '${ones[m.group(1)!]!}',
+    );
+    text = text.replaceAllMapped(
+      RegExp(
+        r'\b(?:a|an)\s+(?=(?:hours?|hrs?|min(?:utes?)?|seconds?|secs?)\b)',
+      ),
+      (_) => '1 ',
+    );
     final matches = RegExp(
       r'(\d+)\s*(hours?|hrs?|h|min(?:utes?)?|m|seconds?|secs?|s)\b',
-    ).allMatches(raw.trim().toLowerCase()).toList();
+    ).allMatches(text).toList();
     if (matches.isEmpty) return null;
     var total = 0;
     for (final m in matches) {
@@ -3286,7 +3421,8 @@ class CommandInterpreter {
   }) {
     final gap = allowEmptyTitle ? ' ?' : ' ';
     final lead = prefix.isEmpty ? '' : gap;
-    final m = RegExp('^$prefix$lead(.*?)$gap$connector (.+)\$').firstMatch(text);
+    final m = RegExp('^$prefix$lead(.*?)$gap$connector (.+)\$')
+        .firstMatch(text);
     if (m == null) return null;
     final app = _appFor(m.group(2)!, apps);
     return app == null ? null : (m.group(1)!.trim(), app);
@@ -3304,8 +3440,7 @@ class CommandInterpreter {
       r'(?: for (music|musique|navigation|directions|nav|calendar|calendrier))?$',
     ).firstMatch(norm);
     if (set != null) {
-      final target =
-          _resolveDefaultApp(set.group(1)!.trim(), set.group(2));
+      final target = _resolveDefaultApp(set.group(1)!.trim(), set.group(2));
       if (target == null) return null;
       final (domain, app, name) = target;
       return ('set', domain, app, name);
@@ -3318,8 +3453,7 @@ class CommandInterpreter {
       r'(?: for (music|musique|navigation|directions|nav|calendar|calendrier))?$',
     ).firstMatch(norm);
     if (clear != null) {
-      final target =
-          _resolveDefaultApp(clear.group(1)!.trim(), clear.group(2));
+      final target = _resolveDefaultApp(clear.group(1)!.trim(), clear.group(2));
       if (target == null) return null;
       final (domain, app, name) = target;
       return ('clear', domain, app, name);
@@ -3355,11 +3489,11 @@ class CommandInterpreter {
       .join(' ');
 
   bool _domainMatches(String hint, String domain) => switch (hint) {
-        'music' || 'musique' => domain == 'music',
-        'navigation' || 'directions' || 'nav' => domain == 'navigation',
-        'calendar' || 'calendrier' => domain == 'calendar',
-        _ => true,
-      };
+    'music' || 'musique' => domain == 'music',
+    'navigation' || 'directions' || 'nav' => domain == 'navigation',
+    'calendar' || 'calendrier' => domain == 'calendar',
+    _ => true,
+  };
 
   /// Removes a device marker ("on my phone", "from my laptop") so it never
   /// becomes part of a contact name or a message draft — and returns nothing

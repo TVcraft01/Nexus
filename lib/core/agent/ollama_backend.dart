@@ -17,6 +17,8 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+import '../json_limit.dart';
+
 import '../local_ai_service.dart' show AiTurn;
 import '../text_generation_backend.dart';
 
@@ -67,11 +69,19 @@ class OllamaBackend implements TextGenerationBackend, StructuredGeneration {
     final String? cached = _resolved;
     if (cached != null) return cached;
 
-    final http.Response response;
+    final http.StreamedResponse response;
+    final String tagsBody;
     try {
+      final http.Request request = http.Request(
+        'GET',
+        Uri.parse('$baseUrl/api/tags'),
+      );
       response = await _client
-          .get(Uri.parse('$baseUrl/api/tags'))
+          .send(request)
           .timeout(const Duration(seconds: 5));
+      tagsBody = await readLimitedUtf8(
+        response.stream,
+      ).timeout(const Duration(seconds: 5));
     } catch (error) {
       throw OllamaUnavailable(
         'Ollama is not answering at $baseUrl (${_short(error)}). Start it, or '
@@ -83,9 +93,10 @@ class OllamaBackend implements TextGenerationBackend, StructuredGeneration {
         'Ollama answered ${response.statusCode} for /api/tags.',
       );
     }
-    final List<({String name, int size})> installed = <({String name, int size})>[];
+    final List<({String name, int size})> installed =
+        <({String name, int size})>[];
     try {
-      final Object? decoded = jsonDecode(response.body);
+      final Object? decoded = decodeLimitedJson(tagsBody);
       if (decoded is Map) {
         for (final Object? entry
             in (decoded['models'] as List?) ?? const <Object?>[]) {
@@ -128,24 +139,26 @@ class OllamaBackend implements TextGenerationBackend, StructuredGeneration {
     calls++;
     final String chosen = await resolveModel();
 
-    final http.Response response;
+    final http.StreamedResponse response;
+    final String replyBody;
     try {
-      response = await _client
-          .post(
-            Uri.parse('$baseUrl/api/generate'),
-            headers: const <String, String>{'content-type': 'application/json'},
-            body: jsonEncode(<String, Object?>{
-              'model': chosen,
-              'prompt': _withHistory(prompt, history),
-              'stream': false,
-              'format': ?schema,
-              'options': <String, Object?>{
-                'temperature': 0.1,
-                'num_predict': 500,
-              },
-            }),
-          )
-          .timeout(timeout);
+      final http.Request request = http.Request(
+        'POST',
+        Uri.parse('$baseUrl/api/generate'),
+      )
+        ..headers['content-type'] = 'application/json'
+        ..body = jsonEncode(<String, Object?>{
+          'model': chosen,
+          'prompt': _withHistory(prompt, history),
+          'stream': false,
+          'format': ?schema,
+          'options': <String, Object?>{
+            'temperature': 0.1,
+            'num_predict': 500,
+          },
+        });
+      response = await _client.send(request).timeout(timeout);
+      replyBody = await readLimitedUtf8(response.stream).timeout(timeout);
     } catch (error) {
       throw OllamaUnavailable(
         'the model call to $baseUrl failed (${_short(error)}).',
@@ -158,7 +171,7 @@ class OllamaBackend implements TextGenerationBackend, StructuredGeneration {
     }
     final Object? decoded;
     try {
-      decoded = jsonDecode(response.body);
+      decoded = decodeLimitedJson(replyBody);
     } on FormatException {
       throw const OllamaUnavailable('Ollama’s reply was not readable JSON.');
     }

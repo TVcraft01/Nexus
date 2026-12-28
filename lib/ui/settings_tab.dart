@@ -41,6 +41,19 @@ const Key kNexusServerAgentRow = Key('nexus-server-agent-row');
 /// The switch that makes this phone listen for the wake word ("Nexus").
 const Key kNexusWakeWordToggle = Key('nexus-wake-word-toggle');
 
+/// The switch that keeps the wake word listening in the background service.
+const Key kNexusBackgroundListenToggle = Key(
+  'nexus-background-listen-toggle',
+);
+
+/// The row that explains and opens Android's battery optimization setting.
+const Key kNexusBatteryOptimizationRow = Key(
+  'nexus-battery-optimization-row',
+);
+
+/// The Voice & speech row that opens the voice training flow.
+const Key kNexusVoiceTrainingRow = Key('nexus-voice-training-row');
+
 /// The switch that offers the File manager tab. Off on a fresh install.
 const Key kNexusAdvancedRow = Key('nexus-advanced-row');
 
@@ -57,6 +70,13 @@ const Key kNexusDiscoveryStatusLine = Key('nexus-discovery-status-line');
 
 /// The Settings row that opens the per-device Permissions screen.
 const Key kNexusPermissionsRow = Key('nexus-permissions-row');
+
+/// The Settings row that erases every local Nexus key, token, chat,
+/// voiceprint, profile setting and log. Kept apart from the older Privacy row
+/// that only clears memory and chats: this one is the full local erase.
+const Key kNexusEraseLocalData = Key('nexus-erase-local-data');
+const String kNexusEraseLocalDataRow = 'Erase all local data';
+const String kNexusEraseLocalDataTitle = 'Erase all local Nexus data?';
 
 class SettingsTab extends StatefulWidget {
   const SettingsTab({
@@ -188,6 +208,17 @@ class _SettingsTabState extends State<SettingsTab> {
   int _versionTaps = 0;
   Timer? _versionTapReset;
 
+  /// True while the full local erase is running, so a double tap cannot run
+  /// two wipes at once.
+  bool _erasingAllLocalData = false;
+
+  /// Developer and test tools stay folded away until asked for.
+  bool _advancedOpen = false;
+
+  /// The PC's proactive help setting and log, shared by the three rows and
+  /// the pages they open.
+  late final ProactiveHelpController _proactive = ProactiveHelpController();
+
   void _versionTapped() {
     _versionTapReset?.cancel();
     _versionTapReset = Timer(const Duration(seconds: 3), () {
@@ -216,6 +247,7 @@ class _SettingsTabState extends State<SettingsTab> {
   @override
   void dispose() {
     _versionTapReset?.cancel();
+    _proactive.dispose();
     _choice.removeListener(_onModelChoiceChanged);
     // Only a controller this state made is this state's to free; the shell's
     // outlives the tab it lent it to.
@@ -255,6 +287,7 @@ class _SettingsTabState extends State<SettingsTab> {
     super.initState();
     unawaited(_refreshBrain());
     _choice.addListener(_onModelChoiceChanged);
+    _proactive.bind(widget.mesh);
   }
 
   @override
@@ -263,8 +296,12 @@ class _SettingsTabState extends State<SettingsTab> {
     // The tab was just opened again: re-read the brain, so the rows describe
     // the moment the user is looking at them rather than the moment the app
     // started. The number is a signal and never a value.
+    if (oldWidget.mesh != widget.mesh) {
+      _proactive.bind(widget.mesh);
+    }
     if (oldWidget.refreshEpoch != widget.refreshEpoch) {
       unawaited(_refreshBrain());
+      unawaited(_proactive.refresh());
     }
   }
 
@@ -365,17 +402,174 @@ class _SettingsTabState extends State<SettingsTab> {
   /// second request or stack two dialogs.
   bool _checkingUpdate = false;
 
-  /// Asks GitHub for the latest release, compares it with the installed
-  /// package's version, and then says one of three things: install it, you are
-  /// up to date, or the check itself could not be made.
-  ///
-  /// The version comes from `package_info_plus`, not from the `appVersion`
-  /// constant: the installed package is the only thing that can prove what is
-  /// running, and a forgotten constant is exactly how an app once offered users
-  /// the build they already had.
+  /// True while the PC update is downloading and being handed to Android.
+  bool _updatingFromPc = false;
+
+  void _notice(String text, {int seconds = 5}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(text),
+          duration: Duration(seconds: seconds),
+        ),
+      );
+  }
+
+  Future<void> _showPcUpdateError(String message) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const ValueKey<String>('pc-update-error'),
+        backgroundColor: dialogContext.ui.surface,
+        title: Text('Update failed', style: NexusType.rowTitle(dialogContext.ui)),
+        content: Text(
+          message,
+          key: const ValueKey<String>('pc-update-error-message'),
+          style: NexusType.rowMeta(dialogContext.ui).copyWith(height: 1.4),
+        ),
+        actions: <Widget>[
+          FilledButton(
+            key: const ValueKey<String>('pc-update-error-ok'),
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Downloads the signed update from the paired PC, checks its size and
+  /// sha256, then opens Android's installer. A bad file is deleted before the
+  /// installer is called and the phone stays on the old build.
+  Future<void> _installPcUpdate(
+    PairedDevice device,
+    PcUpdateInfo info,
+  ) async {
+    if (_updatingFromPc) return;
+    setState(() => _updatingFromPc = true);
+    final NavigatorState nav = Navigator.of(context, rootNavigator: true);
+    bool dialogOpen = true;
+    unawaited(
+      showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) => PopScope(
+          canPop: false,
+          child: AlertDialog(
+            key: const ValueKey<String>('pc-update-progress'),
+            backgroundColor: dialogContext.ui.surface,
+            content: Row(
+              children: <Widget>[
+                const SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2.5),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Text(
+                    'Downloading Nexus ${info.label} from your PC…',
+                    style: NexusType.rowMeta(
+                      dialogContext.ui,
+                    ).copyWith(height: 1.4),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ).whenComplete(() => dialogOpen = false),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    PcDownloadResult result;
+    try {
+      final String controlKey =
+          await widget.mesh?.controlKeyFor(device.id) ?? '';
+      result = await PcUpdate.download(
+        device,
+        info,
+        controlKey: controlKey,
+        onProgress: (double p) {
+          debugPrint('NEXUS update: downloading ${(p * 100).round()}%');
+        },
+      );
+    } catch (_) {
+      result = const PcDownloadResult.failed(
+        kBadDownloadMessage,
+        badDownload: true,
+      );
+    }
+    if (dialogOpen && nav.mounted) nav.pop();
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    if (!mounted) return;
+    setState(() => _updatingFromPc = false);
+    if (!result.ok || result.path == null) {
+      debugPrint('NEXUS update: refused — ${result.message}');
+      await _showPcUpdateError(result.message);
+      return;
+    }
+    await PcUpdate.markPendingInstall(info);
+    final UpdateApply outcome = await Updater.applyUpdate(result.path!);
+    if (!mounted) return;
+    if (outcome == UpdateApply.failed) {
+      await _showPcUpdateError(
+        'Could not open the Android installer. Try again.',
+      );
+      return;
+    }
+    final String? note = updateHandoffNote(outcome);
+    if (note != null) _notice(note);
+  }
+
+  /// On Android asks the paired PC first for a newer build and shows the PC
+  /// prompt. Without Wi-Fi it says so calmly; with no pairing it gives no
+  /// update prompt. Other platforms keep the GitHub release check.
   Future<void> _checkForUpdates() async {
-    if (_checkingUpdate) return;
+    if (_checkingUpdate || _updatingFromPc) return;
     setState(() => _checkingUpdate = true);
+
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      if (!await PcUpdate.isOnWifi()) {
+        if (!mounted) return;
+        setState(() => _checkingUpdate = false);
+        _notice('Connect to Wi-Fi to check your PC for updates.');
+        return;
+      }
+      final PairedDevice? device = PcUpdate.findPairedPcFor(
+        mesh: widget.mesh,
+      );
+      if (device == null) {
+        if (!mounted) return;
+        setState(() => _checkingUpdate = false);
+        _notice('No PC is paired. Pair your PC to get updates from it.');
+        return;
+      }
+      final int currentBuild = await installedAppBuildNumber();
+      final String controlKey =
+          await widget.mesh?.controlKeyFor(device.id) ?? '';
+      final PcUpdateInfo? pcInfo = await PcUpdate.fetchManifest(
+        device,
+        controlKey: controlKey,
+      );
+      if (!mounted) return;
+      setState(() => _checkingUpdate = false);
+      if (pcInfo == null) {
+        _notice(kPcUpdateOfflineMessage);
+        return;
+      }
+      if (pcInfo.versionCode <= currentBuild) {
+        _notice('Nexus is up to date!');
+        return;
+      }
+      final bool go = await showPcUpdatePrompt(context, pcInfo);
+      if (!mounted || !go) return;
+      await _installPcUpdate(device, pcInfo);
+      return;
+    }
+
     final String current = await installedAppVersion();
     final UpdateCheck check = await Updater.checkForUpdate(
       currentVersion: current,
@@ -386,29 +580,83 @@ class _SettingsTabState extends State<SettingsTab> {
     final UpdateInfo? info = check.info;
     if (info == null) {
       final String? failure = check.failure;
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(
-            content: Text(
-              failure == null
-                  ? 'Nexus is up to date!'
-                  : 'Could not check for updates — $failure',
-            ),
-            duration: const Duration(seconds: 3),
-          ),
-        );
+      _notice(
+        failure == null
+            ? 'Nexus is up to date!'
+            : 'Could not check for updates — $failure',
+        seconds: 3,
+      );
       return;
     }
 
     await showNexusUpdateDialog(context, info);
   }
 
+  /// Confirms, then erases every local trace Nexus owns on this device:
+  /// secure keys and tokens, paired state, chats, remembered facts,
+  /// attachments, voiceprint, profile/onboarding preferences and logs. Only
+  /// Nexus-owned names are removed; unrelated user files stay on disk.
+  Future<void> _confirmEraseAllLocalData() async {
+    if (_erasingAllLocalData) return;
+    final bool confirmed = await showNexusConfirm(
+      context,
+      title: kNexusEraseLocalDataTitle,
+      message:
+          'This erases every Nexus key, token, chat, voiceprint, profile '
+          'setting and log on this device. Unrelated files outside the '
+          'Nexus folder stay. This cannot be undone.',
+      confirmLabel: 'Erase everything',
+    );
+    if (!confirmed || !mounted) return;
+    setState(() => _erasingAllLocalData = true);
+    try {
+      final MeshService? mesh = widget.mesh;
+      if (mesh != null) {
+        try {
+          await mesh.stop();
+        } catch (_) {}
+      }
+      // Empty live copies first so the running UI reflects the erase and does
+      // not put the old data back on disk after the wipe.
+      try {
+        await ChatLog.instance.attach();
+        await ChatLog.instance.clearAll();
+      } catch (_) {}
+      try {
+        await MemoryService.instance.attach();
+        await MemoryService.instance.clear();
+      } catch (_) {}
+      await SystemPrompt.instance.clear();
+      CommandService.clearAllLiveMemory();
+      try {
+        await AttachmentStore.instance.clear();
+      } catch (_) {}
+      try {
+        await QueryLog.i.clear();
+      } catch (_) {}
+      await LocalWipe.eraseAll();
+      if (!mounted) return;
+      setState(() {});
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text(
+              'All local Nexus data erased. Restart Nexus to set up again.',
+            ),
+            duration: Duration(seconds: 3),
+          ),
+        );
+    } finally {
+      if (mounted) setState(() => _erasingAllLocalData = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
     return NexusTabBody(
-      title: 'Settings',
+      title: context.tr('Settings'),
       child: ListView(
         controller: _scroll,
         padding: const EdgeInsets.fromLTRB(
@@ -418,7 +666,7 @@ class _SettingsTabState extends State<SettingsTab> {
           28,
         ),
         children: <Widget>[
-          const NexusSectionLabel('Theme', first: true),
+          NexusSectionLabel(context.tr('Theme'), first: true),
           _ThemeRow(
             selected: widget.theme ?? NexusThemes.defaultTheme,
             customThemes: widget.customThemes,
@@ -427,8 +675,8 @@ class _SettingsTabState extends State<SettingsTab> {
             onCustomDeleted: widget.onCustomThemeDeleted,
           ),
           NexusRow(
-            title: 'Customization',
-            subtitle: 'App icon — and what else you can change',
+            title: context.tr('Customization'),
+            subtitle: context.tr('App icon — and what else you can change'),
             leading: const NexusIconTile(Icons.tune_rounded),
             trailing: const NexusChevron(),
             onTap: () => Navigator.of(context).push(
@@ -442,7 +690,7 @@ class _SettingsTabState extends State<SettingsTab> {
           // that is where a person looks for a transport, and its line is the
           // switch's own state, not a promise.
           if (widget.mesh?.irohLink != null) ...<Widget>[
-            const NexusSectionLabel('Network'),
+            NexusSectionLabel(context.tr('Network')),
             ListenableBuilder(
               listenable: widget.mesh!.irohLink!,
               builder: (BuildContext context, Widget? _) {
@@ -450,7 +698,9 @@ class _SettingsTabState extends State<SettingsTab> {
                 final bool on = link.enabled;
                 return NexusRow(
                   key: kNexusIrohReachRow,
-                  title: 'Reach this device from anywhere (iroh)',
+                  title: context.tr(
+                    'Reach this device from anywhere (iroh)',
+                  ),
                   subtitle: link.sentence,
                   leading: const NexusIconTile(Icons.public_rounded),
                   trailing: Switch(
@@ -473,51 +723,66 @@ class _SettingsTabState extends State<SettingsTab> {
           // is not shown), which is why this is a statement of what does work
           // and not an apology for what does not.
           if (DeviceCapabilities.current.isIOS) ...<Widget>[
-            const NexusSectionLabel('This phone'),
-            const NexusRow(
-              title: 'Light device',
-              subtitle:
-                  'Pairing, files, and clipboard work here. Your PC runs the '
-                  'heavy AI.',
-              leading: NexusIconTile(Icons.phone_iphone_rounded),
+            NexusSectionLabel(context.tr('This phone')),
+            NexusRow(
+              title: context.tr('Light device'),
+              subtitle: context.tr(
+                'Pairing, files, and clipboard work here. Your PC runs the '
+                'heavy AI.',
+              ),
+              leading: const NexusIconTile(Icons.phone_iphone_rounded),
             ),
-            const NexusRow(
-              title: 'Not on this phone',
-              subtitle:
-                  'Wake word, background sync, and remote control are not '
-                  'available.',
-              leading: NexusIconTile(Icons.info_outline_rounded),
+            NexusRow(
+              title: context.tr('Not on this phone'),
+              subtitle: context.tr(
+                'Wake word, background sync, and remote control are not '
+                'available.',
+              ),
+              leading: const NexusIconTile(Icons.info_outline_rounded),
             ),
           ],
           if (_voiceSupported) ...<Widget>[
-            const NexusSectionLabel('Voice'),
-            NexusRow(
-              title: 'Voice & speech',
-              subtitle: 'Replies, language, and microphone privacy',
-              leading: const NexusIconTile(Icons.graphic_eq_outlined),
-              trailing: const NexusChevron(),
-              onTap: () => Navigator.of(context).push(
-                MaterialPageRoute<void>(
-                  builder: (routeContext) =>
-                    _VoiceSettingsPage(mesh: widget.mesh),
-                ),
-              ),
-            ),
+            NexusSectionLabel(context.tr('Voice')),
+            _VoiceSettingsPage(mesh: widget.mesh),
           ],
-          const NexusSectionLabel('Privacy'),
+          ProactiveHelpRows(controller: _proactive, mesh: widget.mesh),
+          NexusSectionLabel(context.tr('Privacy')),
           NexusRow(
-            title: 'Privacy',
+            title: context.tr('Privacy'),
             // The page is no longer only about the microphone: it holds the
             // vault, so the row has to promise that too, or the one screen that
             // shows what Nexus remembers is found by accident.
-            subtitle: 'Voice, memory, and what stays on this device',
+            subtitle: context.tr(
+              'Voice, memory, and what stays on this device',
+            ),
             leading: const NexusIconTile(Icons.privacy_tip_outlined),
             trailing: const NexusChevron(),
             onTap: () => Navigator.of(context).push(
               MaterialPageRoute<void>(
-                builder: (routeContext) => const PrivacyPage(),
+                builder: (routeContext) => PrivacyPage(mesh: widget.mesh),
               ),
             ),
+          ),
+          NexusSectionLabel(context.tr('Reset')),
+          NexusRow(
+            key: kNexusEraseLocalData,
+            title: context.tr(kNexusEraseLocalDataRow),
+            subtitle: _erasingAllLocalData
+                ? context.tr('Erasing…')
+                : context.tr(
+                    'Delete keys, tokens, chats, voiceprint, profile and '
+                    'logs on this device',
+                  ),
+            leading: const NexusIconTile(Icons.delete_forever_outlined),
+            trailing: _erasingAllLocalData
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const NexusChevron(),
+            dangerTitle: true,
+            onTap: _erasingAllLocalData ? null : _confirmEraseAllLocalData,
           ),
           // Copy and paste across devices is the one capability here that acts
           // on its own the moment it is switched on, so what it does is said in
@@ -525,13 +790,14 @@ class _SettingsTabState extends State<SettingsTab> {
           // is the deliberate version of the same wire: one copy, now, without
           // waiting for the user to press Ctrl+C again.
           if (widget.mesh != null) ...<Widget>[
-            const NexusSectionLabel('Clipboard'),
+            NexusSectionLabel(context.tr('Clipboard')),
             NexusRow(
               key: kNexusClipboardSyncToggle,
-              title: 'Clipboard sync',
-              subtitle:
-                  'Send what you copy to paired devices — off until you turn '
-                  'it on',
+              title: context.tr('Clipboard sync'),
+              subtitle: context.tr(
+                'Send what you copy to paired devices — off until you turn '
+                'it on',
+              ),
               leading: const NexusIconTile(Icons.sync_rounded),
               trailing: Switch.adaptive(
                 value: widget.mesh!.store.clipboardSync,
@@ -546,8 +812,10 @@ class _SettingsTabState extends State<SettingsTab> {
             ),
             NexusRow(
               key: kNexusSendClipboard,
-              title: 'Send this clipboard',
-              subtitle: 'Copy text first, then send it to your paired devices',
+              title: context.tr('Send this clipboard'),
+              subtitle: context.tr(
+                'Copy text first, then send it to your paired devices',
+              ),
               leading: const NexusIconTile(Icons.send_rounded),
               // No chevron while it works: the row is a button that answers in
               // a snack bar, and a chevron would promise a page that never
@@ -571,50 +839,64 @@ class _SettingsTabState extends State<SettingsTab> {
           // is the right shape for someone who knows the path and the wrong
           // one for someone who does not. Sending a file never needed it:
           // "send this to my PC" stays in the chat, on the file itself.
-          const NexusSectionLabel('Advanced'),
-          AnimatedBuilder(
-            animation: AdvancedMode.instance,
-            builder: (BuildContext context, Widget? _) {
-              final bool on = AdvancedMode.instance.enabled;
-              return NexusRow(
-                key: kNexusAdvancedRow,
-                title: 'File manager',
-                subtitle: on
-                    ? 'On — Files is in the bar at the bottom'
-                    : 'Off — send files from the chat instead',
-                leading: const NexusIconTile(Icons.folder_outlined),
-                trailing: Switch(
-                  value: on,
-                  onChanged: (bool value) =>
-                      unawaited(AdvancedMode.instance.setEnabled(value)),
-                ),
-                // The whole row is the control, as it is for every other
-                // switch on this screen.
-                onTap: () =>
-                    unawaited(AdvancedMode.instance.setEnabled(!on)),
-              );
-            },
-          ),
-          const NexusSectionLabel('Connections'),
+          NexusSectionLabel(context.tr('Advanced')),
           NexusRow(
-            key: kNexusConnectionsRow,
-            title: 'Connections',
-            subtitle: 'What Nexus can do, and what it did lately',
-            leading: const NexusIconTile(Icons.hub_outlined),
-            trailing: const NexusChevron(),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(
-                builder: (routeContext) => const ConnectionsPage(),
+            key: const Key('nexus-advanced-toggle'),
+            title: context.tr('Advanced'),
+            subtitle: _advancedOpen
+                ? context.tr('Developer and test tools shown')
+                : context.tr('Developer and test tools'),
+            leading: const NexusIconTile(Icons.build_outlined),
+            trailing: Icon(
+              _advancedOpen
+                  ? Icons.expand_less_rounded
+                  : Icons.expand_more_rounded,
+              color: c.textMuted,
+            ),
+            onTap: () => setState(() => _advancedOpen = !_advancedOpen),
+          ),
+          if (_advancedOpen) ...<Widget>[
+            AnimatedBuilder(
+              animation: AdvancedMode.instance,
+              builder: (BuildContext context, Widget? _) {
+                final bool on = AdvancedMode.instance.enabled;
+                return NexusRow(
+                  key: kNexusAdvancedRow,
+                  title: context.tr('File manager'),
+                  subtitle: on
+                      ? context.tr('On — Files is in the bar at the bottom')
+                      : context.tr('Off — send files from the chat instead'),
+                  leading: const NexusIconTile(Icons.folder_outlined),
+                  trailing: Switch(
+                    value: on,
+                    onChanged: (bool value) =>
+                        unawaited(AdvancedMode.instance.setEnabled(value)),
+                  ),
+                  onTap: () =>
+                      unawaited(AdvancedMode.instance.setEnabled(!on)),
+                );
+              },
+            ),
+            NexusRow(
+              key: kNexusConnectionsRow,
+              title: context.tr('Connections'),
+              subtitle: context.tr('What Nexus can do, and what it did lately'),
+              leading: const NexusIconTile(Icons.hub_outlined),
+              trailing: const NexusChevron(),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (routeContext) => const ConnectionsPage(),
+                ),
               ),
             ),
-          ),
+          ],
           // A server is a computer the user owns, not a device Nexus paired
           // with: there is no handshake and no shared key, only a login they
           // already have. The page it opens holds the only shell text the app
           // will ever run on another machine (see server_playbooks.dart), which
           // is why it is filed under an advanced row rather than offered in the
           // chat.
-          const NexusSectionLabel('Devices'),
+          NexusSectionLabel(context.tr('Devices')),
           // Discovery is a status, not a switch: whether a device is found by
           // an announcement or by a TCP proof is the app's problem to solve,
           // and this is the one place the user can see which happened. Plain
@@ -638,8 +920,8 @@ class _SettingsTabState extends State<SettingsTab> {
           if (widget.mesh != null)
             NexusRow(
               key: kNexusPeerRequestsRow,
-              title: 'Peer requests',
-              subtitle: 'What a paired device may ask this one to do',
+              title: context.tr('Peer requests'),
+              subtitle: context.tr('What a paired device may ask this one to do'),
               leading: const NexusIconTile(Icons.notifications_active_rounded),
               trailing: const NexusChevron(),
               onTap: () => unawaited(
@@ -651,8 +933,8 @@ class _SettingsTabState extends State<SettingsTab> {
           if (widget.mesh != null)
             NexusRow(
               key: kNexusPermissionsRow,
-              title: 'Permissions',
-              subtitle: 'What each paired device is allowed to do here',
+              title: context.tr('Permissions'),
+              subtitle: context.tr('What each paired device is allowed to do here'),
               leading: const NexusIconTile(
                 Icons.admin_panel_settings_outlined,
               ),
@@ -667,13 +949,15 @@ class _SettingsTabState extends State<SettingsTab> {
               ),
             ),
           if (widget.mesh != null) ...<Widget>[
-            const NexusSectionLabel('Chat sync'),
+            NexusSectionLabel(context.tr('Chat sync')),
             NexusRow(
               key: kNexusChatSyncToggle,
-              title: 'Chat sync',
+              title: context.tr('Chat sync'),
               subtitle: widget.mesh!.store.chatSyncEnabled
-                  ? 'Normal chats appear on your paired devices that allow chats.'
-                  : 'Off — every chat stays on this device.',
+                  ? context.tr(
+                      'Normal chats appear on your paired devices that allow chats.',
+                    )
+                  : context.tr('Off — every chat stays on this device.'),
               leading: const NexusIconTile(Icons.forum_outlined),
               trailing: Switch.adaptive(
                 value: widget.mesh!.store.chatSyncEnabled,
@@ -686,10 +970,12 @@ class _SettingsTabState extends State<SettingsTab> {
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 0, 20, 14),
               child: Text(
-                'Messages, answers, titles, pins and deletes sync. Photos and '
-                'files stay on the device that has them. Incognito chats and '
-                'chats set to “Keep this chat on this device only” never sync. '
-                'Allow each device in Permissions.',
+                context.tr(
+                  'Messages, answers, titles, pins and deletes sync. Photos and '
+                  'files stay on the device that has them. Incognito chats and '
+                  'chats set to “Keep this chat on this device only” never sync. '
+                  'Allow each device in Permissions.',
+                ),
                 style: NexusType.rowMeta(
                   context.ui,
                 ).copyWith(height: 1.45),
@@ -700,10 +986,10 @@ class _SettingsTabState extends State<SettingsTab> {
           // phone has no Ollama and no tool set, and a control that could
           // only refuse is not a control.
           if (widget.services?.agentsRunHere ?? false) ...<Widget>[
-            const NexusSectionLabel('Automations'),
+            NexusSectionLabel(context.tr('Automations')),
             NexusRow(
               key: kNexusAutomationsRow,
-              title: 'Automations',
+              title: context.tr('Automations'),
               subtitle: nexusAgentsSubtitle(widget.services!),
               leading: const NexusIconTile(Icons.smart_toy_outlined),
               trailing: const NexusChevron(),
@@ -727,26 +1013,29 @@ class _SettingsTabState extends State<SettingsTab> {
               },
             ),
           ],
-          NexusRow(
-            key: kNexusServerAgentRow,
-            title: 'Server Agent (Advanced)',
-            subtitle: 'Set up software on a Linux server over SSH',
-            leading: const NexusIconTile(Icons.dns_outlined),
-            trailing: const NexusChevron(),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(
-                builder: (routeContext) => const ServerAgentPage(),
+          if (_advancedOpen)
+            NexusRow(
+              key: kNexusServerAgentRow,
+              title: context.tr('Server Agent'),
+              subtitle: context.tr('Set up software on a Linux server over SSH'),
+              leading: const NexusIconTile(Icons.dns_outlined),
+              trailing: const NexusChevron(),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (routeContext) => const ServerAgentPage(),
+                ),
               ),
             ),
-          ),
           // The desktop half of pairing. A phone scans this; nobody types an
           // address, because the code already carries the one the PC found.
           if (nexusIsDesktopApp) ...<Widget>[
-            const NexusSectionLabel('This PC'),
+            NexusSectionLabel(context.tr('This PC')),
             NexusRow(
               key: kNexusPairPhoneRow,
-              title: 'Pair Phone',
-              subtitle: 'Show a code your phone scans — no address to type',
+              title: context.tr('Pair Phone'),
+              subtitle: context.tr(
+                'Show a code your phone scans — no address to type',
+              ),
               leading: const NexusIconTile(Icons.phone_iphone_rounded),
               trailing: const NexusChevron(),
               onTap: () => Navigator.of(context).push(
@@ -759,13 +1048,13 @@ class _SettingsTabState extends State<SettingsTab> {
           // The clean AI page: one status line, the current chat model, and
           // one clear way into the model gallery. Downloads, switching and
           // delete all live in the gallery, on each model's own row.
-          const NexusSectionLabel('AI'),
+          NexusSectionLabel(context.tr('AI')),
           if (_gallery == null)
             Padding(
               padding: const EdgeInsets.all(16),
               child: Center(
                 child: Text(
-                  'Checking this device’s model…',
+                  context.tr('Checking this device’s model…'),
                   style: NexusType.rowMeta(c),
                 ),
               ),
@@ -791,10 +1080,10 @@ class _SettingsTabState extends State<SettingsTab> {
               ),
             ),
             NexusRow(
-              title: 'Current chat model',
+              title: context.tr('Current chat model'),
               leading: const NexusIconTile(Icons.chat_bubble_outline_rounded),
               trailing: Text(
-                _gallery!.readyLabel ?? 'None',
+                _gallery!.readyLabel ?? context.tr('None'),
                 style: NexusType.rowMeta(c).copyWith(
                   fontSize: 14,
                   fontWeight: FontWeight.w600,
@@ -824,14 +1113,20 @@ class _SettingsTabState extends State<SettingsTab> {
           ],
           // Default-off lab: an opt-in experiment with its own switch on the
           // page. Normal chat, the fast path and Phase A never use it.
-          if (widget.mesh != null && widget.services?.splitLab != null) ...<Widget>[
-            const NexusSectionLabel('Model split lab'),
+          if (_advancedOpen &&
+              widget.mesh != null &&
+              widget.services?.splitLab != null) ...<Widget>[
+            NexusSectionLabel(context.tr('Model split lab')),
             NexusRow(
               key: kNexusSplitLabRow,
               title: kSplitLabTitle,
               subtitle: widget.services!.splitLab!.enabled
-                  ? 'On — opt-in test of split AI across your devices'
-                  : 'Off — opt-in test; normal chat stays on Phase A',
+                  ? context.tr(
+                      'On — opt-in test of split AI across your devices',
+                    )
+                  : context.tr(
+                      'Off — opt-in test; normal chat stays on Phase A',
+                    ),
               leading: const NexusIconTile(Icons.science_outlined),
               trailing: const NexusChevron(),
               onTap: () => Navigator.of(context).push(
@@ -847,19 +1142,19 @@ class _SettingsTabState extends State<SettingsTab> {
           // The one piece of the system turn the user owns. It is not a chat
           // message and it is not memory: a name or a language asked for here
           // applies to every answer, including the first one after a restart.
-          const _SystemPromptField(),
-          const NexusSectionLabel('About'),
+          if (_advancedOpen) const _SystemPromptField(),
+          NexusSectionLabel(context.tr('About')),
           NexusRow(
-            title: kNexusCheckUpdatesRow,
+            title: context.tr(kNexusCheckUpdatesRow),
             subtitle: _checkingUpdate
-                ? 'Checking GitHub for the latest release…'
-                : 'Download the newest version from GitHub',
+                ? context.tr('Checking your PC for the newest build…')
+                : context.tr('Check your PC for a newer build'),
             leading: const NexusIconTile(Icons.system_update_alt_rounded),
             // No chevron: this row does not open anything. A chevron that only
             // starts a network request reads as a page the tap failed to open.
             // The spinner is the row's whole answer, and the snack bar after it
             // says what the check found.
-            trailing: _checkingUpdate
+            trailing: _checkingUpdate || _updatingFromPc
                 ? const SizedBox(
                     width: 18,
                     height: 18,
@@ -874,13 +1169,14 @@ class _SettingsTabState extends State<SettingsTab> {
           // reads once and then trusts.
           NexusRow(
             key: const ValueKey<String>('app-version-row'),
-            title: 'Version',
+            title: context.tr('Version'),
             subtitle:
                 'Nexus $appVersion — on-device answers, no account, no cloud',
             leading: const NexusIconTile(Icons.info_outline_rounded),
             trailing: Text(appVersion, style: NexusType.rowMeta(c)),
             onTap: _versionTapped,
           ),
+          const _AppLanguageRow(),
         ],
       ),
     );
@@ -1455,6 +1751,13 @@ class _VoiceSettingsPage extends StatefulWidget {
 class _VoiceSettingsPageState extends State<_VoiceSettingsPage> {
   late final VoiceSettings _voice = VoiceSettings.instance;
   bool _wakeBusy = false;
+  bool _batteryIgnoring = false;
+
+  /// The saved voice training, or null when this phone has none yet.
+  VoiceTrainingProfile? _training;
+
+  /// The saved voiceprint, or null when this phone has none yet.
+  Voiceprint? _voiceprint;
 
   @override
   void initState() {
@@ -1465,6 +1768,40 @@ class _VoiceSettingsPageState extends State<_VoiceSettingsPage> {
         if (mounted) setState(() {});
       }),
     );
+    unawaited(
+      VoiceTrainingProfile.load().then((VoiceTrainingProfile? profile) {
+        if (mounted) setState(() => _training = profile);
+      }),
+    );
+    unawaited(
+      Voiceprint.load().then((Voiceprint? print) {
+        if (mounted) setState(() => _voiceprint = print);
+      }),
+    );
+    unawaited(
+      BatteryOptimization.isIgnoring().then((bool ignoring) {
+        if (mounted) setState(() => _batteryIgnoring = ignoring);
+      }),
+    );
+  }
+
+  /// Opens the voice training flow and re-reads the result on return, so the
+  /// row shows the new threshold straight away.
+  Future<void> _openVoiceTraining() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => _VoiceTrainingPage(mesh: widget.mesh),
+      ),
+    );
+    if (!mounted) return;
+    final VoiceTrainingProfile? updated = await VoiceTrainingProfile.load();
+    final Voiceprint? updatedPrint = await Voiceprint.load();
+    if (mounted) {
+      setState(() {
+        _training = updated;
+        _voiceprint = updatedPrint;
+      });
+    }
   }
 
   void _onVoiceChanged() {
@@ -1486,12 +1823,19 @@ class _VoiceSettingsPageState extends State<_VoiceSettingsPage> {
     if (!on) {
       setState(() => _wakeBusy = true);
       await WakeWord.current?.stop();
+      await WakeBackgroundService.syncSettings(
+        wakeWord: false,
+        backgroundListening: mesh.store.backgroundListen,
+      );
       if (!mounted) return;
       setState(() {
         mesh.store.wakeWord = false;
         _wakeBusy = false;
       });
       await mesh.store.save();
+      // Talking mode follows this toggle while earphones are in; let Home
+      // look at the route again.
+      unawaited(EarphonesRoute.instance.recheck());
       return;
     }
     setState(() => _wakeBusy = true);
@@ -1520,7 +1864,24 @@ class _VoiceSettingsPageState extends State<_VoiceSettingsPage> {
         );
       return;
     }
-    final bool started = await WakeWord.startIfSupported();
+    final bool background = mesh.store.backgroundListen;
+    final bool serviceOwns = background
+        ? await WakeBackgroundService.syncSettings(
+            wakeWord: true,
+            backgroundListening: true,
+          )
+        : false;
+    if (serviceOwns) {
+      await WakeWord.current?.stop();
+    } else {
+      if (!background) {
+        await WakeBackgroundService.syncSettings(
+          wakeWord: true,
+          backgroundListening: false,
+        );
+      }
+    }
+    final bool started = serviceOwns || await WakeWord.startIfSupported();
     if (!mounted) return;
     if (!started) {
       setState(() => _wakeBusy = false);
@@ -1545,6 +1906,104 @@ class _VoiceSettingsPageState extends State<_VoiceSettingsPage> {
       _wakeBusy = false;
     });
     await mesh.store.save();
+    if (background) await _askBatteryOnce(mesh);
+    unawaited(EarphonesRoute.instance.recheck());
+  }
+
+  /// Turns background listening on or off. Turning it on asks for the
+  /// microphone if Nexus does not have it yet, and asks Android once for the
+  /// battery optimization exemption so the service survives screen-off.
+  Future<void> _setBackgroundListen(bool on) async {
+    final MeshService? mesh = widget.mesh;
+    if (mesh == null || _wakeBusy || mesh.store.backgroundListen == on) return;
+    if (!on) {
+      setState(() {
+        mesh.store.backgroundListen = false;
+        _wakeBusy = true;
+      });
+      await mesh.store.save();
+      await WakeBackgroundService.syncSettings(
+        wakeWord: mesh.store.wakeWord,
+        backgroundListening: false,
+      );
+      if (mounted) setState(() => _wakeBusy = false);
+      return;
+    }
+    setState(() => _wakeBusy = true);
+    final MicrophonePermissionResult permission =
+        await MicrophoneAccess.requestOnce();
+    if (!mounted) return;
+    if (!permission.granted) {
+      setState(() => _wakeBusy = false);
+      final bool permanently = MicrophoneAccess.permanentlyDenied;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              permission.message ??
+                  'Background listening needs the microphone. Allow it and '
+                  'try again.',
+            ),
+            action: permanently
+                ? SnackBarAction(
+                    label: 'Open Settings',
+                    onPressed: () =>
+                        unawaited(DeviceCapabilities.current.openAppSettings()),
+                  )
+                : null,
+          ),
+        );
+      return;
+    }
+    setState(() {
+      mesh.store.backgroundListen = true;
+      _wakeBusy = false;
+    });
+    await mesh.store.save();
+    final bool serviceOwns = await WakeBackgroundService.syncSettings(
+      wakeWord: mesh.store.wakeWord,
+      backgroundListening: true,
+    );
+    if (serviceOwns && mesh.store.wakeWord) {
+      await WakeWord.current?.stop();
+    }
+    await _askBatteryOnce(mesh);
+  }
+
+  /// Asks once for Android's battery optimization exemption and explains how
+  /// to allow it. The stored flag makes this a once-per-install ask.
+  Future<void> _askBatteryOnce(MeshService mesh) async {
+    if (mesh.store.batteryExemptionAsked) return;
+    mesh.store.batteryExemptionAsked = true;
+    await mesh.store.save();
+    final bool opened = await BatteryOptimization.requestExemption();
+    if (!opened) await BatteryOptimization.openSettings();
+    final bool ignoring = await BatteryOptimization.isIgnoring();
+    if (!mounted) return;
+    setState(() => _batteryIgnoring = ignoring);
+    if (ignoring) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: const Text(
+            'Allow Nexus to run without battery limits so Android keeps '
+            'listening when the screen is off.',
+          ),
+          action: SnackBarAction(
+            label: 'Battery settings',
+            onPressed: () => unawaited(_allowBattery()),
+          ),
+        ),
+      );
+  }
+
+  Future<void> _allowBattery() async {
+    final bool opened = await BatteryOptimization.requestExemption();
+    if (!opened) await BatteryOptimization.openSettings();
+    final bool ignoring = await BatteryOptimization.isIgnoring();
+    if (mounted) setState(() => _batteryIgnoring = ignoring);
   }
 
   @override
@@ -1553,19 +2012,10 @@ class _VoiceSettingsPageState extends State<_VoiceSettingsPage> {
     final MeshService? mesh = widget.mesh;
     final bool supported = WakeWord.supported;
     final bool wakeOn = mesh?.store.wakeWord ?? false;
-    return Scaffold(
-      backgroundColor: c.background,
-      appBar: AppBar(title: const Text('Voice & speech')),
-      body: ListView(
-        // Same rule as Customization: the list clears the gesture bar rather
-        // than ending where the buttons used to be.
-        padding: EdgeInsets.fromLTRB(
-          NexusLayout.gutter,
-          8,
-          NexusLayout.gutter,
-          28 + MediaQuery.paddingOf(context).bottom,
-        ),
-        children: <Widget>[
+    final bool backgroundOn = mesh?.store.backgroundListen ?? true;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
           // The wake word is a phone-only engine, so the row is drawn only
           // where it can really listen. The gate is the platform capability,
           // not an Android version: any Android this build installs on has
@@ -1588,6 +2038,52 @@ class _VoiceSettingsPageState extends State<_VoiceSettingsPage> {
                   ? null
                   : () => unawaited(_setWakeWord(!wakeOn)),
             ),
+            NexusRow(
+              key: kNexusBackgroundListenToggle,
+              title: 'Listen in the background',
+              subtitle: backgroundOn
+                  ? 'On. Nexus listens when the app is closed or the screen is off.'
+                  : 'Off. Nexus listens only while the app is open.',
+              leading: const NexusIconTile(Icons.mic_external_on_rounded),
+              trailing: Switch.adaptive(
+                value: backgroundOn,
+                onChanged: _wakeBusy
+                    ? null
+                    : (bool value) =>
+                          unawaited(_setBackgroundListen(value)),
+              ),
+              onTap: _wakeBusy
+                  ? null
+                  : () => unawaited(_setBackgroundListen(!backgroundOn)),
+            ),
+            if (backgroundOn && wakeOn)
+              NexusRow(
+                key: kNexusBatteryOptimizationRow,
+                title: 'Battery optimization',
+                subtitle: _batteryIgnoring
+                    ? 'Unrestricted. Android can keep Nexus listening.'
+                    : 'Allow Nexus without battery limits so Android keeps '
+                          'the microphone on.',
+                leading: const NexusIconTile(Icons.battery_charging_full_rounded),
+                trailing: Icon(Icons.chevron_right_rounded, color: c.textMuted),
+                onTap: () => unawaited(_allowBattery()),
+              ),
+            NexusRow(
+              key: kNexusVoiceTrainingRow,
+              title: 'Train Nexus to my voice',
+              subtitle: _training == null
+                  ? 'Say "Nexus" 5 times so it learns your voice.'
+                  : _voiceprint == null
+                  ? 'Wake threshold '
+                        '${_training!.threshold.toStringAsFixed(2)}. Voice '
+                        'check is off. Tap to train again to add it.'
+                  : 'Trained. Nexus recognises your voice. Wake threshold '
+                        '${_training!.threshold.toStringAsFixed(2)}. '
+                        'Tap to train again.',
+              leading: const NexusIconTile(Icons.record_voice_over_rounded),
+              trailing: Icon(Icons.chevron_right_rounded, color: c.textMuted),
+              onTap: () => unawaited(_openVoiceTraining()),
+            ),
             const SizedBox(height: 8),
           ],
           const _LanguageRow(),
@@ -1600,9 +2096,703 @@ class _VoiceSettingsPageState extends State<_VoiceSettingsPage> {
               style: NexusType.rowMeta(c).copyWith(height: 1.5),
             ),
           ),
-        ],
+      ],
+    );
+  }
+}
+
+/// What the voice training page is doing right now.
+enum _TrainPhase { preparing, noise, prompt, listening, tick, done, failed }
+
+/// The short flow that learns the user's voice: stay quiet for a moment, then
+/// say five short lines (each starts with "Nexus" and is a real command or
+/// question). Every line is one tap on Record and one recording window. A
+/// window with no voice above the room noise keeps the same line and asks for
+/// a retry; the flow never moves on a timer alone. Each sample is scored by
+/// the same on-device wake model the phone already runs; the saved threshold
+/// comes from those scores, and the voiceprint from the same recordings. The
+/// audio itself is never saved.
+class _VoiceTrainingPage extends StatefulWidget {
+  const _VoiceTrainingPage({this.mesh});
+
+  final MeshService? mesh;
+
+  @override
+  State<_VoiceTrainingPage> createState() => _VoiceTrainingPageState();
+}
+
+class _VoiceTrainingPageState extends State<_VoiceTrainingPage> {
+  /// How long the room is listened to before the samples.
+  static const Duration _noiseWindow = Duration(milliseconds: 1500);
+
+  static const Duration _tickHold = Duration(milliseconds: 700);
+
+  /// Time given to the system recognizer to get ready before the captured
+  /// line is played back to it for the speech check.
+  static const Duration _speechReadyDelay = Duration(milliseconds: 400);
+
+  _TrainPhase _phase = _TrainPhase.preparing;
+  int _index = 0;
+  double _noise = 0;
+
+  /// Room level (RMS, 16-bit units) measured just before the lines. A sample
+  /// must be clearly louder than this to count as a voice.
+  double _noiseRms = 0;
+  final List<double> _scores = <double>[];
+  final List<List<double>> _embeddings = <List<double>>[];
+
+  /// Noisy copy of each line (measured room noise at 10 dB SNR), in memory
+  /// only, so the voiceprint matches the owner in a normal room.
+  final List<List<double>> _noisyEmbeddings = <List<double>>[];
+  Int16List _roomNoise = Int16List(0);
+  int _matchScore = 0;
+  VoiceTrainingProfile? _saved;
+  String? _problem;
+
+  /// Shown on the current line after a recording held no voice.
+  String? _tooQuiet;
+
+  /// Live microphone level (0..1) and whether a voice was heard in this
+  /// recording, for the bar under "Listening…".
+  double _level = 0;
+  bool _voiceHeard = false;
+
+  /// True while the captured line is played to the recognizer for the
+  /// "did it hear the words?" check.
+  bool _checking = false;
+  bool _recording = false;
+  bool _begun = false;
+  bool _cancelled = false;
+  bool _wasRunning = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_begin()));
+  }
+
+  @override
+  void dispose() {
+    _cancelled = true;
+    final WakeWordController? wake = WakeWord.current;
+    wake?.endTrainingSession();
+    // Training started the loop only for this session when the wake word was
+    // off; put that back. With the setting on, the loop stays listening.
+    if (wake != null &&
+        wake.running &&
+        !_wasRunning &&
+        widget.mesh?.store.wakeWord != true) {
+      unawaited(wake.stop());
+    }
+    super.dispose();
+  }
+
+  Future<void> _begin() async {
+    if (_begun) return;
+    _begun = true;
+    _cancelled = false;
+    setState(() {
+      _phase = _TrainPhase.preparing;
+      _problem = null;
+      _saved = null;
+      _scores.clear();
+      _embeddings.clear();
+      _noisyEmbeddings.clear();
+      _roomNoise = Int16List(0);
+      _matchScore = 0;
+      _index = 0;
+      _noise = 0;
+      _noiseRms = 0;
+      _tooQuiet = null;
+      _recording = false;
+    });
+    // Same microphone ask as the wake-word toggle: a refusal says why and the
+    // flow stops before it records anything.
+    final MicrophonePermissionResult permission =
+        await MicrophoneAccess.requestOnce();
+    if (!mounted || _cancelled) return;
+    if (!permission.granted) {
+      setState(
+        () => _problem =
+            permission.message ??
+            'Nexus needs the microphone to listen. Allow it and try again.',
+      );
+      return;
+    }
+    final WakeWordController? existing = WakeWord.current;
+    _wasRunning = existing?.running ?? false;
+    if (existing == null || !existing.running) {
+      final bool started = await WakeWord.startIfSupported();
+      if (!mounted || _cancelled) return;
+      if (!started) {
+        setState(() => _problem = 'Nexus could not start listening. Try again.');
+        return;
+      }
+    }
+    // The speaker model for the voice check must be ready before the samples:
+    // each sample's audio is turned into a voiceprint vector as it arrives.
+    final bool voiceReady = await SpeakerModel.ensureReady();
+    if (!mounted || _cancelled) return;
+    if (!voiceReady) {
+      setState(
+        () => _problem =
+            'The voice check model could not start. Tap "Try again".',
+      );
+      return;
+    }
+    final WakeWordController wake = WakeWord.ensure();
+    wake.beginTrainingSession();
+    // Let the engine take in a little audio before the first measurement.
+    await Future<void>.delayed(const Duration(milliseconds: 900));
+    if (!mounted || _cancelled) return;
+    setState(() => _phase = _TrainPhase.noise);
+    final TrainingSample noiseSample = await wake.captureTrainingSample(
+      _noiseWindow,
+    );
+    if (!mounted || _cancelled) return;
+    final double noise = noiseSample.score;
+    _noise = noise;
+    _noiseRms = pcmRms(noiseSample.audio);
+    _roomNoise = noiseSample.audio;
+    debugPrint(
+      'NEXUS training: noise ${noise.toStringAsFixed(2)} '
+      'rms=${_noiseRms.toStringAsFixed(0)} '
+      'room=${(_roomNoise.length / 16000).toStringAsFixed(1)}s',
+    );
+    // Wait for the user: the first line starts only when Record is tapped.
+    if (!mounted || _cancelled) return;
+    setState(() {
+      _index = 0;
+      _tooQuiet = null;
+      _phase = _TrainPhase.prompt;
+    });
+    debugPrint('NEXUS training: waiting for line 1 of $kVoiceTrainingSamples');
+  }
+
+  /// Records the current line on a tap of Record. Recording stays open until
+  /// the user has spoken and then paused (about 0.8 s of quiet, at least 1 s,
+  /// at most 8 s), so a slow line is never cut off. Moves on only when the
+  /// recording held a real voice above the room noise; otherwise the same line
+  /// stays and says so.
+  Future<void> _recordCurrent() async {
+    if (_phase != _TrainPhase.prompt || _recording) return;
+    _recording = true;
+    setState(() {
+      _phase = _TrainPhase.listening;
+      _tooQuiet = null;
+      _level = 0;
+      _voiceHeard = false;
+    });
+    final WakeWordController wake = WakeWord.ensure();
+    final double voiceThreshold = _noiseRms * 3.0 > kVoiceSampleFloorRms
+        ? _noiseRms * 3.0
+        : kVoiceSampleFloorRms;
+    final double barFull = voiceThreshold * 12.0 > 1200.0
+        ? voiceThreshold * 12.0
+        : 1200.0;
+    final TrainingSample sample = await wake.captureTrainingUtterance(
+      noiseRms: _noiseRms,
+      onLevel: (double rms, bool voice) {
+        if (!mounted || _phase != _TrainPhase.listening) return;
+        final double level = (rms / barFull).clamp(0.03, 1.0);
+        setState(() {
+          _level = level;
+          if (voice) _voiceHeard = true;
+        });
+      },
+    );
+    if (!mounted || _cancelled) {
+      _recording = false;
+      return;
+    }
+    final bool hasVoice = trainingSampleHasVoice(
+      audio: sample.audio,
+      noiseRms: _noiseRms,
+    );
+    if (!hasVoice) {
+      debugPrint(
+        'NEXUS training: line ${_index + 1} not captured '
+        '(speech peak rms ${pcmPeakFrameRms(sample.audio).toStringAsFixed(0)}, '
+        'room rms ${_noiseRms.toStringAsFixed(0)}, no voice)',
+      );
+      _recording = false;
+      if (!mounted) return;
+      setState(() {
+        _tooQuiet = 'I did not hear you, tap Record and say the whole line.';
+        _phase = _TrainPhase.prompt;
+      });
+      return;
+    }
+    // Second signal: the same recognizer the commands use must understand the
+    // line. A sample it cannot hear is asked for again, even if it was loud.
+    final String phrase = kVoiceTrainingPhrases[_index];
+    final bool understood = await _checkSpokenLine(phrase, sample.audio);
+    if (!mounted || _cancelled) {
+      _recording = false;
+      return;
+    }
+    if (!understood) {
+      _recording = false;
+      setState(() {
+        _tooQuiet = 'I did not hear the whole line.';
+        _phase = _TrainPhase.prompt;
+      });
+      return;
+    }
+    final Float32List? vector = SpeakerModel.embed(sample.audio);
+    if (vector == null) {
+      debugPrint(
+        'NEXUS training: line ${_index + 1} not captured '
+        '(speech was heard but no voiceprint could be made)',
+      );
+      _recording = false;
+      if (!mounted) return;
+      setState(() {
+        _tooQuiet = 'I did not hear you, tap Record and say the whole line.';
+        _phase = _TrainPhase.prompt;
+      });
+      return;
+    }
+    _scores.add(sample.score);
+    _embeddings.add(vector.toList(growable: false));
+    // A noisy copy of the same line, using the room noise measured before the
+    // lines. Skipped when the room was silent (no noise to add).
+    final Int16List? mixed = mixVoiceNoise(
+      sample.audio,
+      _roomNoise,
+      offsetSamples: _index * 4000,
+    );
+    final Float32List? noisyVector = mixed == null
+        ? null
+        : SpeakerModel.embed(mixed);
+    if (noisyVector != null) {
+      _noisyEmbeddings.add(noisyVector.toList(growable: false));
+    }
+    debugPrint(
+      'NEXUS training: line ${_index + 1} '
+      '"[redacted]" '
+      'score=${sample.score.toStringAsFixed(2)} '
+      'audio=${(sample.audio.length / 16000).toStringAsFixed(2)}s '
+      'voiceprint=${vector.length} numbers '
+      'noisy=${noisyVector == null ? 'skipped' : 'yes'}',
+    );
+    if (!mounted || _cancelled) {
+      _recording = false;
+      return;
+    }
+    setState(() => _phase = _TrainPhase.tick);
+    await Future<void>.delayed(_tickHold);
+    _recording = false;
+    if (!mounted || _cancelled) return;
+    if (_index + 1 >= kVoiceTrainingSamples) {
+      await _finish();
+      return;
+    }
+    setState(() {
+      _index++;
+      _tooQuiet = null;
+      _phase = _TrainPhase.prompt;
+    });
+  }
+
+  /// Plays the captured line to the phone's own recognizer (the one commands
+  /// use) and checks it heard at least half the words on screen.
+  ///
+  /// The wake microphone is stopped for this check so the recognizer gets a
+  /// clean recording, then started again for the next line. Returns true when
+  /// the recognizer is not available on this device (no second signal to add).
+  Future<bool> _checkSpokenLine(String phrase, Int16List pcm) async {
+    final SpeechInput speech = SpeechInput.current;
+    if (!speech.available) {
+      debugPrint('NEXUS training: speech check skipped (no recognizer)');
+      return true;
+    }
+    final WakeWordController wake = WakeWord.ensure();
+    await wake.stop();
+    if (!mounted || _cancelled) return false;
+    setState(() => _checking = true);
+    final Future<String?> listen = speech.listen();
+    await Future<void>.delayed(_speechReadyDelay);
+    await speech.playClip(pcm);
+    String? heard;
+    try {
+      heard = await listen.timeout(
+        const Duration(seconds: 6),
+        onTimeout: () => null,
+      );
+    } catch (_) {
+      heard = null;
+    }
+    final bool understood = lineMatchesTranscript(phrase, heard);
+    final int matched = lineWordMatchCount(phrase, heard);
+    final int total = lineWords(phrase).toSet().length;
+    debugPrint(
+      'NEXUS training: speech check "[redacted]" heard "[redacted]" '
+      'matched=$matched/$total ${understood ? 'ok' : 'not matched'}',
+    );
+    final bool resumed = await wake.start();
+    if (!resumed) {
+      debugPrint('NEXUS training: wake loop failed to restart after speech check');
+    }
+    if (!mounted || _cancelled) return false;
+    wake.beginTrainingSession();
+    setState(() => _checking = false);
+    return understood;
+  }
+
+  /// All five lines are in: save the averaged voiceprint and show the result.
+  /// The voiceprint averages the clean vectors and the noisy vectors (10 dB
+  /// SNR with the measured room noise), so it accepts the owner in a normal
+  /// room and still refuses other voices. The wake threshold stays at the
+  /// default 0.65; the whole-line wake scores are logged for reference only.
+  Future<void> _finish() async {
+    final WakeWordController wake = WakeWord.ensure();
+    wake.endTrainingSession();
+    final VoiceTrainingProfile profile = VoiceTrainingProfile(
+      samples: List<double>.unmodifiable(_scores),
+      mean: trainingMean(_scores),
+      lowest: trainingLowest(_scores),
+      noise: _noise,
+      threshold: kDefaultWakeThreshold,
+    );
+    final List<double> average = averageVoiceprints(<List<double>>[
+      ..._embeddings,
+      ..._noisyEmbeddings,
+    ]);
+    if (_embeddings.length < kVoiceTrainingSamples ||
+        average.length != kVoiceprintDimensions) {
+      debugPrint(
+        'NEXUS training: voiceprint incomplete '
+        '(${_embeddings.length}/$kVoiceTrainingSamples samples)',
+      );
+      setState(
+        () => _problem =
+            'The voice check could not read '
+            '${kVoiceTrainingSamples - _embeddings.length} of the lines. '
+            'Tap "Try again".',
+      );
+      return;
+    }
+    final int matchScore = voiceprintMatchScore(average, _embeddings).round();
+    // Save only scores and the averaged voiceprint. Audio is dropped here.
+    await VoiceTrainingProfile.save(profile);
+    await Voiceprint.save(Voiceprint(embedding: average));
+    await wake.reloadVoiceprint();
+    await wake.applyStoredThreshold();
+    debugPrint(
+      'NEXUS training: saved mean=${profile.mean.toStringAsFixed(2)} '
+      'lowest=${profile.lowest.toStringAsFixed(2)} '
+      'threshold=${profile.threshold.toStringAsFixed(2)} '
+      'voiceprint=${average.length} numbers '
+      'from ${_embeddings.length} clean + ${_noisyEmbeddings.length} noisy '
+      'vectors',
+    );
+    _roomNoise = Int16List(0);
+    if (!mounted || _cancelled) return;
+    setState(() {
+      _saved = profile;
+      _matchScore = matchScore;
+      _phase = _TrainPhase.done;
+    });
+  }
+
+  /// Starts the whole flow again, keeping the saved result until a new one is
+  /// accepted.
+  Future<void> _retry() async {
+    WakeWord.current?.endTrainingSession();
+    _begun = false;
+    await _begin();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.ui;
+    return Scaffold(
+      backgroundColor: c.background,
+      appBar: AppBar(title: const Text('Train Nexus to my voice')),
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: _body(c),
+                ),
+              ),
+            ),
+          ),
+        ),
       ),
     );
+  }
+
+  List<Widget> _body(NexusUiColors c) {
+    final String? problem = _problem;
+    if (problem != null) {
+      return <Widget>[
+        Icon(Icons.mic_off_rounded, size: 56, color: c.textMuted),
+        const SizedBox(height: 16),
+        Text(problem, textAlign: TextAlign.center, style: NexusType.rowTitle(c)),
+        const SizedBox(height: 24),
+        FilledButton(
+          onPressed: () => unawaited(_retry()),
+          child: const Text('Try again'),
+        ),
+        const SizedBox(height: 8),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Close'),
+        ),
+      ];
+    }
+    switch (_phase) {
+      case _TrainPhase.preparing:
+        return <Widget>[
+          const Center(child: CircularProgressIndicator()),
+          const SizedBox(height: 16),
+          Text(
+            'Getting ready…',
+            textAlign: TextAlign.center,
+            style: NexusType.rowTitle(c),
+          ),
+        ];
+      case _TrainPhase.noise:
+        return <Widget>[
+          Icon(Icons.hearing_rounded, size: 56, color: c.accent),
+          const SizedBox(height: 16),
+          Text(
+            'Stay quiet for a second…',
+            textAlign: TextAlign.center,
+            style: NexusType.rowTitle(c),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Nexus is listening to the room so it can tell your voice apart '
+            'from background noise.',
+            textAlign: TextAlign.center,
+            style: NexusType.rowMeta(c).copyWith(height: 1.5),
+          ),
+        ];
+      case _TrainPhase.prompt:
+      case _TrainPhase.listening:
+      case _TrainPhase.tick:
+        final bool ticked = _phase == _TrainPhase.tick;
+        final bool listening = _phase == _TrainPhase.listening;
+        final int at = _index.clamp(0, kVoiceTrainingPhrases.length - 1);
+        final String phrase = kVoiceTrainingPhrases[at];
+        final String? note = _tooQuiet;
+        return <Widget>[
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: List<Widget>.generate(kVoiceTrainingSamples, (int i) {
+              final bool done = i < _scores.length;
+              final bool now = !done && i == _index;
+              return Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: Icon(
+                  done
+                      ? Icons.check_circle_rounded
+                      : now
+                      ? Icons.radio_button_checked_rounded
+                      : Icons.radio_button_unchecked_rounded,
+                  size: 22,
+                  color: done || now ? c.accent : c.textMuted,
+                ),
+              );
+            }),
+          ),
+          const SizedBox(height: 24),
+          Icon(
+            ticked
+                ? Icons.check_circle_rounded
+                : listening
+                ? Icons.mic_rounded
+                : Icons.record_voice_over_rounded,
+            size: ticked ? 72 : 56,
+            color: ticked || listening ? c.accent : c.textMuted,
+          ),
+          const SizedBox(height: 14),
+          Text(
+            ticked ? 'Got it!' : phrase,
+            textAlign: TextAlign.center,
+            style: NexusType.rowTitle(c).copyWith(fontSize: 24),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            ticked
+                ? 'Line ${_index + 1} of $kVoiceTrainingSamples done.'
+                : _checking
+                ? 'Checking the line…'
+                : listening
+                ? (_voiceHeard
+                      ? 'Hearing you… finish the line.'
+                      : 'Listening… say the whole line.')
+                : 'Line ${_index + 1} of $kVoiceTrainingSamples. Tap Record, '
+                      'then say the whole line.',
+            key: const ValueKey<String>('voice-training-hint'),
+            textAlign: TextAlign.center,
+            style: NexusType.rowMeta(c).copyWith(height: 1.4),
+          ),
+          if (listening && !_checking) ...<Widget>[
+            const SizedBox(height: 14),
+            // A live bar so the user can see Nexus hears the voice.
+            ClipRRect(
+              borderRadius: const BorderRadius.all(Radius.circular(4)),
+              child: LinearProgressIndicator(
+                key: const ValueKey<String>('voice-level-bar'),
+                value: _level,
+                minHeight: 8,
+                backgroundColor: c.raised,
+                color: c.accent,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              _voiceHeard ? 'I hear you' : 'Waiting for your voice',
+              key: const ValueKey<String>('voice-level-caption'),
+              textAlign: TextAlign.center,
+              style: NexusType.rowMeta(c),
+            ),
+          ],
+          if (!ticked && !listening && note != null) ...<Widget>[
+            const SizedBox(height: 14),
+            Text(
+              note,
+              key: const ValueKey<String>('voice-training-note'),
+              textAlign: TextAlign.center,
+              style: NexusType.rowTitle(c).copyWith(fontSize: 15),
+            ),
+          ],
+          const SizedBox(height: 22),
+          if (!ticked && !listening)
+            FilledButton(
+              key: const ValueKey<String>('voice-record-button'),
+              onPressed: () => unawaited(_recordCurrent()),
+              child: const Text('Record'),
+            ),
+          const SizedBox(height: 10),
+          Center(
+            child: TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Cancel'),
+            ),
+          ),
+        ];
+      case _TrainPhase.done:
+        final VoiceTrainingProfile p = _saved!;
+        final String band = voiceMatchBand(_matchScore);
+        return <Widget>[
+          Icon(Icons.check_circle_rounded, size: 72, color: c.accent),
+          const SizedBox(height: 16),
+          Text(
+            'Trained. Nexus now recognises your voice.',
+            textAlign: TextAlign.center,
+            style: NexusType.rowTitle(c),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            'Voice match score',
+            textAlign: TextAlign.center,
+            style: NexusType.rowMeta(c),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            '$_matchScore / 100 — $band',
+            key: const ValueKey<String>('voice-match-score'),
+            textAlign: TextAlign.center,
+            style: NexusType.rowTitle(c).copyWith(
+              fontSize: 32,
+              color: c.accent,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            band == 'Good'
+                ? 'Good: your 5 lines match the saved voiceprint closely.'
+                : band == 'Fair'
+                ? 'Fair: the lines matched. Train again in a quiet spot to '
+                      'make the voiceprint stronger.'
+                : 'Weak: the lines did not match well. Train again in a quiet '
+                      'spot.',
+            textAlign: TextAlign.center,
+            style: NexusType.rowMeta(c).copyWith(height: 1.5),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            'Nexus learned $kVoiceTrainingSamples short lines in your voice, '
+            'each a real command or question — not just one word.',
+            textAlign: TextAlign.center,
+            style: NexusType.rowMeta(c).copyWith(height: 1.5),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Wake score ${p.mean.toStringAsFixed(2)} (for reference only). '
+            'Wake threshold stays at ${p.threshold.toStringAsFixed(2)}.',
+            textAlign: TextAlign.center,
+            style: NexusType.rowMeta(c).copyWith(height: 1.5),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Voice check is on: Nexus compares each "Nexus" with your '
+            'voiceprint (accept line '
+            '${kVoiceprintThreshold.toStringAsFixed(2)}). The voiceprint also '
+            'learns your voice with room noise, so it works in a normal room.',
+            textAlign: TextAlign.center,
+            style: NexusType.rowMeta(c).copyWith(height: 1.5),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Only these scores and one voiceprint are saved on this device. '
+            'Your audio is not kept and nothing is sent to a server.',
+            textAlign: TextAlign.center,
+            style: NexusType.rowMeta(c).copyWith(height: 1.5),
+          ),
+          const SizedBox(height: 24),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Done'),
+          ),
+          const SizedBox(height: 8),
+          TextButton(
+            onPressed: () => unawaited(_retry()),
+            child: const Text('Train again'),
+          ),
+        ];
+      case _TrainPhase.failed:
+        return <Widget>[
+          Icon(Icons.mic_none_rounded, size: 56, color: c.textMuted),
+          const SizedBox(height: 16),
+          Text(
+            '"Nexus" did not come through clearly. Move somewhere quieter '
+            'and try again.',
+            textAlign: TextAlign.center,
+            style: NexusType.rowTitle(c),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            'Lowest score ${trainingLowest(_scores).toStringAsFixed(2)}, room '
+            'noise ${_noise.toStringAsFixed(2)}. You need a lowest score of '
+            'at least '
+            '${trainingRequiredLowest(noise: _noise).toStringAsFixed(2)}.',
+            textAlign: TextAlign.center,
+            style: NexusType.rowMeta(c).copyWith(height: 1.5),
+          ),
+          const SizedBox(height: 24),
+          FilledButton(
+            onPressed: () => unawaited(_retry()),
+            child: const Text('Try again'),
+          ),
+          const SizedBox(height: 8),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Close'),
+          ),
+        ];
+    }
   }
 }
 
@@ -1660,7 +2850,7 @@ class _LanguageRowState extends State<_LanguageRow> {
         return SafeArea(
           child: ConstrainedBox(
             constraints: BoxConstraints(
-              maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.7,
+              maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.9,
             ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -1670,10 +2860,13 @@ class _LanguageRowState extends State<_LanguageRow> {
                   child: Row(
                     children: <Widget>[
                       Expanded(
-                        child: Text('Language', style: NexusType.rowTitle(c)),
+                        child: Text(
+                          sheetContext.tr('Language'),
+                          style: NexusType.rowTitle(c),
+                        ),
                       ),
                       IconButton(
-                        tooltip: 'Close',
+                        tooltip: sheetContext.tr('Close'),
                         onPressed: () => Navigator.of(sheetContext).pop(),
                         icon: Icon(Icons.close_rounded, color: c.textMuted),
                       ),
@@ -1681,30 +2874,40 @@ class _LanguageRowState extends State<_LanguageRow> {
                   ),
                 ),
                 Flexible(
-                  child: ListView.builder(
-                    key: const Key('nexus-voice-language-list'),
-                    shrinkWrap: true,
-                    padding: const EdgeInsets.only(bottom: 12),
-                    itemCount: kVoiceLanguages.length,
-                    itemBuilder: (BuildContext context, int index) {
-                      final VoiceLanguage language = kVoiceLanguages[index];
-                      final bool selected = language.tag == _voice.language;
-                      return ListTile(
-                        key: ValueKey<String>('voice-language-${language.tag}'),
-                        title: Text(
-                          language.label,
-                          style: NexusType.rowTitle(c).copyWith(fontSize: 14),
+                  child: LayoutBuilder(
+                    builder: (BuildContext context, BoxConstraints constraints) {
+                      const double rowExtent = 48;
+                      final int wholeRows =
+                          (constraints.maxHeight / rowExtent).floor().clamp(
+                            1,
+                            kVoiceLanguages.length,
+                          );
+                      return SizedBox(
+                        height: wholeRows * rowExtent,
+                        child: ListView.builder(
+                          key: const Key('nexus-voice-language-list'),
+                          physics: const ClampingScrollPhysics(),
+                          padding: EdgeInsets.zero,
+                          itemExtent: rowExtent,
+                          itemCount: kVoiceLanguages.length,
+                          itemBuilder: (BuildContext context, int index) {
+                            final VoiceLanguage language =
+                                kVoiceLanguages[index];
+                            final bool selected =
+                                language.tag == _voice.language;
+                            return _LanguageSheetRow(
+                              key: ValueKey<String>(
+                                'voice-language-${language.tag}',
+                              ),
+                              label: language.label,
+                              tag: language.tag,
+                              selected: selected,
+                              onTap: () => Navigator.of(
+                                sheetContext,
+                              ).pop(language.tag),
+                            );
+                          },
                         ),
-                        subtitle: Text(language.tag),
-                        trailing: selected
-                            ? Icon(
-                                Icons.check_rounded,
-                                size: 20,
-                                color: c.accent,
-                              )
-                            : null,
-                        onTap: () =>
-                            Navigator.of(sheetContext).pop(language.tag),
                       );
                     },
                   ),
@@ -1724,8 +2927,8 @@ class _LanguageRowState extends State<_LanguageRow> {
     final c = context.ui;
     return NexusRow(
       key: const Key('nexus-voice-language'),
-      title: 'Language',
-      subtitle: 'Used for both listening and speaking',
+      title: context.tr('Language'),
+      subtitle: context.tr('Used for both listening and speaking'),
       leading: const NexusIconTile(Icons.translate_rounded),
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
@@ -1739,6 +2942,213 @@ class _LanguageRowState extends State<_LanguageRow> {
         ],
       ),
       onTap: _pickLanguage,
+    );
+  }
+}
+
+/// The app (screen text) language row. Separate from the voice language row
+/// above: choosing French here changes the words on screen and leaves the
+/// recognizer and speaker alone. Stored under `nexus.app.language`.
+class _AppLanguageRow extends StatefulWidget {
+  const _AppLanguageRow();
+
+  @override
+  State<_AppLanguageRow> createState() => _AppLanguageRowState();
+}
+
+class _AppLanguageRowState extends State<_AppLanguageRow> {
+  late final AppLanguageSettings _appLanguage = AppLanguageSettings.instance;
+
+  @override
+  void initState() {
+    super.initState();
+    _appLanguage.addListener(_onChanged);
+    unawaited(
+      _appLanguage.attach().then((_) {
+        if (mounted) setState(() {});
+      }),
+    );
+  }
+
+  void _onChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _appLanguage.removeListener(_onChanged);
+    super.dispose();
+  }
+
+  Future<void> _pickLanguage() async {
+    final String? tag = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: context.ui.surface,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (BuildContext sheetContext) {
+        final c = sheetContext.ui;
+        return SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.9,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 16, 12, 6),
+                  child: Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text(
+                              sheetContext.tr('App language'),
+                              style: NexusType.rowTitle(c),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              sheetContext.tr(
+                                "Used for the text on Nexus's screens.",
+                              ),
+                              style: NexusType.rowMeta(c),
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: sheetContext.tr('Close'),
+                        onPressed: () => Navigator.of(sheetContext).pop(),
+                        icon: Icon(Icons.close_rounded, color: c.textMuted),
+                      ),
+                    ],
+                  ),
+                ),
+                Flexible(
+                  child: LayoutBuilder(
+                    builder: (BuildContext context, BoxConstraints constraints) {
+                      const double rowExtent = 48;
+                      final int wholeRows =
+                          (constraints.maxHeight / rowExtent).floor().clamp(
+                            1,
+                            kVoiceLanguages.length,
+                          );
+                      return SizedBox(
+                        height: wholeRows * rowExtent,
+                        child: ListView.builder(
+                          key: const Key('nexus-app-language-list'),
+                          physics: const ClampingScrollPhysics(),
+                          padding: EdgeInsets.zero,
+                          itemExtent: rowExtent,
+                          itemCount: kVoiceLanguages.length,
+                          itemBuilder: (BuildContext context, int index) {
+                            final VoiceLanguage language =
+                                kVoiceLanguages[index];
+                            final bool selected =
+                                language.tag == _appLanguage.language;
+                            return _LanguageSheetRow(
+                              key: ValueKey<String>(
+                                'app-language-${language.tag}',
+                              ),
+                              label: language.label,
+                              tag: language.tag,
+                              selected: selected,
+                              onTap: () => Navigator.of(
+                                sheetContext,
+                              ).pop(language.tag),
+                            );
+                          },
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+    if (tag == null) return;
+    await _appLanguage.setLanguage(tag);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.ui;
+    return NexusRow(
+      key: const Key('nexus-app-language'),
+      title: context.tr('App language'),
+      subtitle: context.tr("Used for the text on Nexus's screens."),
+      leading: const NexusIconTile(Icons.language_rounded),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Text(
+            _appLanguage.choice.label,
+            style: NexusType.rowMeta(c).copyWith(color: c.textStrong),
+          ),
+          const SizedBox(width: 4),
+          Icon(Icons.expand_more_rounded, color: c.textMuted),
+        ],
+      ),
+      onTap: _pickLanguage,
+    );
+  }
+}
+
+/// One fixed-height row of a language sheet. The sheet sizes the list to a
+/// whole number of these rows, so a language is never cut in half at the edge.
+class _LanguageSheetRow extends StatelessWidget {
+  const _LanguageSheetRow({
+    super.key,
+    required this.label,
+    required this.tag,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final String tag;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.ui;
+    return SizedBox(
+      height: 48,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 20),
+          child: Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  label,
+                  style: NexusType.rowTitle(c).copyWith(fontSize: 14),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                tag,
+                style: NexusType.rowMeta(c).copyWith(fontSize: 12),
+              ),
+              if (selected) ...<Widget>[
+                const SizedBox(width: 8),
+                Icon(Icons.check_rounded, size: 20, color: c.accent),
+              ],
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
@@ -1844,6 +3254,7 @@ class _NexusMemoryVaultPageState extends State<NexusMemoryVaultPage> {
                 key: kNexusMemoryTopicField,
                 controller: topic,
                 autofocus: true,
+                maxLength: kMemoryTopicLimit,
                 decoration: const InputDecoration(
                   labelText: 'Topic',
                   hintText: 'e.g. name',
@@ -1853,6 +3264,7 @@ class _NexusMemoryVaultPageState extends State<NexusMemoryVaultPage> {
               TextField(
                 key: kNexusMemoryFactField,
                 controller: fact,
+                maxLength: kMemoryTextLimit,
                 decoration: const InputDecoration(
                   labelText: 'Fact',
                   hintText: 'e.g. TVCraft',
@@ -2000,7 +3412,11 @@ class _NexusMemoryVaultPageState extends State<NexusMemoryVaultPage> {
 }
 
 class PrivacyPage extends StatefulWidget {
-  const PrivacyPage({super.key});
+  const PrivacyPage({super.key, this.mesh});
+
+  /// The live mesh and store, so Delete everything can clear the agent memory
+  /// and ask a paired PC to clear its proactive help log.
+  final MeshService? mesh;
 
   @override
   State<PrivacyPage> createState() => _PrivacyPageState();
@@ -2156,8 +3572,21 @@ class _PrivacyPageState extends State<PrivacyPage> {
     if (!confirmed || !mounted) return;
     setState(() => _busy = true);
     await MemoryService.instance.clear();
+    await SystemPrompt.instance.clear();
+    CommandService.clearAllLiveMemory();
+    final MeshService? mesh = widget.mesh;
+    if (mesh != null) {
+      await mesh.store.clearAgentMemory();
+      if (mesh.pairedPc != null) {
+        final ProactiveHelpReply cleared = await mesh.clearProactiveLog();
+        if (!cleared.ok) {
+          debugPrint('PRIVACY: PC proactive log was not cleared (${cleared.error})');
+        }
+      }
+    }
     await ChatLog.instance.clearAll();
     await AttachmentStore.instance.clear();
+    await QueryLog.i.clear();
     if (!mounted) return;
     setState(() => _busy = false);
     ScaffoldMessenger.of(context)

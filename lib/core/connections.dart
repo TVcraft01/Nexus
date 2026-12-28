@@ -125,6 +125,8 @@ const List<Connector> kConnectors = <Connector>[
       ]),
       ConnectorPermission('Open apps and settings', <String>[
         'open_app',
+        'open_music_folder',
+        'open_audio_file',
         'navigate_to',
       ]),
     ],
@@ -184,7 +186,7 @@ class PrefsConnectionsStore implements ConnectionsStore {
     try {
       return _prefs ??= await SharedPreferences.getInstance();
     } catch (error) {
-      debugPrint('CONNECTIONS: no preferences store ($error)');
+      debugPrint('CONNECTIONS: no preferences store (${error.runtimeType})');
       return null;
     }
   }

@@ -51,8 +51,9 @@ class UndoJournal {
   }
 
   /// Oldest first, as the run performed them.
-  List<UndoEntry> lastRun(String agent) =>
-      List<UndoEntry>.unmodifiable(_byAgent[agent.trim()] ?? const <UndoEntry>[]);
+  List<UndoEntry> lastRun(String agent) => List<UndoEntry>.unmodifiable(
+    _byAgent[agent.trim()] ?? const <UndoEntry>[],
+  );
 
   bool canUndo(String agent) => lastRun(agent).isNotEmpty;
 

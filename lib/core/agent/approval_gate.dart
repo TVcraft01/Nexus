@@ -49,8 +49,10 @@ class GateVerdict {
 /// Passing one to `Executor.run` is the only way a step that needs approval
 /// can run in an attended run; the answer is used for that step and thrown
 /// away, so it cannot become a standing permission.
-typedef ApprovalPrompter =
-    Future<bool> Function(PlanStep step, GateVerdict verdict);
+typedef ApprovalPrompter = Future<bool> Function(
+  PlanStep step,
+  GateVerdict verdict,
+);
 
 class ApprovalGate {
   const ApprovalGate();
@@ -97,7 +99,7 @@ class ApprovalGate {
       return GateVerdict(
         GateDecision.needsApproval,
         'a scheduled run cannot ask, so this ${step.risk.level}-risk step was '
-            'skipped',
+        'skipped',
       );
     }
     return GateVerdict(

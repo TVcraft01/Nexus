@@ -42,7 +42,9 @@ class PairPayload {
     final trimmed = raw.trim();
     if (!trimmed.startsWith('nexus://pair')) return null;
 
-    final query = trimmed.contains('?') ? trimmed.substring(trimmed.indexOf('?') + 1) : '';
+    final query = trimmed.contains('?')
+        ? trimmed.substring(trimmed.indexOf('?') + 1)
+        : '';
     Map<String, String> params;
     try {
       params = Uri.splitQueryString(query);
@@ -61,7 +63,11 @@ class PairPayload {
         : <String>[];
     final version = int.tryParse(params['v'] ?? '1') ?? 1;
 
-    if (id == null || code == null || port == null || port <= 0 || port > 65535) {
+    if (id == null ||
+        code == null ||
+        port == null ||
+        port <= 0 ||
+        port > 65535) {
       return null;
     }
     if (!RegExp(r'^[A-Z2-9]{4}-[A-Z2-9]{4}$').hasMatch(code)) {
@@ -69,8 +75,13 @@ class PairPayload {
     }
     final int? ramBytes = int.tryParse(params['ram'] ?? '');
     return PairPayload(
-      version: version, id: id, name: name, port: port, code: code,
-      ip: ip, ips: ips,
+      version: version,
+      id: id,
+      name: name,
+      port: port,
+      code: code,
+      ip: ip,
+      ips: ips,
       ramBytes: ramBytes != null && ramBytes > 0 ? ramBytes : null,
       irohTicket: params['iroh'] ?? '',
     );

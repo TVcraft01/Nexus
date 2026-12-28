@@ -37,22 +37,10 @@ class WakeCommand {
 /// wake word a second time, so those are tidied first. The grammar itself is
 /// deliberately the PC router's: a plain sentence like "what is the weather"
 /// or "stop the music" is not a command.
-WakeCommand? parseWakeCommand(String heard) {
-  String s = heard.trim();
-  if (s.isEmpty) return null;
-  // Punctuation the recognizer adds at the end ("scroll down.").
-  s = s.replaceAll(RegExp(r'[.,!?;:]+$'), '').trim();
-  s = s.replaceAll(RegExp(r'\s+'), ' ');
-  if (s.isEmpty) return null;
+String tidyWakePhrase(String heard) {
+  String s = stripWakePrefixes(heard);
+  if (s.isEmpty) return '';
   String lower = s.toLowerCase();
-  // The wake word caught again in the same utterance ("Nexus scroll down").
-  for (final String prefix in const <String>['hey nexus ', 'nexus ']) {
-    if (lower.startsWith(prefix)) {
-      s = s.substring(prefix.length).trim();
-      lower = s.toLowerCase();
-      break;
-    }
-  }
   // A polite word around the command ("scroll down please", "please stop").
   if (lower.startsWith('please ')) {
     s = s.substring('please '.length).trim();
@@ -62,6 +50,41 @@ WakeCommand? parseWakeCommand(String heard) {
     s = s.substring(0, s.length - ' please'.length).trim();
     lower = s.toLowerCase();
   }
+  return s.trim();
+}
+
+/// Removes one or more leading wake words ("nexus", "hey nexus", "ok nexus")
+/// and the punctuation the recognizer puts around them ("Nexus, flash light").
+String stripWakePrefixes(String heard) {
+  String s = heard.trim();
+  if (s.isEmpty) return '';
+  s = s.replaceAll(RegExp(r'[.,!?;:]+$'), '').trim();
+  s = s.replaceAll(RegExp(r'\s+'), ' ');
+  if (s.isEmpty) return '';
+  final RegExp wake = RegExp(
+    r'^(?:(?:hey|ok|okay)[\s,]+)?nexus\b[\s,;:.!?]*',
+    caseSensitive: false,
+  );
+  while (true) {
+    final RegExpMatch? match = wake.firstMatch(s);
+    if (match == null) break;
+    s = s.substring(match.end).trim();
+    if (s.isEmpty) return '';
+  }
+  return s.replaceAll(RegExp(r'[.,!?;:]+$'), '').trim();
+}
+
+/// True only when the utterance is the wake word and nothing else: "nexus",
+/// "hey nexus", "Nexus,", or "nexus nexus". A phrase that holds any command
+/// word after the wake word is not bare.
+bool isBareWakePhrase(String heard) {
+  final RegExp hasWake = RegExp(r'\bnexus\b', caseSensitive: false);
+  if (!hasWake.hasMatch(heard)) return false;
+  return stripWakePrefixes(heard).isEmpty;
+}
+
+WakeCommand? parseWakeCommand(String heard) {
+  final String s = tidyWakePhrase(heard);
   if (s.isEmpty) return null;
 
   final int space = s.indexOf(' ');

@@ -7,6 +7,7 @@
 // listeners on loopback, because the interesting cases — a signature that is
 // not the expected key, a replayed nonce, an old build that cannot sign — only
 // exist once HTTP is involved.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -22,6 +23,8 @@ import 'package:nexus/core/store.dart' show ControlPath, NexusStore;
 import 'package:nexus/mesh/file_transfer_service.dart';
 import 'package:nexus/mesh/mesh_service.dart' as mesh
     show MeshService, PairedDevice;
+import 'package:nexus/core/link_tls.dart';
+import 'package:nexus/core/secret_store.dart';
 
 /// The id a ping actually carries: the sender's own identity, not a row id.
 String get _me => PairIdentity.current.id;
@@ -98,6 +101,10 @@ Future<int> _freePort() async {
 }
 
 void main() {
+  // Legacy round-trip fixtures use plain HTTP + raw HttpClient helpers.
+  // Production TLS/pinning is tested in round6_attack_test.dart.
+  LinkTls.debugUsePlainHttp = true;
+  SecureSecrets.setStoreForTesting(MemorySecretStore());
   group('the control key is derived, not exchanged', () {
     test('both sides of a pair derive the same key', () async {
       final String fromA = await deriveControlKeyString(
@@ -156,21 +163,24 @@ void main() {
       required String peerId,
       required String secret,
     }) async {
+      SecureSecrets.setStoreForTesting(MemorySecretStore());
       folder = Directory.systemTemp.createTempSync('nexus-mesh-ctl-');
       store = NexusStore(explicitPath: '${folder.path}/store.json');
       await store.load();
       store.port = await _freePort();
       await store.save();
-      store.upsertPaired(
-        mesh.PairedDevice(
-          id: peerId,
-          name: 'Ocean Phone',
-          platform: 'android',
-          address: '127.0.0.1',
-          port: 51821,
-          pairingSecret: secret,
-        ).toJson(),
-      );
+      final Map<String, dynamic> row = mesh.PairedDevice(
+        id: peerId,
+        name: 'Ocean Phone',
+        platform: 'android',
+        address: '127.0.0.1',
+        port: 51821,
+        pairingSecret: secret,
+      ).toJson();
+      // Legacy plain row: MeshService.start migrates the pairing secret into
+      // the secure vault before loading paired devices.
+      row['pairingSecret'] = secret;
+      store.upsertPaired(row);
       // Saved, because `MeshService.start` loads the store again — an in-memory
       // upsert would be wiped by the very call that is about to read it.
       await store.save();
@@ -307,12 +317,10 @@ void main() {
       expect(ping.deviceName, 'Kitchen tablet');
     });
 
-    test('a build from before this pass is still understood', () async {
-      // The mixed-version case, which is every pairing in the field today: the
-      // sender knows the receiver's transfer token and signs with it. The
-      // receiver also has a mesh key here, and must still accept the token —
-      // the older peer has nothing else to sign with, and refusing it would
-      // turn a working ping into a 401.
+    test('a receiver with a mesh key refuses the old transfer token', () async {
+      // Before key rotation, the device-wide transfer token kept working after
+      // a mesh pair. Now the derived key is the only proof that pair accepts,
+      // so a stale token signature is refused rather than downgrading.
       final String key = await pairKey();
       final _Link receiver = await knowing(
         key,
@@ -320,23 +328,25 @@ void main() {
       );
       final _Link sender = await _link();
       addTearDown(sender.dispose);
+      final List<NexusPing> seen = <NexusPing>[];
+      final StreamSubscription<NexusPing> sub = receiver.service.pings.listen(
+        seen.add,
+      );
+      addTearDown(sub.cancel);
 
-      final Future<NexusPing> arriving = receiver.service.pings.first;
       final NexusRequestResult result = await sender.service.ping(
         receiver.row(token: 'receiver-transfer-token'),
       );
 
-      expect(result.ok, isTrue, reason: result.message);
-      final NexusPing ping = await arriving.timeout(
-        const Duration(seconds: 2),
-      );
-      expect(ping.verified, isTrue);
+      expect(result.ok, isFalse, reason: 'a stale token must not verify');
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(seen, isEmpty);
     });
 
-    test('a row token wins, so a receiver that cannot derive still verifies', () async {
-      // An older receiver has no control key at all: it checks its own token and
-      // nothing else. A sender that preferred the derived key would be refused
-      // here, which is why the token is tried first.
+    test('a sender with a mesh key signs with the derived key', () async {
+      // An older receiver has no mesh key and checks only its own token. A
+      // sender that holds the mesh key must still sign with the derived key;
+      // that old receiver refuses it, which is the honest compatibility cut.
       final String key = await pairKey();
       final _Link oldReceiver = await _link(token: 'older-receiver-token');
       addTearDown(oldReceiver.dispose);
@@ -344,17 +354,19 @@ void main() {
       addTearDown(sender.dispose);
       // The sender has a mesh key *and* a token in the row.
       sender.service.peerControlKeyLookup = (String id) async => key;
+      final List<NexusPing> seen = <NexusPing>[];
+      final StreamSubscription<NexusPing> sub = oldReceiver.service.pings.listen(
+        seen.add,
+      );
+      addTearDown(sub.cancel);
 
-      final Future<NexusPing> arriving = oldReceiver.service.pings.first;
       final NexusRequestResult result = await sender.service.ping(
         oldReceiver.row(token: 'older-receiver-token'),
       );
 
-      expect(result.ok, isTrue, reason: result.message);
-      final NexusPing ping = await arriving.timeout(
-        const Duration(seconds: 2),
-      );
-      expect(ping.verified, isTrue);
+      expect(result.ok, isFalse, reason: 'the derived key is not its token');
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(seen, isEmpty);
     });
 
     /// A receiver whose acceptances land in a store, the way `main()` wires it.
@@ -395,9 +407,9 @@ void main() {
     });
 
     test('a ping proved by the token is counted on the token path', () async {
-      final String key = await pairKey();
+      // No mesh key exists for this legacy pair, so the token is the only key.
       final _Link receiver = await knowing(
-        key,
+        null,
         token: 'receiver-transfer-token',
       );
       final NexusStore store = await meteredInto(receiver);
@@ -487,8 +499,8 @@ void main() {
       expect(status, HttpStatus.ok);
       await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(
-        lines.where((String l) => l.startsWith('control: unsigned from')),
-        <String>['control: unsigned from Kitchen tablet 1.0.4'],
+        lines.where((String l) => l.startsWith('control: accepted path=')),
+        <String>['control: accepted path=unsigned'],
       );
       expect(metered, <String>['unsigned|$_me|Kitchen tablet|1.0.4']);
     });
@@ -510,8 +522,8 @@ void main() {
 
       await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(
-        lines.where((String l) => l.startsWith('control: unsigned from')),
-        <String>['control: unsigned from Kitchen tablet unknown'],
+        lines.where((String l) => l.startsWith('control: accepted path=')),
+        <String>['control: accepted path=unsigned'],
       );
     });
 

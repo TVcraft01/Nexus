@@ -17,7 +17,7 @@ import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
-import '../core/llm.dart' show kLlamaModel;
+import '../core/llm.dart' show kLlamaModel, verifyLlmModelFile;
 import '../core/on_device_model.dart';
 import 'split_models.dart';
 import 'split_protocol.dart';
@@ -57,7 +57,14 @@ Future<File> realSplitModelFile() async {
 Future<bool> realSplitModelPresent() async {
   try {
     final File file = await realSplitModelFile();
-    return file.existsSync() && file.lengthSync() == kLlamaModel.bytes;
+    // Size and SHA-256, not just existence: the split worker maps this file
+    // into native memory and must never load a swapped or edited model.
+    return verifyLlmModelFile(
+      file,
+      kLlamaModel,
+      fullHash: true,
+      removeOnMismatch: false,
+    );
   } catch (_) {
     return false;
   }
@@ -389,6 +396,18 @@ class LoadResult {
 
 
 void _workerMain(List<Object?> args) {
+  // Isolates do not inherit the main isolate's print hook. Suppress worker
+  // print output instead of letting it reach the platform log unredacted.
+  runZonedGuarded(
+    () => _workerMainBody(args),
+    (Object error, StackTrace stackTrace) {},
+    zoneSpecification: ZoneSpecification(
+      print: (Zone self, ZoneDelegate parent, Zone zone, String line) {},
+    ),
+  );
+}
+
+void _workerMainBody(List<Object?> args) {
   final SendPort handshake = args[0] as SendPort;
   final SendPort replyPort = args[1] as SendPort;
   final ReceivePort commands = ReceivePort();

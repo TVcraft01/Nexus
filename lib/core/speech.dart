@@ -14,6 +14,7 @@
 // difference between them is the whole point of a voice note: finish keeps the
 // words, stop throws them away.
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart'
     show
@@ -23,7 +24,9 @@ import 'package:flutter/foundation.dart'
         visibleForTesting;
 import 'package:flutter/services.dart' show MethodCall, MethodChannel;
 
+import 'chat_diagnostics.dart' show ChatDiagnostics, ChatFailureKind;
 import 'log_service.dart';
+import 'wav_input.dart' show decodeWavToPcm16kMono, kMaxWavSeconds;
 
 /// What a recognizer hands back is what it *heard*, not what was meant:
 /// "report.pdf" comes back as "report dot pdf", and the file-fetch grammar
@@ -109,6 +112,9 @@ String gluedVerbSplit(String heard) {
   return heard;
 }
 
+/// Hard cap on one utterance, even if the recognizer never ends on silence.
+const Duration kSpeechMaxListen = Duration(seconds: 60);
+
 class SpeechInput {
   const SpeechInput();
 
@@ -150,9 +156,15 @@ class SpeechInput {
     if (!available) return null;
     _wireChannel();
     try {
-      return await _channel.invokeMethod<String>('listen');
+      return await _channel
+          .invokeMethod<String>('listen')
+          .timeout(kSpeechMaxListen);
+    } on TimeoutException {
+      // A very long recording cannot hold the microphone forever.
+      await stop();
+      return null;
     } catch (error) {
-      LogService.instance.log('SPEECH: listen failed ($error)');
+      LogService.instance.log('SPEECH: listen failed (${error.runtimeType})');
       return null; // never crash the composer for a mic failure
     }
   }
@@ -185,6 +197,56 @@ class SpeechInput {
       await _channel.invokeMethod<void>('stop');
     } catch (_) {
       // A mic that cannot be stopped is not something the composer can fix.
+    }
+  }
+
+  /// Plays the short, soft listening cue on the phone. Called when the
+  /// microphone opens, after the wake word or the mic button. Never throws.
+  Future<void> playCue() async {
+    if (!available) return;
+    _wireChannel();
+    try {
+      await _channel.invokeMethod<void>('cue');
+    } catch (_) {
+      // A phone that cannot play the cue still listens.
+    }
+  }
+
+  /// Decodes a WAV clip safely, then plays it as 16 kHz mono PCM. Invalid
+  /// input returns false and never reaches the platform channel.
+  Future<bool> playWavClip(Uint8List wavBytes) async {
+    final Int16List pcm;
+    try {
+      pcm = decodeWavToPcm16kMono(wavBytes);
+    } catch (_) {
+      return false;
+    }
+    return playClip(pcm);
+  }
+
+  /// Plays a short 16 kHz mono PCM clip on the phone's speaker. Voice training
+  /// uses it to let the same system recognizer hear the recorded line again,
+  /// so a line the recognizer cannot understand does not count as a sample.
+  /// Returns false when the platform cannot play it.
+  Future<bool> playClip(Int16List pcm) async {
+    // A short voice clip, not an unbounded buffer: 60 s at 16 kHz mono.
+    if (!available || pcm.isEmpty || pcm.length > kMaxWavSeconds * 16000) {
+      return false;
+    }
+    final Uint8List bytes = Uint8List(pcm.length * 2);
+    final ByteData data = ByteData.sublistView(bytes);
+    for (int i = 0; i < pcm.length; i++) {
+      data.setInt16(i * 2, pcm[i], Endian.little);
+    }
+    try {
+      final bool? ok = await _channel.invokeMethod<bool>(
+        'playClip',
+        <String, Object?>{'pcm': bytes, 'sampleRate': 16000},
+      );
+      return ok ?? false;
+    } catch (error) {
+      LogService.instance.log('SPEECH: playClip failed (${error.runtimeType})');
+      return false;
     }
   }
 
@@ -360,10 +422,15 @@ class SpeechOutput {
     try {
       final bool spoke =
           await _channel.invokeMethod<bool>('speak', {'text': text}) ?? false;
-      if (spoke) speaking.value = true;
+      if (spoke) {
+        speaking.value = true;
+      } else {
+        ChatDiagnostics.error(ChatFailureKind.tts, 'speech engine unavailable');
+      }
       return spoke;
     } catch (error) {
-      LogService.instance.log('SPEECH: speak failed ($error)');
+      LogService.instance.log('SPEECH: speak failed (${error.runtimeType})');
+      ChatDiagnostics.error(ChatFailureKind.tts, 'speak failed');
       return false; // never crash the assistant for a speech failure
     }
   }

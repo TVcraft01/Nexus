@@ -32,7 +32,8 @@ class ScreenCaptureResult {
   bool get ok => path != null;
 
   @override
-  String toString() => ok ? 'ScreenCaptureResult($path)' : 'ScreenCaptureResult($message)';
+  String toString() =>
+      ok ? 'ScreenCaptureResult($path)' : 'ScreenCaptureResult($message)';
 }
 
 /// Takes one screenshot of this device.

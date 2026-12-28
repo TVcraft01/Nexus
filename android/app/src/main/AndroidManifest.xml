@@ -2,6 +2,10 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
@@ -36,11 +40,17 @@
     <uses-permission android:name="android.permission.USB_PERMISSION"/>
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>
     <uses-permission android:name="android.permission.READ_CONTACTS"/>
     <uses-permission android:name="android.permission.CALL_PHONE"/>
     <uses-permission android:name="android.permission.READ_CALENDAR"/>
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+    <!-- Reminders must ring on the minute. SCHEDULE_EXACT_ALARM covers Android
+         12; Android 13+ denies that permission by default, so USE_EXACT_ALARM
+         (auto-granted for alarm/reminder apps) keeps exact timing without a
+         hidden settings trip. -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
     <queries>
         <intent><action android:name="android.speech.tts.engine.TTS_SERVICE"/></intent>
         <provider android:authorities="com.android.contacts"/>
@@ -76,13 +86,16 @@
         android:allowBackup="true"
         android:fullBackupContent="@xml/backup_rules"
         android:dataExtractionRules="@xml/data_extraction_rules"
-        android:usesCleartextTraffic="true">
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:usesCleartextTraffic="false">
         <!-- The activity the app actually runs in. It deliberately carries no
              MAIN/LAUNCHER filter any more: the two launcher entries below are
              aliases of it, one per icon, and a filter here as well would put a
              second Nexus icon in the tray next to whichever alias is enabled.
-             Every other filter it had — the nexus://pair link and USB
-             attach — stays exactly where it was. -->
+             Every other filter it had — USB attach — stays exactly where it
+             was. The old `nexus://pair` VIEW link was removed: this build does
+             not pair from such a link, so leaving the filter let any app or web
+             page wake MainActivity with a pairing claim. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -93,12 +106,6 @@
             android:hardwareAccelerated="true"
             android:windowSoftInputMode="adjustResize">
             <meta-data android:name="io.flutter.embedding.android.NormalTheme" android:resource="@style/NormalTheme"/>
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW"/>
-                <category android:name="android.intent.category.DEFAULT"/>
-                <category android:name="android.intent.category.BROWSABLE"/>
-                <data android:scheme="nexus" android:host="pair"/>
-            </intent-filter>
             <intent-filter>
                 <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"/>
             </intent-filter>
@@ -173,6 +180,23 @@
             android:name=".ScreenCaptureService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection"/>
+        <!-- Background wake word: a microphone foreground service that keeps
+             listening with the app closed and the screen off. It owns the
+             headless Flutter engine (wakeServiceMain) and a partial wake lock. -->
+        <service
+            android:name=".WakeWordService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="microphone"/>
+        <receiver
+            android:name=".WakeWordBootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+            </intent-filter>
+        </receiver>
         <receiver
             android:name=".WakeWordSilenceReceiver"
             android:exported="false">
@@ -193,7 +217,24 @@
             android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/updater_paths"/>
         </provider>
-        <meta-data android:name="flutterEmbedding" android:value="2"/>
+                <!-- Spoken swipes and Back for the phone screen. The user enables
+             this service in Android accessibility settings; it only performs
+             gestures and never reads screen content. -->
+        <service
+            android:name=".NexusAccessibilityService"
+            android:exported="true"
+            android:label="Nexus gestures"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService"/>
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config"/>
+        </service>
+        <meta-data
+            android:name="flutterEmbedding"
+            android:value="2"/>
     </application>
     <queries>
         <intent><action android:name="android.intent.action.PROCESS_TEXT"/><data android:mimeType="text/plain"/></intent>

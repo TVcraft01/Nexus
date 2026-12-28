@@ -31,6 +31,24 @@ class AgentMemory {
 }
 
 class CommandService {
+  static final Set<void Function()> _liveMemoryResets = <void Function()>{};
+
+  /// Registers a live assistant memory that Privacy's Delete everything must
+  /// clear. Without this the running service would write its old facts back
+  /// on the next memory change.
+  static void addLiveMemoryReset(void Function() reset) =>
+      _liveMemoryResets.add(reset);
+
+  static void removeLiveMemoryReset(void Function() reset) =>
+      _liveMemoryResets.remove(reset);
+
+  static void clearAllLiveMemory() {
+    for (final void Function() reset
+        in List<void Function()>.of(_liveMemoryResets)) {
+      reset();
+    }
+  }
+
   final List<AgentDeviceSnapshot> Function() devices;
   final CommandInterpreter _interpreter;
   final Map<String, String> _learned;
@@ -234,6 +252,16 @@ class CommandService {
        // re-stamped as something more specific than the truth.
        _ledger = MemoryLedger.of(memory.ledger.stampMap);
 
+  /// Forgets every taught phrase, remembered default, fact and provenance
+  /// stamp in this live service and persists the empty state.
+  void resetMemory() {
+    _learned.clear();
+    _defaults.clear();
+    _facts.clear();
+    _ledger = const MemoryLedger();
+    onMemoryChanged?.call();
+  }
+
   /// Snapshot of the taught phrases, for persisting to the store.
   Map<String, String> get learnedSnapshot => Map.unmodifiable(_learned);
 
@@ -263,9 +291,14 @@ class CommandService {
   /// mesh. A local answer wins over an incoming one; never fires
   /// [onDefaultLearned] — the default came FROM the mesh, broadcasting it
   /// back would loop forever.
+  static const int kMaxSyncedFacts = 80;
+  static const int kMaxSyncedLearned = 500;
+  static const int kMaxSyncedDefaults = 500;
+
   void adoptDefault(String key, dynamic value, {String from = ''}) {
     if (key.isEmpty || value == null) return;
     if (_defaults.containsKey(key)) return;
+    if (_defaults.length >= kMaxSyncedDefaults) return;
     _defaults[key] = value;
     _ledger = _ledger.record(
       MemoryLedgerKind.preference,
@@ -284,6 +317,7 @@ class CommandService {
   void adoptFact(String fact, {String from = ''}) {
     final clean = fact.trim();
     if (clean.isEmpty) return;
+    if (_facts.length >= kMaxSyncedFacts) return;
     if (_facts.any((f) => f.text.toLowerCase() == clean.toLowerCase())) return;
     _facts.add(
       MemoryFact(
@@ -408,8 +442,7 @@ class CommandService {
                 question:
                     'I don\'t understand "$text". Did you mean "$meaning"?',
                 key: 'near:$normalized',
-                hint:
-                    'Answer "yes" to run it — or type the command it should mean. I remember either way.',
+                hint: 'Answer "yes" to run it — or type the command it should mean. I remember either way.',
               ),
             );
           }
@@ -658,9 +691,7 @@ class CommandService {
         onMemoryChanged?.call();
         onDefaultLearned?.call(argKey, value);
       }
-      return original != null
-          ? _resume(original, approval, requestId)
-          : null;
+      return original != null ? _resume(original, approval, requestId) : null;
     }
     if (key.startsWith('device:')) {
       // "Do it on My Phone?" — the answer names a device (or just "yes" for
@@ -830,10 +861,7 @@ class CommandService {
   /// transparency answers unable to tell the truth.
   bool _readsTheRecord(ParsedCommand command) =>
       command.action == AgentActions.helpGet &&
-      const {
-        'why',
-        'actions',
-      }.contains(command.arguments['topic']);
+      const {'why', 'actions'}.contains(command.arguments['topic']);
 
   /// The record of one request: what was asked, how Nexus resolved it, which
   /// device ran it, and what came of it.
@@ -870,7 +898,8 @@ class CommandService {
     };
     return LastAction(
       input: input.trim(),
-      origin: origin ??
+      origin:
+          origin ??
           (status == AgentResultStatus.needsInfo
               ? ActionOrigin.question
               : ActionOrigin.capability),
@@ -1001,7 +1030,7 @@ class CommandService {
       if (brainBound != null) return brainBound;
       return localAnswer(command, _answerContext);
     }
-    if (        action == AgentActions.greet ||
+    if (action == AgentActions.greet ||
         action == AgentActions.intro ||
         action == AgentActions.timeGet ||
         action == AgentActions.mathCalc ||
@@ -1104,8 +1133,7 @@ class CommandService {
       dispatch: AgentClarification(
         question: 'I don\'t know "$topic" yet.',
         key: 'teach:$normalized',
-        hint:
-            'Teach me what it should mean — or tap "what can you do" below to see everything I know.',
+        hint: 'Teach me what it should mean — or tap "what can you do" below to see everything I know.',
       ),
     );
   }
@@ -1298,7 +1326,8 @@ class CommandService {
     // without a second local prompt: reaching this point means the user
     // already chose that device (the "do it on My Phone?" question, a named
     // device, or a remembered choice) — the remote re-gates anyway.
-    final remotePlan = command.target.isNotEmpty &&
+    final remotePlan =
+        command.target.isNotEmpty &&
         (local == null || command.target != local!.id);
     final autoRun = locallyExecutable.contains(command.action) || remotePlan;
     if (approval == AgentApproval.required && !autoRun) {
@@ -1455,6 +1484,9 @@ class CommandService {
   void adoptLearned(String phrase, String meaning, {String from = ''}) {
     final key = CommandInterpreter.normalizePhrase(phrase);
     if (key.isEmpty) return;
+    // A local correction wins, and synced phrases cannot grow without bound.
+    if (_learned.containsKey(key)) return;
+    if (_learned.length >= kMaxSyncedLearned) return;
     _learned[key] = meaning.trim().toLowerCase();
     _ledger = _ledger.record(
       MemoryLedgerKind.phrase,
@@ -1475,6 +1507,7 @@ class CommandService {
   /// The catalog's window onto this service — built once, sees the live
   /// [_facts] list and the persistence/broadcast callbacks memory writes fire.
   AnswerContext? _answerCtx;
+
   /// What the assistant calls this user, and what the user calls it — set
   /// by first-run setup and by "call me sam" / "call yourself sophie".
   String? _userName;
@@ -1573,10 +1606,7 @@ class CommandService {
   /// drift from the typed one. A device-less ask that genuinely has to be
   /// asked about answers with the same question the interpreter raises, and
   /// the loop relays it.
-  AgentDispatchResult toolFileFetch({
-    required String filename,
-    String? from,
-  }) {
+  AgentDispatchResult toolFileFetch({required String filename, String? from}) {
     final named = from?.trim() ?? '';
     final command = ParsedCommand(
       action: AgentActions.fileFetch,
@@ -1615,7 +1645,10 @@ class CommandService {
     String requestId,
     String rawInput,
   ) {
-    final online = [for (final d in devices()) if (d.online) d];
+    final online = [
+      for (final d in devices())
+        if (d.online) d,
+    ];
     if (online.isEmpty) {
       return const AgentDispatchResult(
         status: AgentResultStatus.unavailable,

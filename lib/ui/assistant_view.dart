@@ -6,9 +6,11 @@ import 'package:flutter/cupertino.dart'
     show CupertinoActionSheetAction, CupertinoTextField;
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
-import 'package:flutter/services.dart'
-    show Clipboard, ClipboardData, HapticFeedback;
+import 'package:flutter/services.dart' show HapticFeedback;
 
+import '../core/nexus_clipboard.dart';
+import '../core/voice_challenge.dart';
+import '../core/voiceprint.dart';
 import '../core/agent_contract.dart';
 import '../core/agent_tools.dart';
 import '../core/brain.dart';
@@ -34,6 +36,7 @@ import 'components/nexus_ui.dart';
 import 'device_executor.dart';
 import 'local_files.dart';
 import 'nexus_core.dart';
+import 'sync_approval_card.dart';
 import 'theme.dart';
 
 /// The assistant is a translator from human to machine: it asks when it
@@ -151,6 +154,9 @@ class AssistantViewState extends State<AssistantView> {
   /// contact actions (call/text/email) are confirmed by a spoken yes/no;
   /// typed ones run directly.
   bool _lastInputWasVoice = false;
+
+  /// False until a saved voiceprint is loaded, so an unknown state is gated.
+  bool _hasVoiceprint = false;
 
   /// Contact actions that get a voice confirmation before running.
   static const _voiceConfirmActions = {
@@ -405,6 +411,9 @@ class AssistantViewState extends State<AssistantView> {
     // The conversation engine notifies on every thread/brain change; the
     // view rebuilds from it, exactly as its own setState used to.
     _conversation.addListener(_onConversationChanged);
+    unawaited(Voiceprint.load().then((Voiceprint? saved) {
+      if (mounted) _hasVoiceprint = saved != null;
+    }));
     _service = CommandService(
       devices: _buildSnapshots,
       local: AgentDeviceSnapshot(
@@ -451,6 +460,7 @@ class AssistantViewState extends State<AssistantView> {
         unawaited(widget.mesh.broadcastDefault(key, value));
       },
     );
+    CommandService.addLiveMemoryReset(_service.resetMemory);
     // And the other direction — adopt phrases taught on paired devices, live
     // (not only after a restart). The peer that sent it is recorded as the
     // source, so the memory says where it came from rather than "a device".
@@ -574,10 +584,25 @@ class AssistantViewState extends State<AssistantView> {
   /// The wake word fired: bring the app forward so the Listening state is
   /// visible, arm the mic through the existing push-to-talk path, and start
   /// the 5-second window — silence returns to idle with nothing said.
+  /// Challenge word waiting to be spoken after a wake, if any.
+  String? _wakeChallenge;
+  final VoiceChallengeDeck _wakeChallenges = VoiceChallengeDeck();
+
   void _onWakeWord() {
-    unawaited(WakeWord.ensure().platform.bringToFront());
+    if (_listening) return;
+    final SpeechInput speech = SpeechInput.current;
+    if (!speech.available) return;
+    final WakeWordController wake = WakeWord.ensure();
+    if (wake.requiresVoiceChallenge) {
+      // Always a fresh word for this wake; a previous unanswered word is gone.
+      _wakeChallenge = _wakeChallenges.next();
+      unawaited(SpeechOutput.current.speak('Say $_wakeChallenge to continue.'));
+    }
+    unawaited(wake.platform.bringToFront());
+    wake.beginUtteranceWindow();
+    // The same chime the mic button plays, before the recognizer opens.
+    unawaited(speech.playCue());
     unawaited(_listen());
-    WakeWord.ensure().beginUtteranceWindow();
   }
 
   /// The wake window expired with no speech: stop waiting, silently.
@@ -587,12 +612,14 @@ class AssistantViewState extends State<AssistantView> {
 
   @override
   void dispose() {
+    _wakeChallenge = null;
     // The wake controller is app-wide (Settings owns the toggle); this
     // view only unbinds its callbacks, never stops someone else's loop —
     // cleared unconditionally, like the mesh callbacks below.
     WakeWord.current
       ?..onWake = null
       ..onSilenceTimeout = null;
+    CommandService.removeLiveMemoryReset(_service.resetMemory);
     widget.mesh.onLearnedPhraseReceived = null;
     widget.mesh.onFactReceived = null;
     widget.mesh.onDefaultReceived = null;
@@ -721,6 +748,7 @@ class AssistantViewState extends State<AssistantView> {
       asUser: input.trim(),
       replaceLast: replaceLast,
       spoken: spoken,
+      approval: approval,
     );
     // Every ask refines what the assistant predicts you'll ask next.
     unawaited(_refreshFromLog());
@@ -865,6 +893,7 @@ class AssistantViewState extends State<AssistantView> {
     String? asUser,
     bool replaceLast = false,
     bool spoken = false,
+    AgentApproval approval = AgentApproval.required,
   }) {
     final plan = switch (result.dispatch) {
       final AgentActionPlan p => p,
@@ -911,6 +940,29 @@ class AssistantViewState extends State<AssistantView> {
         hasSideEffect &&
         _lastInputWasVoice &&
         _voiceConfirmActions.contains(action);
+
+    // A local spoken command that changes something, with no saved voiceprint,
+    // waits for a tap on the phone before it runs.
+    final changesSomething = plan != null || action != null;
+    if (approval == AgentApproval.required &&
+        !replaceLast &&
+        localSpokenCommandNeedsTap(
+          hasVoiceprint: _hasVoiceprint,
+          fromVoice: spoken,
+          changesSomething: changesSomething,
+        )) {
+      _conversation.appendResult(
+        const AgentDispatchResult(
+          status: AgentResultStatus.required,
+          message: kNoVoiceprintTapRequiredText,
+        ),
+        asUser: asUser,
+        replaceLast: false,
+        spoken: spoken,
+        pending: false,
+      );
+      return;
+    }
 
     _conversation.appendResult(
       result,
@@ -1037,10 +1089,32 @@ class AssistantViewState extends State<AssistantView> {
     // composer is simply idle again: no card, nothing said aloud, nothing to
     // dismiss. Silence gave Nexus nothing to answer, and a "sorry?" card for
     // every stray tap would turn the thread into a log of missed attempts.
-    if (text.isEmpty) return;
+    if (text.isEmpty) {
+      _wakeChallenge = null;
+      return;
+    }
     // Speech arrived: a wake window waiting on this utterance served its
     // purpose (a mic-button tap has no window, so this is a no-op there).
     WakeWord.current?.heardSpeech();
+    final String? pendingChallenge = _wakeChallenge;
+    if (pendingChallenge != null) {
+      _wakeChallenge = null;
+      if (!voiceChallengeMatches(text, pendingChallenge)) {
+        _conversation.appendResult(
+          AgentDispatchResult(
+            status: AgentResultStatus.succeeded,
+            dispatch: const AgentMessage(
+              'Voice check did not pass. Say Nexus again to retry.',
+            ),
+          ),
+          spoken: true,
+        );
+        return;
+      }
+      // Challenge passed: open the microphone once more for the command.
+      unawaited(_listen());
+      return;
+    }
     _controller.text = text;
     _onSubmit(voice: true);
   }
@@ -1326,6 +1400,22 @@ class AssistantViewState extends State<AssistantView> {
     String from,
     bool approve,
   ) async {
+    // This button belongs to one exact prompt. If a newer request replaced the
+    // card while it was on screen, this stale answer must not approve or deny
+    // the new one, and must not clear it.
+    if (!widget.mesh.isCurrentIncomingAgentRequest(from, request.requestId)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(
+              content: Text('That request was replaced. Nothing was done.'),
+              duration: Duration(seconds: 2),
+            ),
+          );
+      }
+      return;
+    }
     QueryLog.i.remote(
       from,
       request.action,
@@ -1362,7 +1452,11 @@ class AssistantViewState extends State<AssistantView> {
       result,
     );
     if (!mounted) return;
-    widget.mesh.dismissIncomingAgentRequest();
+    widget.mesh.dismissIncomingAgentRequest(
+      from: from,
+      requestId: request.requestId,
+    );
+    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
@@ -1995,11 +2089,7 @@ class AssistantViewState extends State<AssistantView> {
     setState(() {
       _profileState = p;
       _profileLoaded = true;
-      // Prefill the assistant name once so first-run setup starts with
-      // the default, ready to edit.
-      if (!p.onboarded && _onboardAssistant.text.isEmpty) {
-        _onboardAssistant.text = p.assistantName;
-      }
+      // A fresh setup starts blank: no prefilled name or answer.
     });
   }
 
@@ -2240,6 +2330,8 @@ class AssistantViewState extends State<AssistantView> {
           // screen they live inside the greeting, under it, and are not drawn
           // a second time here.
           if (!_greetingShown) _suggestionChips(),
+          // A fact, reminder or routine a paired device shared: one tap yes.
+          SyncApprovalCard(mesh: widget.mesh),
           // A peer's clipboard push, waiting for the tap that pastes it.
           _clipboardPill(),
           _composer(),
@@ -2995,19 +3087,25 @@ class AssistantViewState extends State<AssistantView> {
     final raw = widget.mesh.lastIncomingAgentRequest;
     if (raw == null) return null;
     final request = raw['request'];
-    if (request is! AgentRequest) return null;
-    return (from: raw['from'] as String, request: request);
+    final from = raw['from'];
+    if (request is! AgentRequest || from is! String || from.trim().isEmpty) {
+      return null;
+    }
+    if (request.requestId.trim().isEmpty) return null;
+    return (from: from, request: request);
   }
 
   /// "My Phone wants to: Call mom" — the receiving device re-approves the
   /// action locally before it runs here.
   Widget _incomingRequestView(({String from, AgentRequest request}) incoming) {
-    final fromName =
-        widget.mesh.pairedDevices
-            .where((d) => d.id == incoming.from)
-            .firstOrNull
-            ?.name ??
-        incoming.from;
+    final fromName = _promptText(
+      widget.mesh.pairedDevices
+              .where((d) => d.id == incoming.from)
+              .firstOrNull
+              ?.name ??
+          incoming.from,
+      max: 40,
+    );
     final request = incoming.request;
     return Container(
       padding: const EdgeInsets.all(14),
@@ -3422,42 +3520,52 @@ class AssistantViewState extends State<AssistantView> {
     );
   }
 
+  /// Safe text for a confirmation prompt: strips controls, bidi and invisible
+  /// characters and caps the length so a hostile peer name or argument cannot
+  /// hide or spoof the real target.
+  String _promptText(Object? raw, {int max = 80}) {
+    final clean = sanitizeUntrustedData(raw?.toString() ?? '', maxChars: 400);
+    final chars = clean.runes.toList();
+    if (chars.length <= max) return clean;
+    return '${String.fromCharCodes(chars.take(max - 1))}…';
+  }
+
   String _describeAction(AgentRequest request) {
     final a = request.arguments;
     switch (request.action) {
       case AgentActions.timerSet:
         return 'Set a timer';
       case AgentActions.webSearch:
-        return 'Search for ${a['query']}';
+        return 'Search for ${_promptText(a['query'], max: 60)}';
       case AgentActions.noteCreate:
         return 'Make a note';
       case AgentActions.openUrl:
-        return 'Open ${a['url']}';
+        return 'Open ${_promptText(a['url'], max: 80)}';
       case AgentActions.systemInfo:
         return 'Show system info';
       case AgentActions.volumeSet:
         return 'Volume ${a['mode']}';
       case AgentActions.ledBlink:
-        final target = a['target']?.toString() ?? request.target;
+        final target = _promptText(a['target'] ?? request.target, max: 40);
         return 'Blink $target';
       case AgentActions.clipboardWrite:
-        final text = (a['text']?.toString() ?? '').replaceAll('\n', ' ');
-        final preview = text.length > 40 ? '${text.substring(0, 40)}…' : text;
+        final text = _promptText(a['text'], max: 40);
+        final preview = text;
         return 'Copy "$preview"';
       case AgentActions.greet:
         return 'Say hello';
       case AgentActions.timeGet:
         return 'What time is it?';
       case AgentActions.mathCalc:
-        return 'Calculate ${a['expr']}';
+        return 'Calculate ${_promptText(a['expr'], max: 60)}';
       case AgentActions.helpGet:
         return 'What can you do?';
       case AgentActions.deviceList:
         return 'List devices';
       case AgentActions.appOpen:
-        return 'Open ${a['query']}';
+        return 'Open ${_promptText(a['query'], max: 60)}';
       case AgentActions.appClose:
-        return 'Close ${a['query']}';
+        return 'Close ${_promptText(a['query'], max: 60)}';
       case AgentActions.screenshot:
         return 'Take a screenshot';
       case AgentActions.batteryGet:
@@ -3476,12 +3584,12 @@ class AssistantViewState extends State<AssistantView> {
         if (a['mode'] == 'video') {
           final app = a['app']?.toString();
           return app == null
-              ? 'Video call ${a['contact']}'
-              : 'Video call ${a['contact']} on $app';
+              ? 'Video call ${_promptText(a['contact'], max: 40)}'
+              : 'Video call ${_promptText(a['contact'], max: 40)} on ${_promptText(app, max: 30)}';
         }
-        return 'Call ${a['contact']}';
+        return 'Call ${_promptText(a['contact'], max: 40)}';
       case AgentActions.messageSend:
-        return 'Text ${a['contact']}';
+        return 'Text ${_promptText(a['contact'], max: 40)}';
       case AgentActions.mediaPlay:
         return 'Play music';
       case AgentActions.mediaPause:
@@ -3499,7 +3607,7 @@ class AssistantViewState extends State<AssistantView> {
       case AgentActions.calendarRead:
         return 'Read calendar';
       case AgentActions.defineWord:
-        return 'Define ${a['word']}';
+        return 'Define ${_promptText(a['word'], max: 40)}';
       case AgentActions.translateText:
         return 'Translate';
       case AgentActions.unitConvert:
@@ -3513,13 +3621,13 @@ class AssistantViewState extends State<AssistantView> {
       case AgentActions.tellJoke:
         return 'Tell a joke';
       case AgentActions.findDevice:
-        return 'Find ${request.target}';
+        return 'Find ${_promptText(request.target, max: 40)}';
       case AgentActions.ringDevice:
-        return 'Ring ${request.target}';
+        return 'Ring ${_promptText(request.target, max: 40)}';
       default:
         // Naming a queued action is the registry's job — a raw id like
         // 'calendar.add' is not something to show a person.
-        return capabilityFor(request.action)?.label ?? request.action;
+        return _promptText(capabilityFor(request.action)?.label ?? request.action, max: 60);
     }
   }
 
@@ -3580,10 +3688,11 @@ class AssistantViewState extends State<AssistantView> {
   /// indistinguishable from a long press that did nothing, so the snackbar is
   /// part of the action rather than decoration.
   Future<void> _copyAnswer(String text) async {
-    await Clipboard.setData(ClipboardData(text: text));
+    final bool ok = await NexusClipboard.setSensitiveText(text);
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(const SnackBar(content: Text('Copied.')));
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(ok ? 'Copied.' : 'Could not copy.')));
   }
 
   /// Asks the last question again, exactly as typing it once more would —

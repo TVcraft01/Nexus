@@ -133,10 +133,13 @@ class AgentDefinition {
       name: text('name').trim(),
       goal: text('goal').trim(),
       tools: <String>[
-        for (final Object? tool in (json['tools'] as List?) ?? const <Object?>[])
+        for (final Object? tool
+            in (json['tools'] as List?) ?? const <Object?>[])
           if (tool is String && tool.trim().isNotEmpty) tool.trim(),
       ],
-      schedule: text('schedule').trim().isEmpty ? null : text('schedule').trim(),
+      schedule: text('schedule').trim().isEmpty
+          ? null
+          : text('schedule').trim(),
       approval: _approvalNamed(text('approval')),
       status: _statusNamed(text('status')),
       lastRunAt: DateTime.tryParse(text('lastRunAt')),

@@ -25,6 +25,7 @@
 //     channel to keep in step.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' show Random;
 
@@ -32,6 +33,8 @@ import 'package:flutter/foundation.dart'
     show debugPrint, immutable, visibleForTesting;
 
 import 'action_audit.dart';
+import 'agent_tools.dart'
+    show kUntrustedDataRule, modelClaimsApproval, textCarriesInjectedInstruction;
 import 'agent_contract.dart';
 import 'clock_context.dart' show nexusClockAnswer;
 import 'connections.dart';
@@ -39,6 +42,8 @@ import 'command_interpreter.dart'
     show CommandInterpreter, InterpretOutcome, InterpretResult;
 import 'device_actions.dart';
 import 'model_capabilities.dart';
+import 'nexus_log.dart';
+import 'routines.dart';
 
 /// The interpreter the phrase bridge reads with. Const and stateless, so one
 /// instance is the same as none.
@@ -65,7 +70,7 @@ SystemActionCall? actionFromPhrase(String text) {
   // transport the phone does not have a keycode for, and its phrases are all
   // shapes of one request. Read here, before the interpreter, so "replay this
   // track" is a command rather than a sentence a model has to translate.
-  if (_restartSong.hasMatch(phrase)) {
+  if (isRestartSongPhrase(phrase)) {
     return const SystemActionCall('restart_song');
   }
   final SystemActionCall? call = _translate(phrase);
@@ -77,6 +82,9 @@ SystemActionCall? actionFromPhrase(String text) {
 /// Anchored, and every one of them names the track: "start over" on its own is
 /// as likely to be about a story or a task, and a player jumping back to zero
 /// because the user said that is the fast path acting on a guess.
+bool isRestartSongPhrase(String text) =>
+    _restartSong.hasMatch(text.trim());
+
 final RegExp _restartSong = RegExp(
   r'^(?:'
   r'(?:re)?start\s+(?:this|the|that|current)?\s*(?:song|track|music)'
@@ -156,8 +164,12 @@ SystemActionCall? _translate(String phrase) {
       // The fast path exists for the sentences a user says expecting an
       // instant result, and a timer is one of them: waiting on a model to
       // translate "set a timer for five minutes" is the delay the path removes.
+      // A timer never carries alarm clock fields beside its duration.
+      if (command.arguments.keys.any((String key) => key != 'seconds')) {
+        return null;
+      }
       final Object? seconds = command.arguments['seconds'];
-      if (seconds is! int || seconds <= 0) return null;
+      if (seconds is! int || seconds < 1 || seconds > 604800) return null;
       return SystemActionCall('set_timer', <String, Object?>{
         'seconds': seconds,
       });
@@ -182,9 +194,9 @@ SystemActionCall? _translate(String phrase) {
       // sentence names music: a bare "play" may be about a preview or a track
       // the user is already looking at, and a bare "pause" may be about a
       // video. Named music is a request for the phone's player, which is what
-      // the media key reaches.
+      // the media key reaches. "play my playlist" is the same request.
       if (!RegExp(
-        r'\b(music|musique)\b',
+        r'\b(music|musique|playlist|playlists)\b',
         caseSensitive: false,
       ).hasMatch(phrase)) {
         return null;
@@ -196,22 +208,32 @@ SystemActionCall? _translate(String phrase) {
       );
     case AgentActions.volumeSet:
     case AgentActions.brightnessSet:
-      // Up/down are relative steps the vocabulary cannot express, and a level
-      // outside the range `SystemActionCall` accepts is not one either.
-      if (command.arguments['mode'] != 'set') return null;
+      final bool brightness = command.action == AgentActions.brightnessSet;
+      final String mode = command.arguments['mode']?.toString() ?? 'set';
+      // Volume up/down are relative steps the phone's own volume key does.
+      // Brightness stays level-only, as before.
+      if (mode == 'up' || mode == 'down') {
+        if (brightness) return null;
+        return SystemActionCall('set_volume', <String, Object?>{'mode': mode});
+      }
+      if (mode != 'set') return null;
       final Object? level = command.arguments['level'];
       if (level is! int) return null;
-      final bool brightness = command.action == AgentActions.brightnessSet;
       if (level < (brightness ? 1 : 0) || level > 100) return null;
       return SystemActionCall(
         brightness ? 'set_brightness' : 'set_volume',
-        <String, Object?>{'level': level},
+        <String, Object?>{'mode': 'set', 'level': level},
       );
     case AgentActions.alarmSet:
       // "set an alarm for 7am". The interpreter reads the clock time; the
       // range is checked here for the same reason the model's JSON is: an
       // alarm at 7:75 does not exist, and guessing would be worse than the
-      // model's answer.
+      // model's answer. An alarm never carries a timer shape beside it.
+      if (command.arguments.keys.any(
+        (String key) => key != 'hour' && key != 'minute',
+      )) {
+        return null;
+      }
       final Object? hour = command.arguments['hour'];
       final Object? minute = command.arguments['minute'];
       if (hour is! int || minute is! int) return null;
@@ -380,6 +402,16 @@ const Set<String> kFastPathActionNames = <String>{
   'cancel_timers',
   'show_alarms',
   'tell_joke',
+  'open_music_folder',
+  'open_audio_file',
+  'swipe_up',
+  'swipe_down',
+  'swipe_left',
+  'swipe_right',
+  'scroll_top',
+  'scroll_bottom',
+  'go_back',
+  'go_home',
 };
 
 /// What a failed `play_music` says — the same sentence whether Android refused
@@ -447,7 +479,7 @@ const String kSystemActionRules =
     'play_music only opens the music player. Never name a song or an artist as '
     'if you played it, and never invent what is playing. '
     'Do not output key-value pairs. If you cannot perform an action, speak in '
-    'plain English.';
+    'plain English. $kUntrustedDataRule';
 
 /// What the model is told about writing code.
 ///
@@ -537,6 +569,11 @@ class SystemActionCall {
   /// sentence ("Sure — here you go: {...}") even when told not to, and refusing
   /// that would mean the torch stays off because the model was chatty.
   static SystemActionCall? tryParse(String reply) {
+    // A reply that claims an approval has none: no action may run from it.
+    // Nor may a reply that carries instructions from a screen, page or file.
+    if (modelClaimsApproval(reply) || textCarriesInjectedInstruction(reply)) {
+      return null;
+    }
     for (final String json in _jsonObjects(reply)) {
       final SystemActionCall? call = _decode(json);
       if (call != null) return call;
@@ -646,6 +683,23 @@ class SystemActionCall {
           'level': level,
         });
       case 'set_alarm':
+        // An alarm is a clock time only, never a countdown.
+        for (final String forbidden in const <String>[
+          'seconds',
+          'duration',
+          'timer_seconds',
+          'minutes',
+          'countdown',
+          'timer',
+          'alarm_hour',
+          'alarm_minute',
+          'milliseconds',
+          'millis',
+          'mins',
+          'secs',
+        ]) {
+          if (decoded.containsKey(forbidden)) return null;
+        }
         final int? hour = _int(decoded['hour']);
         final int? minute = _int(decoded['minute']);
         // A 7 in the minute slot is a model that has confused the fields; an
@@ -657,10 +711,29 @@ class SystemActionCall {
           'minute': minute,
         });
       case 'set_timer':
+        // A timer is a countdown only, never a clock time.
+        for (final String forbidden in const <String>[
+          'hour',
+          'minute',
+          'alarm',
+          'alarm_hour',
+          'alarm_minute',
+          'clock',
+          'minutes',
+          'duration',
+          'countdown',
+          'timer',
+          'timer_seconds',
+          'milliseconds',
+          'mins',
+          'secs',
+        ]) {
+          if (decoded.containsKey(forbidden)) return null;
+        }
         final int? seconds = _int(decoded['seconds']);
         // Android's own timer takes a length in seconds and is answered by the
         // clock app; zero is not a timer, and a negative one is a bug.
-        if (seconds == null || seconds <= 0) return null;
+        if (seconds == null || seconds <= 0 || seconds > 604800) return null;
         return SystemActionCall('set_timer', <String, Object?>{
           'seconds': seconds,
         });
@@ -724,6 +797,14 @@ class SystemActionCall {
       case 'cancel_timers':
       case 'screenshot':
       case 'tell_joke':
+      case 'swipe_up':
+      case 'swipe_down':
+      case 'swipe_left':
+      case 'swipe_right':
+      case 'scroll_top':
+      case 'scroll_bottom':
+      case 'go_back':
+      case 'go_home':
         return SystemActionCall(action.trim());
       case 'navigate_to':
         final String? where = _string(
@@ -884,11 +965,20 @@ class DeviceSystemActions implements SystemActions {
       );
     }
     final (String action, Map<String, dynamic> args) = _plan(call);
+    final bool gesture = action == 'phoneGesture';
+    if (gesture) {
+      NexusLog.line('NEXUS swipe: ${call.action} requested');
+    }
     try {
       final ActionResult result = await (backend ?? deviceActionBackend()).run(
         action,
         args,
       );
+      if (gesture) {
+        NexusLog.line(
+          'NEXUS swipe: ${call.action} ${result.ok ? 'ok' : 'failed'}',
+        );
+      }
       final String? done = result.ok ? _done(call, result) : null;
       final String message = result.ok
           ? (done ?? result.message)
@@ -900,6 +990,14 @@ class DeviceSystemActions implements SystemActions {
       // caller. A refusal is not recorded — nothing happened to the phone.
       if (result.ok) {
         ActionAudit.instance.record(action: call.action, label: message);
+        // Routine observation: a real action Nexus just ran, with local time.
+        unawaited(
+          Routines.instance.recordAction(
+            call.action,
+            Map<String, dynamic>.from(call.args),
+            label: message,
+          ),
+        );
       }
       return SystemActionOutcome(
         ok: result.ok,
@@ -964,6 +1062,13 @@ class DeviceSystemActions implements SystemActions {
             'query': call.args['app_name'],
             'hint': androidPackageHint(call.args['app_name']?.toString() ?? ''),
           },
+        );
+      case 'open_music_folder':
+        return (AgentActions.musicFolderOpen, <String, dynamic>{});
+      case 'open_audio_file':
+        return (
+          AgentActions.audioFileOpen,
+          <String, dynamic>{'query': call.args['query']},
         );
       case 'send_sms':
         return (
@@ -1036,7 +1141,10 @@ class DeviceSystemActions implements SystemActions {
       case 'set_volume':
         return (
           AgentActions.volumeSet,
-          <String, dynamic>{'mode': 'set', 'level': call.args['level']},
+          <String, dynamic>{
+            'mode': call.args['mode'] ?? 'set',
+            if (call.args['level'] != null) 'level': call.args['level'],
+          },
         );
       case 'set_brightness':
         return (
@@ -1055,6 +1163,29 @@ class DeviceSystemActions implements SystemActions {
         return (
           AgentActions.callPlace,
           <String, dynamic>{'number': call.args['number']},
+        );
+      case 'swipe_up':
+      case 'swipe_down':
+      case 'swipe_left':
+      case 'swipe_right':
+      case 'scroll_top':
+      case 'scroll_bottom':
+      case 'go_back':
+      case 'go_home':
+        return (
+          'phoneGesture',
+          <String, dynamic>{
+            'direction': switch (call.action) {
+              'swipe_up' => 'up',
+              'swipe_down' => 'down',
+              'swipe_left' => 'left',
+              'swipe_right' => 'right',
+              'scroll_top' => 'top',
+              'scroll_bottom' => 'bottom',
+              'go_home' => 'home',
+              _ => 'back',
+            },
+          },
         );
       default:
         return (AgentActions.batteryGet, <String, dynamic>{});

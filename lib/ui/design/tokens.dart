@@ -165,8 +165,37 @@ class NexusPalette extends ThemeExtension<NexusPalette> {
   );
 
   /// The palette for the current theme.
-  static NexusPalette of(BuildContext context) =>
-      Theme.of(context).extension<NexusPalette>() ?? dark;
+  ///
+  /// The live shell registers [NexusUiColors] (in main_ui.dart) rather than
+  /// this extension. Screens pushed from it still read [NexusPalette], so when
+  /// this extension is absent the palette is built from the theme's own colour
+  /// scheme instead of falling back to dark. That keeps pushed pages such as
+  /// Server Agent in Daylight, Cyan and Dusk alike.
+  static NexusPalette of(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    final NexusPalette? registered = theme.extension<NexusPalette>();
+    if (registered != null) return registered;
+    final ColorScheme s = theme.colorScheme;
+    final bool dark = theme.brightness == Brightness.dark;
+    return NexusPalette(
+      bg: s.surfaceContainerLowest,
+      surface: s.surfaceContainerLow,
+      surfaceElevated: s.surfaceContainerHigh,
+      surfaceSecondary: s.surfaceContainerHighest,
+      separator: s.outlineVariant,
+      textPrimary: s.onSurface,
+      textSecondary: s.onSurfaceVariant,
+      textTertiary: s.onSurfaceVariant,
+      accent: s.primary,
+      accentStrong: s.secondary,
+      onAccent: s.onPrimary,
+      success: dark ? const Color(0xFF34D399) : const Color(0xFF0F7A4A),
+      warning: dark ? const Color(0xFFFBBF24) : const Color(0xFF8A5300),
+      danger: s.error,
+      onDanger: s.onError,
+      scrim: dark ? const Color(0xCC05080C) : const Color(0x6605080C),
+    );
+  }
 
   /// A tint of [accent] at [alpha] — the fill behind "this is Nexus" states.
   Color accentTint([double alpha = 0.12]) => accent.withValues(alpha: alpha);

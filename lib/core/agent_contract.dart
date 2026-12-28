@@ -44,6 +44,12 @@ abstract final class AgentActions {
   /// Deliberately separate from [mediaPlay]: that one is a transport key for a
   /// player that is already running, and this one is the intent that starts one.
   static const musicPlay = 'music.play';
+
+  /// Opens the Music folder (or the audio-file picker when there is none).
+  static const musicFolderOpen = 'music.folder.open';
+
+  /// Finds a named local audio file and opens it in the default music player.
+  static const audioFileOpen = 'audio.file.open';
   static const mediaPause = 'media.pause';
   static const mediaNext = 'media.next';
   static const mediaPrev = 'media.prev';
@@ -257,6 +263,7 @@ const Map<String, String> androidAppPackages = <String, String>{
   'contacts': 'com.google.android.contacts',
   'files': 'com.google.android.apps.nbu.files',
   'spotify': 'com.spotify.music',
+  'musify': 'com.gokadzev.musify',
   'music': 'com.google.android.apps.music',
   'netflix': 'com.netflix.mediaclient',
   'instagram': 'com.instagram.android',

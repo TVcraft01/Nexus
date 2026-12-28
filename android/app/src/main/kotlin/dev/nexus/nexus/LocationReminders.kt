@@ -5,9 +5,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
 import android.util.Log
 import io.flutter.plugin.common.MethodChannel
+import org.json.JSONObject
 
 /**
  * Place reminders on Android: the fence behind \"remind me at the store\".
@@ -50,6 +52,69 @@ class LocationReminders(private val activity: MainActivity) {
         const val ACTION_FENCE = "dev.nexus.nexus.LOCATION_FENCE"
         const val PREFS = "nexus_location_reminders"
         const val KEY_FIRED = "fired_ids"
+        const val KEY_FENCE_PREFIX = "fence:"
+
+        /// The fence intent's data URI must name the same reminder id as the
+        /// extra. A legacy fence with no data URI is still allowed.
+        internal fun fenceDataMatches(intent: Intent, id: String): Boolean {
+            val data = intent.data ?: return true
+            if (data.scheme != "nexus" || data.host != "location-fence") {
+                return false
+            }
+            return data.pathSegments.joinToString("/") == id
+        }
+
+        data class FenceData(
+            val notificationId: Int,
+            val what: String,
+            val placeName: String,
+        )
+
+        fun rememberFence(context: Context, fence: Map<String, Any?>) {
+            val id = fence["id"]?.toString().orEmpty()
+            if (id.isEmpty()) return
+            try {
+                val obj = JSONObject()
+                    .put("notificationId", fenceNotificationId(fence, id))
+                    .put("what", fence["what"]?.toString().orEmpty())
+                    .put("placeName", fence["placeName"]?.toString().orEmpty())
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_FENCE_PREFIX + id, obj.toString())
+                    .apply()
+            } catch (e: Exception) {
+                Log.w("NexusLocation", "remember fence failed: ${e.javaClass.simpleName}")
+            }
+        }
+
+        /// Private reminder text for a fence is read from app storage at fire
+        /// time, never from the PendingIntent extras shown in system dumps.
+        fun loadFence(context: Context, id: String): FenceData? {
+            if (id.isEmpty()) return null
+            return try {
+                val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getString(KEY_FENCE_PREFIX + id, null) ?: return null
+                val obj = JSONObject(raw)
+                val notificationId = obj.optInt("notificationId", stableId(id))
+                FenceData(
+                    notificationId = notificationId,
+                    what = obj.optString("what", ""),
+                    placeName = obj.optString("placeName", ""),
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun forgetFence(context: Context, id: String) {
+            if (id.isEmpty()) return
+            try {
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove(KEY_FENCE_PREFIX + id)
+                    .apply()
+            } catch (_: Exception) {}
+        }
 
         /// The fence's notification id: Dart computes the same value (see
         /// LocationGeofences.notificationId) so both sides agree — but the
@@ -88,7 +153,7 @@ class LocationReminders(private val activity: MainActivity) {
                 next.add(id)
                 prefs.edit().putStringSet(KEY_FIRED, next).apply()
             } catch (e: Exception) {
-                Log.w("NexusLocation", "record fired failed: ${e.message}")
+                Log.w("NexusLocation", "record fired failed: ${e.javaClass.simpleName}")
             }
         }
     }
@@ -147,7 +212,7 @@ class LocationReminders(private val activity: MainActivity) {
                 },
             )
         } catch (e: Exception) {
-            Log.w(TAG, "current fix failed: ${e.message}")
+            Log.w(TAG, "current fix failed: ${e.javaClass.simpleName}")
             result.success(null)
         }
     }
@@ -157,7 +222,7 @@ class LocationReminders(private val activity: MainActivity) {
         val manager = try {
             activity.getSystemService(LocationManager::class.java)
         } catch (e: Exception) {
-            Log.w(TAG, "no location manager: ${e.message}")
+            Log.w(TAG, "no location manager: ${e.javaClass.simpleName}")
             return
         }
         for (fence in fences) {
@@ -175,10 +240,11 @@ class LocationReminders(private val activity: MainActivity) {
                     -1, // never expire: the store's spent mark retires fences
                     fenceIntent(fence),
                 )
+                rememberFence(activity, fence)
             } catch (e: SecurityException) {
-                Log.w(TAG, "fence needs permission: ${e.message}")
+                Log.w(TAG, "fence needs permission: ${e.javaClass.simpleName}")
             } catch (e: Exception) {
-                Log.w(TAG, "fence failed: ${e.message}")
+                Log.w(TAG, "fence failed: ${e.javaClass.simpleName}")
             }
         }
     }
@@ -191,10 +257,11 @@ class LocationReminders(private val activity: MainActivity) {
             return
         }
         for (id in ids) {
+            forgetFence(activity, id)
             try {
                 manager.removeProximityAlert(fenceIntent(mapOf("id" to id)))
             } catch (e: Exception) {
-                Log.w(TAG, "unfence failed: ${e.message}")
+                Log.w(TAG, "unfence failed: ${e.javaClass.simpleName}")
             }
         }
     }
@@ -203,9 +270,10 @@ class LocationReminders(private val activity: MainActivity) {
         val id = fence["id"]?.toString().orEmpty()
         val intent = Intent(activity, LocationFenceReceiver::class.java).apply {
             action = ACTION_FENCE
+            // Data makes the PendingIntent unique by reminder id even when
+            // two ids collide in the 31-bit DJB2 notification id.
+            data = Uri.parse("nexus://location-fence/${Uri.encode(id)}")
             putExtra("id", id)
-            putExtra("what", fence["what"]?.toString().orEmpty())
-            putExtra("placeName", fence["placeName"]?.toString().orEmpty())
             putExtra("notificationId", fenceNotificationId(fence, id))
         }
         // Mutable on purpose: the system fills in KEY_PROXIMITY_ENTERING
@@ -261,17 +329,21 @@ class LocationFenceReceiver : BroadcastReceiver() {
         if (!entering) return
         val id = intent.getStringExtra("id").orEmpty()
         if (id.isEmpty()) return
-        val what = intent.getStringExtra("what").orEmpty()
-        val place = intent.getStringExtra("placeName").orEmpty()
-        val text = if (what.isEmpty()) {
-            "You arrived${if (place.isEmpty()) "" else " at $place"}."
+        if (!LocationReminders.fenceDataMatches(intent, id)) return
+        // Read the private words from app storage, then forget them before
+        // posting. An old fence with no saved entry fails closed.
+        val fence = LocationReminders.loadFence(context, id) ?: return
+        LocationReminders.forgetFence(context, id)
+        val text = if (fence.what.isEmpty()) {
+            "You arrived${if (fence.placeName.isEmpty()) "" else " at ${fence.placeName}"}."
         } else {
-            "$what — you arrived${if (place.isEmpty()) "" else " at $place"}."
+            "${fence.what} — you arrived${if (fence.placeName.isEmpty()) "" else " at ${fence.placeName}"}."
         }
         ReminderReceiver.showNotification(
             context,
-            intent.getIntExtra("notificationId", id.hashCode() and 0x7fffffff),
+            fence.notificationId,
             text,
+            reminderId = id,
         )
         LocationReminders.recordFired(context, id)
     }

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:nexus/core/secret_store.dart';
 import 'package:nexus/core/system_command.dart';
 
 /// Every test in this package runs with system commands neutralised.
@@ -16,6 +17,10 @@ import 'package:nexus/core/system_command.dart';
 /// record it. Nothing else can reach the system, including tests written later,
 /// because the default only ever returns "the program ran and said nothing".
 Future<void> testExecutable(FutureOr<void> Function() testMain) async {
+  // Unit tests have no platform secure-storage plugin; use the in-memory
+  // implementation by default. Tests that exercise a broken store inject
+  // their own via SecureSecrets.setStoreForTesting.
+  SecureSecrets.setStoreForTesting(MemorySecretStore());
   systemCommandRunner = _nothing;
   await testMain();
 }

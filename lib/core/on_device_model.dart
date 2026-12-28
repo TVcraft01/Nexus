@@ -221,7 +221,7 @@ class PrefsModelChoiceStore implements ModelChoiceStore {
     try {
       return _prefs ??= await SharedPreferences.getInstance();
     } catch (error) {
-      debugPrint('MODEL: no preferences store ($error)');
+      debugPrint('MODEL: no preferences store (${error.runtimeType})');
       return null;
     }
   }
@@ -388,9 +388,11 @@ class OnDeviceModel {
   Future<bool> isPresent() async {
     try {
       final modelFile = await file();
-      return modelFile.existsSync() && modelFile.lengthSync() > 0;
+      // The pinned size is the cheap fingerprint: a truncated, swapped or
+      // oversize file is not the model. The load path additionally hashes it.
+      return modelFile.existsSync() && modelFile.lengthSync() == model.bytes;
     } on Object catch (e) {
-      debugPrint('MODEL: no documents directory ($e)');
+      debugPrint('MODEL: no documents directory (${e.runtimeType})');
       return false;
     }
   }
@@ -401,7 +403,7 @@ class OnDeviceModel {
       final modelFile = await file();
       return modelFile.existsSync() ? modelFile.lengthSync() : 0;
     } on Object catch (e) {
-      debugPrint('MODEL: no model size ($e)');
+      debugPrint('MODEL: no model size (${e.runtimeType})');
       return 0;
     }
   }
@@ -427,7 +429,7 @@ class OnDeviceModel {
       final modelFile = await file();
       Llm.cancelDownloadForPath(modelFile.path);
     } on Object catch (e) {
-      debugPrint('MODEL: could not cancel the download ($e)');
+      debugPrint('MODEL: could not cancel the download (${e.runtimeType})');
     }
   }
 
@@ -446,7 +448,7 @@ class OnDeviceModel {
         }
       }
     } on Object catch (e) {
-      debugPrint('MODEL: could not delete the model ($e)');
+      debugPrint('MODEL: could not delete the model (${e.runtimeType})');
     }
     return freed;
   }

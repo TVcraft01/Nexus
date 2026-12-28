@@ -29,11 +29,11 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart' show Sha256;
-import 'package:flutter/foundation.dart' show ChangeNotifier, debugPrint;
+import 'package:flutter/foundation.dart'
+    show ChangeNotifier, debugPrint, visibleForTesting;
 import 'package:iroh_flutter/iroh_flutter.dart' as iroh;
 
 import '../split/split_protocol.dart' show kSplitAlpn;
-
 
 /// The one ALPN this app speaks on iroh. A peer that speaks something else is
 /// refused by iroh itself, before a byte of ours is read.
@@ -160,10 +160,7 @@ class IrohFlutterEndpoint implements IrohEndpoint, IrohFixedPortEndpoint {
     final endpoint = await iroh.Endpoint.bindWithAddressLookup(
       resolve: (iroh.EndpointId _) async => null,
       secretKey: iroh.SecretKey.fromBytes(secret),
-      alpns: <List<int>>[
-        utf8.encode(kNexusIrohAlpn),
-        utf8.encode(kSplitAlpn),
-      ],
+      alpns: <List<int>>[utf8.encode(kNexusIrohAlpn), utf8.encode(kSplitAlpn)],
       relayMode: iroh.RelayMode.disabled,
     );
     return IrohFlutterEndpoint._(endpoint);
@@ -231,18 +228,16 @@ class IrohFlutterEndpoint implements IrohEndpoint, IrohFixedPortEndpoint {
     // loop that called this is the only one the link has, and a silent peer
     // must not be able to hold it. The throw is caught by `_acceptLoop`, which
     // then goes back to accepting; the connection itself idles out on its own.
-    final (send, recv) = await connection
-        .acceptBi()
-        .timeout(
+    final (send, recv) = await connection.acceptBi().timeout(
+      kIrohFirstStreamTimeout,
+      onTimeout: () {
+        debugPrint('NEXUS iroh: a peer connected and sent no stream');
+        throw TimeoutException(
+          'no stream from an accepted peer',
           kIrohFirstStreamTimeout,
-          onTimeout: () {
-            debugPrint('NEXUS iroh: a peer connected and sent no stream');
-            throw TimeoutException(
-              'no stream from an accepted peer',
-              kIrohFirstStreamTimeout,
-            );
-          },
         );
+      },
+    );
     return IrohInbound(alpn, _QuicPipe(send, recv));
   }
 
@@ -320,8 +315,7 @@ abstract final class IrohTicket {
     final String body = text.startsWith(scheme) && at >= 0
         ? text.substring(at + 2)
         : text;
-    final String normalised =
-        body.replaceAll('-', '+').replaceAll('_', '/');
+    final String normalised = body.replaceAll('-', '+').replaceAll('_', '/');
     try {
       final List<int> bytes = base64.decode(
         normalised.padRight((normalised.length + 3) ~/ 4 * 4, '='),
@@ -415,7 +409,8 @@ class IrohLink extends ChangeNotifier {
   void Function(IrohPipe pipe)? onSplitInbound;
 
   /// The pipes and sockets this link owns, so a close is a close.
-  final List<StreamSubscription<List<int>>> _pumps = <StreamSubscription<List<int>>>[];
+  final List<StreamSubscription<List<int>>> _pumps =
+      <StreamSubscription<List<int>>>[];
   final List<Socket> _shims = <Socket>[];
   Future<void>? _starting;
 
@@ -534,12 +529,12 @@ class IrohLink extends ChangeNotifier {
           .timeout(attachTimeout);
       return await _attach(pipe);
     } on TimeoutException {
-      debugPrint('NEXUS iroh: no route to $peerId in time');
+      debugPrint('NEXUS iroh: no route in time');
       return null;
     } catch (error) {
       // The message, not a stack: "connection refused" is the useful half and
       // it carries no key.
-      debugPrint('NEXUS iroh: dial failed ($error)');
+      debugPrint('NEXUS iroh: dial failed (${error.runtimeType})');
       return null;
     }
   }
@@ -583,10 +578,14 @@ class IrohLink extends ChangeNotifier {
             }
             continue;
           }
+          if (inbound.alpn != kNexusIrohAlpn) {
+            await inbound.pipe.close();
+            continue;
+          }
           final Socket socket = await _attach(inbound.pipe);
           onInbound?.call(socket);
         } catch (error) {
-          debugPrint('NEXUS iroh: inbound failed ($error)');
+          debugPrint('NEXUS iroh: inbound failed (${error.runtimeType})');
           if (!enabled || !identical(_endpoint, endpoint)) return;
           // A refused or broken incoming connection must not end the loop, and
           // must not spin it either.
@@ -619,32 +618,68 @@ class IrohLink extends ChangeNotifier {
     _shims
       ..add(client)
       ..add(serverSide);
-    _pumps.add(
-      serverSide.listen(
-        (List<int> bytes) => unawaited(pipe.write(bytes)),
-        onError: (_) => unawaited(pipe.close()),
-        onDone: () => unawaited(pipe.close()),
-        cancelOnError: false,
-      ),
+    late final StreamSubscription<List<int>> toPipe;
+    bool pipeClosed = false;
+    toPipe = serverSide.listen(
+      (List<int> bytes) {
+        // Backpressure: pause the local read until this write lands, so a
+        // slow peer cannot make an unbounded queue of writes in memory.
+        toPipe.pause();
+        unawaited(
+          pipe
+              .write(bytes)
+              .catchError((Object _) {
+                unawaited(pipe.close());
+              })
+              .whenComplete(() {
+                if (!pipeClosed) toPipe.resume();
+              }),
+        );
+      },
+      onError: (_) {
+        pipeClosed = true;
+        unawaited(pipe.close());
+      },
+      onDone: () {
+        pipeClosed = true;
+        unawaited(pipe.close());
+      },
+      cancelOnError: false,
     );
+    _pumps.add(toPipe);
     // Peer bytes go in on the server half, not the client half: a socket's
     // `add` writes to the *other* end's read stream. Writing on `client` would
     // loop the frame out through the pump, and the mesh would never see it.
-    _pumps.add(
-      pipe.incoming.listen(
-        (List<int> bytes) {
-          try {
-            serverSide.add(bytes);
-          } catch (_) {
-            // The mesh hung up: nothing is left to deliver to.
-            unawaited(pipe.close());
-          }
-        },
-        onError: (_) => serverSide.destroy(),
-        onDone: serverSide.destroy,
-        cancelOnError: false,
-      ),
+    late final StreamSubscription<List<int>> fromPipe;
+    fromPipe = pipe.incoming.listen(
+      (List<int> bytes) {
+        try {
+          serverSide.add(bytes);
+        } catch (_) {
+          // The mesh hung up: nothing is left to deliver to.
+          unawaited(pipe.close());
+          return;
+        }
+        // Pause this direction until the socket has flushed, so a peer that
+        // sends faster than the mesh reads cannot grow memory without bound.
+        fromPipe.pause();
+        unawaited(
+          serverSide
+              .flush()
+              .catchError((Object _) {
+                serverSide.destroy();
+              })
+              .whenComplete(() {
+                if (!_pumps.contains(fromPipe)) return;
+                fromPipe.resume();
+              }),
+        );
+      },
+      onError: (_) => serverSide.destroy(),
+      onDone: serverSide.destroy,
+      cancelOnError: false,
     );
+    _pumps.add(fromPipe);
     return client;
   }
 
@@ -693,9 +728,26 @@ class IrohUdpRelay {
 
   RawDatagramSocket? _external;
   final Map<String, _RelayFlow> _flows = <String, _RelayFlow>{};
+  final Set<String> _opening = <String>{};
   bool _closed = false;
 
+  /// Test seam: replace the per-source upstream bind. Production leaves this
+  /// null and binds an ephemeral loopback socket.
+  @visibleForTesting
+  Future<RawDatagramSocket> Function()? debugBindUpstream;
+
   bool get running => _external != null;
+
+  @visibleForTesting
+  int get debugFlowCount => _flows.length;
+
+  @visibleForTesting
+  int get debugInFlightCount => _flows.length + _opening.length;
+
+  /// Test seam: feed one datagram through the same admission path as a real
+  /// relay packet, so a concurrent burst can be exercised deterministically.
+  @visibleForTesting
+  Future<void> debugForward(Datagram datagram) => _forwardToEndpoint(datagram);
 
   /// Binds [fixedPort]. Returns false when that port is already in use.
   Future<bool> start() async {
@@ -730,15 +782,25 @@ class IrohUdpRelay {
     final String key = '${datagram.address.address}:${datagram.port}';
     _RelayFlow? flow = _flows[key];
     if (flow == null) {
+      // Reserve the slot before awaiting bind: a burst from many fake sources
+      // must not all pass the cap check and then create sockets past it. One
+      // pending bind per peer key also stops duplicate sockets for one source.
+      if (_opening.contains(key)) return;
+      if (_flows.length + _opening.length >= 256) {
+        _prune();
+        if (_flows.length + _opening.length >= 256) return;
+      }
+      _opening.add(key);
       final RawDatagramSocket upstream;
       try {
-        upstream = await RawDatagramSocket.bind(
-          InternetAddress.loopbackIPv4,
-          0,
-        );
+        upstream =
+            await (debugBindUpstream?.call() ??
+                RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0));
       } catch (_) {
+        _opening.remove(key);
         return;
       }
+      _opening.remove(key);
       if (_closed) {
         upstream.close();
         return;
@@ -751,12 +813,24 @@ class IrohUdpRelay {
         Datagram? reply;
         while ((reply = upstream.receive()) != null) {
           created.last = DateTime.now();
-          _external?.send(reply!.data, created.peerAddress, created.peerPort);
+          try {
+            _external?.send(reply!.data, created.peerAddress, created.peerPort);
+          } catch (_) {
+            // The fixed port closed while a reply was arriving.
+          }
         }
       });
     }
     flow.last = DateTime.now();
-    flow.upstream.send(datagram.data, InternetAddress.loopbackIPv4, localPort);
+    try {
+      flow.upstream.send(
+        datagram.data,
+        InternetAddress.loopbackIPv4,
+        localPort,
+      );
+    } catch (_) {
+      // Upstream closed during shutdown.
+    }
     _prune();
   }
 
@@ -777,6 +851,7 @@ class IrohUdpRelay {
       flow.upstream.close();
     }
     _flows.clear();
+    _opening.clear();
     final RawDatagramSocket? socket = _external;
     _external = null;
     socket?.close();

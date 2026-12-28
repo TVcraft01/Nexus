@@ -19,14 +19,16 @@
 // no model file. Guards: test/llm_test.dart.
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart'
-    show TargetPlatform, debugPrint, defaultTargetPlatform;
+    show TargetPlatform, debugPrint, defaultTargetPlatform, visibleForTesting;
 import 'package:llamadart/llamadart.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'brain.dart' show ChatTurn;
+import 'chat_limits.dart' show boundChatTurns;
 
 /// One model file Nexus can run: what it is called, exactly where it comes
 /// from, and the hash that proves the download is that exact file.
@@ -60,11 +62,285 @@ class LlmModel {
   int get megabytes => (bytes + 1024 * 1024 - 1) ~/ (1024 * 1024);
 }
 
+/// True when [name] is a plain model file stem, never a path. A model file is
+/// `<models dir>/<name>.gguf`; dots, slashes, traversal and control characters
+/// in the name would let a catalog entry write outside that folder.
+bool isSafeModelFileName(String name) {
+  if (name.isEmpty || name.length > 128) return false;
+  if (name == '.' || name == '..' || name.startsWith('.')) return false;
+  if (name.contains('..')) return false;
+  return RegExp(r'^[A-Za-z0-9][A-Za-z0-9._-]*$').hasMatch(name);
+}
+
+/// True when a GGUF model header can be read from [path]: the 4-byte `GGUF`
+/// magic, a supported format version (1-3), a non-zero sane tensor count and a
+/// bounded metadata count. Arbitrary bytes are not a model and must never reach
+/// the loader, even if a test or a bad pin happened to match their hash.
+bool isValidGgufHeaderSync(String path) {
+  RandomAccessFile? raf;
+  try {
+    raf = File(path).openSync(mode: FileMode.read);
+    final List<int> head = raf.readSync(24);
+    if (head.length != 24) return false;
+    if (head[0] != 0x47 || head[1] != 0x47 ||
+        head[2] != 0x55 || head[3] != 0x46) {
+      return false;
+    }
+    final ByteData view = ByteData.sublistView(Uint8List.fromList(head));
+    final int version = view.getUint32(4, Endian.little);
+    if (version < 1 || version > 3) return false;
+    final int tensors = view.getUint64(8, Endian.little);
+    final int metadata = view.getUint64(16, Endian.little);
+    if (tensors == 0 || tensors > 1000000) return false;
+    if (metadata > 1000000) return false;
+    return true;
+  } on Object {
+    return false;
+  } finally {
+    try {
+      raf?.closeSync();
+    } catch (_) {}
+  }
+}
+
+/// True when [path] contains no `..` segment and no NUL byte, so a models
+/// folder or name cannot escape upwards with a traversal path.
+bool isSafeModelPath(String path) {
+  if (path.isEmpty || path.contains('\u0000')) return false;
+  for (final String part in path.split(RegExp(r'[/\\]'))) {
+    if (part == '..') return false;
+  }
+  return true;
+}
+
+/// A directory that is a real directory (not a link) and is not writable by
+/// group or others. A models folder another local user can write is not a
+/// place a verified model can be trusted from.
+bool isPrivateModelDirectorySync(String path) {
+  try {
+    if (!isSafeModelPath(path)) return false;
+    final FileSystemEntityType type = FileSystemEntity.typeSync(
+      path,
+      followLinks: false,
+    );
+    if (type != FileSystemEntityType.directory) return false;
+    if (!Platform.isLinux && !Platform.isAndroid) return true;
+    final int mode = FileStat.statSync(path).mode & 0x1ff;
+    return (mode & 0x012) == 0;
+  } on Object {
+    return false;
+  }
+}
+
+/// How many bytes must stay free besides the model itself: one small page of
+/// headroom for filesystem metadata and the app while the fetch runs.
+const int kModelDownloadHeadroomBytes = 16 * 1024 * 1024;
+
+Future<int?> _availableModelSpaceBytes(String directory) async {
+  final Future<int?> Function(String)? probe = Llm.debugFreeSpaceProbe;
+  if (probe != null) {
+    try {
+      return await probe(directory);
+    } on Object {
+      return null;
+    }
+  }
+  if (!Platform.isLinux && !Platform.isAndroid && !Platform.isMacOS) {
+    return null;
+  }
+  try {
+    final ProcessResult result = Process.runSync('df', <String>['-Pk', directory]);
+    if (result.exitCode != 0) return null;
+    final List<String> lines = (result.stdout as String)
+        .split('\n')
+        .where((String l) => l.trim().isNotEmpty)
+        .toList();
+    if (lines.length < 2) return null;
+    final List<String> parts = lines.last.trim().split(RegExp(r'\s+'));
+    if (parts.length < 4) return null;
+    final int? kb = int.tryParse(parts[3]);
+    if (kb == null || kb < 0) return null;
+    return kb * 1024;
+  } on Object {
+    return null;
+  }
+}
+
+/// The fixed chat template Nexus applies, chosen by the model file name. A GGUF
+/// carries its own `tokenizer.chat_template`, and a model file from anywhere
+/// else could use that metadata to add instructions or roles. These templates
+/// are constants in the app and replace the model metadata at load time.
+const String kNexusChatMlTemplate =
+    "{% for message in messages %}{{ '<|im_start|>' + message['role'] + '\\n' + "
+    "message['content'] + '<|im_end|>\\n' }}{% endfor %}{% if add_generation_prompt "
+    "%}{{ '<|im_start|>assistant\\n' }}{% endif %}";
+
+const String kNexusLlama3Template =
+    "{% for message in messages %}{{ '<|start_header_id|>' + message['role'] + "
+    "'<|end_header_id|>\\n\\n' + message['content'] + '<|eot_id|>' }}{% endfor "
+    "%}{% if add_generation_prompt %}{{ '<|start_header_id|>assistant<|end_header_id|>\\n\\n' "
+    "}}{% endif %}";
+
+/// Template for [modelPath], ignoring anything in the model file itself.
+String fixedChatTemplateForModelPath(String modelPath) {
+  final String name = modelPath.split(RegExp(r'[/\\]')).last.toLowerCase();
+  if (name.startsWith('llama-3') || name.contains('llama-3.')) {
+    return kNexusLlama3Template;
+  }
+  // Qwen2.5, SmolLM2, Dolphin (ChatML fine-tunes) and the legacy model.gguf.
+  return kNexusChatMlTemplate;
+}
+
+/// True when [file] is exactly [model.bytes] long and, when [fullHash] is true,
+/// its SHA-256 matches [model.sha256]. A mismatch can delete the bad file so it
+/// is never loaded by a later call.
+///
+/// Verified files are remembered by path, size, modification time and change
+/// time: a status check stays cheap, while replacing or editing the file
+/// changes the stamp and forces the full hash again. Change time cannot be set
+/// by the caller, so a same-size same-mtime swap still re-hashes.
+final Map<String, String> _verifiedModelStamps = <String, String>{};
+
+/// True when [path] is a regular file, not a symlink, and is not sparse (its
+/// allocated blocks cover its full apparent size). A sparse file of the right
+/// length is not a model that was really downloaded.
+bool isStrictRegularModelFileSync(String path) {
+  final FileSystemEntityType type = FileSystemEntity.typeSync(
+    path,
+    followLinks: false,
+  );
+  if (type != FileSystemEntityType.file) return false;
+  if (path.startsWith('/proc/') || path.startsWith('/sys/')) return false;
+  if (!Platform.isLinux) return true;
+  try {
+    if (File(path).lengthSync() <= 0) return false;
+    final ProcessResult result = Process.runSync('stat', <String>[
+      '-c',
+      '%b %B %h',
+      path,
+    ]);
+    if (result.exitCode != 0) return false;
+    final List<String> parts = (result.stdout as String).trim().split(' ');
+    if (parts.length != 3) return false;
+    final int blocks = int.tryParse(parts[0]) ?? -1;
+    final int blockSize = int.tryParse(parts[1]) ?? -1;
+    final int links = int.tryParse(parts[2]) ?? -1;
+    if (blocks < 0 || blockSize <= 0 || links != 1) return false;
+    final int size = File(path).lengthSync();
+    return blocks * blockSize >= size;
+  } on Object {
+    return false;
+  }
+}
+
+Future<bool> verifyLlmModelFile(
+  File file,
+  LlmModel model, {
+  bool fullHash = true,
+  bool removeOnMismatch = false,
+  bool requireGguf = true,
+}) async {
+  try {
+    if (!await file.exists()) return false;
+    final FileSystemEntityType type = await FileSystemEntity.type(
+      file.path,
+      followLinks: false,
+    );
+    if (type != FileSystemEntityType.file) {
+      if (removeOnMismatch && type == FileSystemEntityType.link) {
+        try {
+          await file.delete();
+        } catch (_) {}
+      }
+      _verifiedModelStamps.remove(file.path);
+      return false;
+    }
+    if (!await file.exists()) return false;
+    final FileStat stat = await file.stat();
+    if (stat.size != model.bytes || !isStrictRegularModelFileSync(file.path)) {
+      if (removeOnMismatch) {
+        try {
+          await file.delete();
+        } catch (_) {}
+      }
+      _verifiedModelStamps.remove(file.path);
+      return false;
+    }
+    if (requireGguf && !isValidGgufHeaderSync(file.path)) {
+      if (removeOnMismatch) {
+        try {
+          await file.delete();
+        } catch (_) {}
+      }
+      _verifiedModelStamps.remove(file.path);
+      return false;
+    }
+    if (!fullHash) return true;
+    final String stamp =
+        '${stat.size}:${stat.modified.microsecondsSinceEpoch}:'
+        '${stat.changed.microsecondsSinceEpoch}:${model.sha256}';
+    if (_verifiedModelStamps[file.path] == stamp) return true;
+    final digest = Sha256().toSync().newHashSink();
+    await for (final List<int> chunk in file.openRead()) {
+      digest.add(chunk);
+    }
+    digest.close();
+    final String actual = digest
+        .hashSync()
+        .bytes
+        .map((int b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+    if (actual != model.sha256) {
+      if (removeOnMismatch) {
+        try {
+          await file.delete();
+        } catch (_) {}
+      }
+      _verifiedModelStamps.remove(file.path);
+      return false;
+    }
+    // The file can still be swapped between the stat above and the hash read;
+    // only cache it when the metadata still agrees with what was hashed.
+    final FileStat after = await file.stat();
+    if (after.size != model.bytes ||
+        after.modified.microsecondsSinceEpoch !=
+            stat.modified.microsecondsSinceEpoch ||
+        after.changed.microsecondsSinceEpoch !=
+            stat.changed.microsecondsSinceEpoch ||
+        !isStrictRegularModelFileSync(file.path)) {
+      _verifiedModelStamps.remove(file.path);
+      return false;
+    }
+    _verifiedModelStamps[file.path] = stamp;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/// Deletes a model path without following a symlink at that path. A regular
+/// file is removed; a link is removed as a link, never its target; a directory
+/// or special file is left alone.
+void _deleteModelPath(File file) {
+  try {
+    final FileSystemEntityType type = FileSystemEntity.typeSync(
+      file.path,
+      followLinks: false,
+    );
+    if (type == FileSystemEntityType.link) {
+      Link(file.path).deleteSync();
+    } else if (type == FileSystemEntityType.file) {
+      file.deleteSync();
+    }
+  } catch (_) {}
+}
+
 /// The phone model: Qwen2.5 0.5B Instruct, Q4_K_M — 470 MB of weights that
 /// leave room for the rest of the phone. Published by Qwen, Apache-2.0.
 const kPhoneModel = LlmModel(
   name: 'qwen2.5-0.5b-instruct-q4_k_m',
-  url: 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/'
+  url:
+      'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/'
       '9217f5db79a29953eb74d5343926648285ec7e67/'
       'qwen2.5-0.5b-instruct-q4_k_m.gguf',
   sha256: '74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db',
@@ -82,7 +358,8 @@ const kPhoneModel = LlmModel(
 /// checked.
 const kLlamaModel = LlmModel(
   name: 'llama-3.2-1b-instruct-q4_k_m',
-  url: 'https://huggingface.co/unsloth/Llama-3.2-1B-Instruct-GGUF/resolve/'
+  url:
+      'https://huggingface.co/unsloth/Llama-3.2-1B-Instruct-GGUF/resolve/'
       'b69aef112e9f895e6f98d7ae0949f72ff09aa401/'
       'Llama-3.2-1B-Instruct-Q4_K_M.gguf',
   sha256: '3f5a22426976ab26cfe84dba63c1d08391717abb1af893e10f1b2968d862dcc1',
@@ -93,7 +370,8 @@ const kLlamaModel = LlmModel(
 /// machine has and a phone should not be asked for.
 const kDesktopModel = LlmModel(
   name: 'qwen2.5-1.5b-instruct-q4_k_m',
-  url: 'https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/'
+  url:
+      'https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/'
       '91cad51170dc346986eccefdc2dd33a9da36ead9/'
       'qwen2.5-1.5b-instruct-q4_k_m.gguf',
   sha256: '6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e',
@@ -104,7 +382,8 @@ const kDesktopModel = LlmModel(
 /// in the gallery, for quick chat on a phone with little free memory.
 const kSmolLmModel = LlmModel(
   name: 'smollm2-360m-instruct-q8_0',
-  url: 'https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct-GGUF/resolve/'
+  url:
+      'https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct-GGUF/resolve/'
       '593b5a2e04c8f3e4ee880263f93e0bd2901ad47f/'
       'smollm2-360m-instruct-q8_0.gguf',
   sha256: '48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201',
@@ -115,7 +394,8 @@ const kSmolLmModel = LlmModel(
 /// class of phone, so the gallery lists it greyed out at the end.
 const kLlama3bModel = LlmModel(
   name: 'llama-3.2-3b-instruct-q4_k_m',
-  url: 'https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/'
+  url:
+      'https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/'
       '5ab33fa94d1d04e903623ae72c95d1696f09f9e8/'
       'Llama-3.2-3B-Instruct-Q4_K_M.gguf',
   sha256: '6c1a2b41161032677be168d354123594c0e6e67d2b9227c84f296ad037c728ff',
@@ -127,7 +407,8 @@ const kLlama3bModel = LlmModel(
 /// Dolphin uncensored-model series; commit and hash are pinned.
 const kDolphinLlamaModel = LlmModel(
   name: 'dolphin3.0-llama3.2-1b-q4_k_m',
-  url: 'https://huggingface.co/bartowski/Dolphin3.0-Llama3.2-1B-GGUF/resolve/'
+  url:
+      'https://huggingface.co/bartowski/Dolphin3.0-Llama3.2-1B-GGUF/resolve/'
       '617f94be9dfb802a3fa0ec64b12d7d085482a308/'
       'Dolphin3.0-Llama3.2-1B-Q4_K_M.gguf',
   sha256: '7ed39ee0638e18d3e47bf12e60e917c792ca5332606a72bd1882ab1f62a13a7a',
@@ -138,7 +419,8 @@ const kDolphinLlamaModel = LlmModel(
 /// in the gallery, quantized by bartowski from cognitivecomputations' release.
 const kDolphinQwenModel = LlmModel(
   name: 'dolphin3.0-qwen2.5-0.5b-q4_k_m',
-  url: 'https://huggingface.co/bartowski/Dolphin3.0-Qwen2.5-0.5B-GGUF/resolve/'
+  url:
+      'https://huggingface.co/bartowski/Dolphin3.0-Qwen2.5-0.5B-GGUF/resolve/'
       '2a4428efa5a7377c4404d0b9ff16ce41e52047b8/'
       'Dolphin3.0-Qwen2.5-0.5B-Q4_K_M.gguf',
   sha256: '6a53689e2cb91027fdc9e366142eba8e35f56c14ee353e0a4d64de981efbfffa',
@@ -269,13 +551,20 @@ class LlamaCppRuntime implements LlmRuntime {
   }) async {
     final engine = await LlamaEngine.load(
       LlamaModel(ModelSource.parse(modelPath)),
-      params: ModelParams(contextSize: contextSize, numberOfThreads: threads),
+      params: ModelParams(
+        contextSize: contextSize,
+        numberOfThreads: threads,
+        // The app's fixed template replaces the GGUF's own metadata template.
+        chatTemplate: fixedChatTemplateForModelPath(modelPath),
+      ),
     );
     _engine = engine;
     // Name the runtime that actually answered — reports should never guess
     // between llama.cpp and a delegate that quietly took over.
-    debugPrint('LLM: ${await engine.getBackendName()} ready, '
-        'ctx $contextSize, ${threads}t');
+    debugPrint(
+      'LLM: ${await engine.getBackendName()} ready, '
+      'ctx $contextSize, ${threads}t',
+    );
   }
 
   /// One answer, complete — the same stream [generateStream] hands out, joined.
@@ -289,12 +578,11 @@ class LlamaCppRuntime implements LlmRuntime {
     List<ChatTurn> messages, {
     required int maxTokens,
     required double temperature,
-  }) =>
-      generateStream(
-        messages,
-        maxTokens: maxTokens,
-        temperature: temperature,
-      ).join();
+  }) => generateStream(
+    messages,
+    maxTokens: maxTokens,
+    temperature: temperature,
+  ).join();
 
   @override
   Stream<String> generateStream(
@@ -305,16 +593,13 @@ class LlamaCppRuntime implements LlmRuntime {
     final engine = _engine;
     if (engine == null) throw StateError('generateStream() before load()');
     return engine
-        .create(
-          [
-            for (final turn in messages)
-              LlamaChatMessage.fromText(
-                role: _role(turn.role),
-                text: turn.content,
-              ),
-          ],
-          params: GenerationParams(maxTokens: maxTokens, temp: temperature),
-        )
+        .create([
+          for (final turn in messages)
+            LlamaChatMessage.fromText(
+              role: _role(turn.role),
+              text: turn.content,
+            ),
+        ], params: GenerationParams(maxTokens: maxTokens, temp: temperature))
         // The non-empty content deltas, in order — llama.cpp's raw pieces,
         // before any caller decides how to render them.
         .textDeltas();
@@ -365,6 +650,10 @@ class Llm {
   final int _threads;
   final LlmRuntime _runtime;
   final Future<Directory> Function() _modelsDir;
+  /// Check cached model bytes against the pinned size and SHA-256 before use.
+  /// Tests that supply a fake multi-hundred-megabyte file set this false; the
+  /// app never does.
+  final bool verifyModelFiles;
 
   LlmStatus _status = LlmStatus.idle;
   bool _disposed = false;
@@ -372,9 +661,25 @@ class Llm {
   Future<bool>? _fetching;
   Timer? _idle;
   Future<void> _tail = Future.value();
+  /// Private verified copy the runtime loads. The cached file the status line
+  /// and gallery see is never handed to llama.cpp directly, so swapping it after
+  /// the check cannot change what runs.
+  File? _verifiedSnapshot;
 
   /// Fetches in flight, by their target file path, so the gallery's Cancel
   /// button can stop the one the user is watching.
+  /// Test seam for the free-space check. Returns available bytes in the given
+  /// directory, or null when the platform cannot report it.
+  @visibleForTesting
+  static Future<int?> Function(String directoryPath)? debugFreeSpaceProbe;
+
+  /// Clears test seams and the cached verification stamps between tests.
+  @visibleForTesting
+  static void debugResetForTesting() {
+    debugFreeSpaceProbe = null;
+    _verifiedModelStamps.clear();
+  }
+
   static final Map<String, Llm> _activeDownloads = <String, Llm>{};
 
   /// Stops the download writing to [path], if one is running in this process.
@@ -395,6 +700,7 @@ class Llm {
     this.idleTimeout = const Duration(minutes: 5),
     this.contextSize = 2048,
     int? threads,
+    this.verifyModelFiles = true,
   }) : _runtime = runtime ?? LlamaCppRuntime(),
        _modelsDir = modelsDir ?? _defaultModelsDir,
        _threads = threads ?? Platform.numberOfProcessors.clamp(1, 4);
@@ -426,6 +732,11 @@ class Llm {
     final support = await getApplicationSupportDirectory();
     final dir = Directory('${support.path}/models');
     if (!dir.existsSync()) dir.createSync(recursive: true);
+    try {
+      if (Platform.isLinux || Platform.isAndroid) {
+        Process.runSync('chmod', <String>['700', dir.path]);
+      }
+    } catch (_) {}
     return dir;
   }
 
@@ -435,11 +746,12 @@ class Llm {
   /// asked from a status line, and a status line may not break the screen.
   Future<String?> modelName() async {
     try {
-      if (await _cachedFile().then((file) => file.existsSync())) {
-        return model.label;
-      }
+      final File file = await _cachedFile();
+      if (!file.existsSync()) return null;
+      if (!verifyModelFiles) return model.label;
+      return file.lengthSync() == model.bytes ? model.label : null;
     } on Object catch (e) {
-      debugPrint('LLM: no model directory ($e)');
+      debugPrint('LLM: no model directory (${e.runtimeType})');
     }
     return null;
   }
@@ -461,10 +773,46 @@ class Llm {
   /// caller who started it. Never throws — a failure is a false.
   Future<bool> download({void Function(double progress)? onProgress}) async {
     if (_disposed) return false;
-    final file = await _cachedFile();
-    if (file.existsSync()) {
-      onProgress?.call(1);
-      return true;
+    if (!isSafeModelFileName(model.name)) {
+      debugPrint('LLM: unsafe model name refused');
+      _status = LlmStatus.unavailable;
+      return false;
+    }
+    File file;
+    try {
+      file = await _cachedFile();
+    } on Object catch (e) {
+      debugPrint('LLM: unsafe model path refused (${e.runtimeType})');
+      _status = LlmStatus.unavailable;
+      return false;
+    }
+    final FileSystemEntityType cachedType = FileSystemEntity.typeSync(
+      file.path,
+      followLinks: false,
+    );
+    if (cachedType == FileSystemEntityType.link) {
+      debugPrint('LLM: cached ${model.name} is a symlink, refused');
+      _status = LlmStatus.unavailable;
+      return false;
+    }
+    if (cachedType == FileSystemEntityType.file) {
+      if (!verifyModelFiles ||
+          await verifyLlmModelFile(
+            file,
+            model,
+            fullHash: true,
+            removeOnMismatch: true,
+          )) {
+        if (verifyModelFiles &&
+            !isStrictRegularModelFileSync(file.path)) {
+          debugPrint('LLM: cached ${model.name} is sparse, refused');
+          _status = LlmStatus.unavailable;
+          return false;
+        }
+        onProgress?.call(1);
+        return true;
+      }
+      debugPrint('LLM: cached ${model.name} failed its integrity check');
     }
     return _ensureFile(file, onProgress: onProgress);
   }
@@ -528,7 +876,7 @@ class Llm {
     try {
       await previous;
       await for (final String piece in _runtime.generateStream(
-        messages,
+        boundChatTurns(messages),
         maxTokens: maxTokens,
         temperature: temperature,
       )) {
@@ -537,7 +885,7 @@ class Llm {
     } on Object catch (e) {
       // Thrown rather than swallowed: the caller may already be showing half
       // an answer, and it is the only one that can say so.
-      debugPrint('LLM: streaming generation failed ($e)');
+      debugPrint('LLM: streaming generation failed (${e.runtimeType})');
       rethrow;
     } finally {
       if (!gate.isCompleted) gate.complete();
@@ -577,12 +925,22 @@ class Llm {
     );
   }
 
+  void _dropVerifiedSnapshot() {
+    final File? snapshot = _verifiedSnapshot;
+    _verifiedSnapshot = null;
+    if (snapshot == null) return;
+    try {
+      if (snapshot.existsSync()) snapshot.deleteSync();
+    } catch (_) {}
+  }
+
   /// Free the loaded model now (the file stays).
   Future<void> unload() async {
     _idle?.cancel();
     _idle = null;
     if (_status != LlmStatus.ready) return;
     await _runtime.unload();
+    _dropVerifiedSnapshot();
     _status = LlmStatus.idle;
   }
 
@@ -593,6 +951,7 @@ class Llm {
     _idle?.cancel();
     _idle = null;
     await _runtime.dispose();
+    _dropVerifiedSnapshot();
     _status = LlmStatus.idle;
   }
 
@@ -611,7 +970,7 @@ class Llm {
     if (_disposed) return '';
     final answer = _tail.then((_) async {
       final text = await _runtime.generate(
-        messages,
+        boundChatTurns(messages),
         maxTokens: maxTokens,
         temperature: temperature,
       );
@@ -625,7 +984,7 @@ class Llm {
       _scheduleIdleUnload();
       return text;
     } on Object catch (e) {
-      debugPrint('LLM: generation failed ($e)');
+      debugPrint('LLM: generation failed (${e.runtimeType})');
       _scheduleIdleUnload();
       return '';
     }
@@ -652,9 +1011,11 @@ class Llm {
       final work = _bringUp(waitForDownload: waitForDownload);
       _preparing = work;
       inFlight = work;
-      unawaited(work.whenComplete(() {
-        if (identical(_preparing, work)) _preparing = null;
-      }));
+      unawaited(
+        work.whenComplete(() {
+          if (identical(_preparing, work)) _preparing = null;
+        }),
+      );
     }
     if (waitForDownload) {
       await inFlight;
@@ -668,6 +1029,18 @@ class Llm {
   Future<void> _bringUp({required bool waitForDownload}) async {
     try {
       final file = await _cachedFile();
+      if (file.existsSync() &&
+          verifyModelFiles &&
+          !await verifyLlmModelFile(
+            file,
+            model,
+            fullHash: true,
+            removeOnMismatch: true,
+          )) {
+        debugPrint('LLM: cached ${model.name} failed its integrity check');
+        _status = LlmStatus.unavailable;
+        return;
+      }
       if (!file.existsSync()) {
         if (!waitForDownload) {
           // Not on this question's time. Start it anyway — the next question
@@ -678,17 +1051,146 @@ class Llm {
         if (!await _ensureFile(file)) return;
       }
       _status = LlmStatus.loading;
-      await _runtime.load(file.path, contextSize: contextSize, threads: _threads);
+      String loadPath = file.path;
+      if (verifyModelFiles) {
+        final File? snapshot = await _verifiedSnapshotOf(file);
+        if (snapshot == null) {
+          debugPrint('LLM: cached ${model.name} could not be snapshotted');
+          _status = LlmStatus.unavailable;
+          return;
+        }
+        _dropVerifiedSnapshot();
+        _verifiedSnapshot = snapshot;
+        loadPath = snapshot.path;
+      }
+      // Last gate before the loader: the file itself must be a strict regular
+      // GGUF with a sane header, never arbitrary bytes with a matching hash.
+      if (verifyModelFiles &&
+          (!isStrictRegularModelFileSync(loadPath) ||
+              !isValidGgufHeaderSync(loadPath))) {
+        debugPrint('LLM: ${model.name} is not a valid GGUF file, not loaded');
+        _dropVerifiedSnapshot();
+        _status = LlmStatus.unavailable;
+        return;
+      }
+      await _runtime.load(
+        loadPath,
+        contextSize: contextSize,
+        threads: _threads,
+      );
       _status = LlmStatus.ready;
     } on Object catch (e) {
-      debugPrint('LLM: no model ($e)');
+      debugPrint('LLM: no model (${e.runtimeType})');
+      _dropVerifiedSnapshot();
       _status = LlmStatus.unavailable;
     }
   }
 
   Future<File> _cachedFile() async {
-    final dir = await _modelsDir();
+    if (!isSafeModelFileName(model.name)) {
+      throw StateError('unsafe model name');
+    }
+    final Directory dir = await _modelsDir();
+    if (!isSafeModelPath(dir.path)) {
+      throw StateError('unsafe models path');
+    }
+    final FileSystemEntityType type = FileSystemEntity.typeSync(
+      dir.path,
+      followLinks: false,
+    );
+    if (type == FileSystemEntityType.link) {
+      throw StateError('models directory is a symlink');
+    }
+    if (!isPrivateModelDirectorySync(dir.path)) {
+      // Missing directories are created by the platform helper; an existing
+      // directory writable by other users is refused.
+      if (type == FileSystemEntityType.notFound) {
+        dir.createSync(recursive: true);
+        if (!isPrivateModelDirectorySync(dir.path)) {
+          throw StateError('models directory is not private');
+        }
+      } else {
+        throw StateError('unsafe models directory');
+      }
+    }
     return File('${dir.path}/${model.name}.gguf');
+  }
+
+  /// Copies [source] into a private snapshot, hashing what is copied. Only
+  /// that snapshot is loaded, so a swap of the cached path after verification
+  /// changes nothing the model runs.
+  static int _snapshotSeq = 0;
+
+  Future<File?> _verifiedSnapshotOf(File source) async {
+    if (!isStrictRegularModelFileSync(source.path)) return null;
+    if (!isValidGgufHeaderSync(source.path)) return null;
+    if (!isSafeModelPath(source.path)) return null;
+    final Directory parent = source.parent;
+    if (FileSystemEntity.typeSync(parent.path, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      return null;
+    }
+    if (!isPrivateModelDirectorySync(parent.path)) return null;
+    final int seq = _snapshotSeq++;
+    final File snapshot = File(
+      '${source.path}.verified.$pid.$seq.'
+      '${DateTime.now().microsecondsSinceEpoch}',
+    );
+    RandomAccessFile? out;
+    bool ok = false;
+    try {
+      // Exclusive create so a pre-placed symlink or file at this name is never
+      // followed or overwritten.
+      snapshot.createSync(exclusive: true);
+      Process.runSync('chmod', <String>['600', snapshot.path]);
+      out = snapshot.openSync(mode: FileMode.writeOnly);
+      final int mode = FileStat.statSync(snapshot.path).mode & 0x1ff;
+      if (mode != 0x180 ||
+          FileSystemEntity.typeSync(snapshot.path, followLinks: false) !=
+              FileSystemEntityType.file) {
+        return null;
+      }
+      final digest = Sha256().toSync().newHashSink();
+      int copied = 0;
+      await for (final List<int> chunk in source.openRead()) {
+        out.writeFromSync(chunk);
+        digest.add(chunk);
+        copied += chunk.length;
+        if (copied > model.bytes) return null;
+      }
+      out.flushSync();
+      out.closeSync();
+      out = null;
+      digest.close();
+      final String actual = digest
+          .hashSync()
+          .bytes
+          .map((int b) => b.toRadixString(16).padLeft(2, '0'))
+          .join();
+      if (copied != model.bytes || actual != model.sha256) return null;
+      if (!isStrictRegularModelFileSync(source.path)) return null;
+      if (!isStrictRegularModelFileSync(snapshot.path)) return null;
+      if (!isValidGgufHeaderSync(snapshot.path)) return null;
+      // The loader gets a read-only private copy. An attacker cannot modify
+      // through the cached path, and group/other users cannot write the copy.
+      Process.runSync('chmod', <String>['400', snapshot.path]);
+      final int snapMode = FileStat.statSync(snapshot.path).mode & 0x1ff;
+      if (snapMode != 0x100 ||
+          FileSystemEntity.typeSync(snapshot.path, followLinks: false) !=
+              FileSystemEntityType.file) {
+        return null;
+      }
+      ok = true;
+      return snapshot;
+    } on Object catch (e) {
+      debugPrint('LLM: snapshot failed (${e.runtimeType})');
+      return null;
+    } finally {
+      try {
+        out?.closeSync();
+      } catch (_) {}
+      if (!ok) _deleteModelPath(snapshot);
+    }
   }
 
   /// One fetch per model file, however many callers ask for it: a warm-up
@@ -698,9 +1200,11 @@ class Llm {
     if (running != null) return running;
     final work = _download(target, onProgress: onProgress);
     _fetching = work;
-    unawaited(work.whenComplete(() {
-      if (identical(_fetching, work)) _fetching = null;
-    }));
+    unawaited(
+      work.whenComplete(() {
+        if (identical(_fetching, work)) _fetching = null;
+      }),
+    );
     return work;
   }
 
@@ -716,23 +1220,120 @@ class Llm {
     void Function(double)? onProgress,
   }) async {
     if (_disposed) return false;
+    final active = _activeDownloads[target.path];
+    if (active != null && !identical(active, this)) {
+      debugPrint('LLM: download already running for ${model.name}');
+      return false;
+    }
+    if (!isSafeModelPath(target.path)) {
+      debugPrint('LLM: download path has traversal, refused');
+      _status = LlmStatus.unavailable;
+      return false;
+    }
+    final FileSystemEntityType targetType = FileSystemEntity.typeSync(
+      target.path,
+      followLinks: false,
+    );
+    if (targetType == FileSystemEntityType.link) {
+      debugPrint('LLM: download target is a symlink, refused');
+      _status = LlmStatus.unavailable;
+      return false;
+    }
+    if (targetType != FileSystemEntityType.notFound &&
+        targetType != FileSystemEntityType.file) {
+      debugPrint('LLM: download target is not a regular file, refused');
+      _status = LlmStatus.unavailable;
+      return false;
+    }
+    if (!isPrivateModelDirectorySync(target.parent.path)) {
+      debugPrint('LLM: download directory is not private, refused');
+      _status = LlmStatus.unavailable;
+      return false;
+    }
     final part = File('${target.path}.part');
+    final FileSystemEntityType partType = FileSystemEntity.typeSync(
+      part.path,
+      followLinks: false,
+    );
+    if (partType == FileSystemEntityType.link) {
+      debugPrint('LLM: download .part is a symlink, refused');
+      _status = LlmStatus.unavailable;
+      return false;
+    }
+    if (partType != FileSystemEntityType.notFound &&
+        partType != FileSystemEntityType.file) {
+      debugPrint('LLM: download .part is not a regular file, refused');
+      _status = LlmStatus.unavailable;
+      return false;
+    }
+    // Never resume or splice an old part: a fresh download starts from byte 0
+    // into a newly created file. Delete any stale regular part first.
+    _deleteModelPath(part);
+    if (FileSystemEntity.typeSync(part.path, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      debugPrint('LLM: could not clear old download part');
+      _status = LlmStatus.unavailable;
+      return false;
+    }
     _status = LlmStatus.downloading;
+    // A big blob is only started when there is room for it plus headroom.
+    final int? freeBytes = await _availableModelSpaceBytes(target.parent.path);
+    final int neededBytes = model.bytes + kModelDownloadHeadroomBytes;
+    final bool spaceReported =
+        Platform.isLinux || Platform.isAndroid || Platform.isMacOS;
+    if ((spaceReported && freeBytes == null) ||
+        (freeBytes != null && freeBytes < neededBytes)) {
+      debugPrint(
+        'LLM: not enough free space for ${model.name} '
+        '(${freeBytes ?? 'unknown'} < $neededBytes) — refused',
+      );
+      _status = LlmStatus.unavailable;
+      return false;
+    }
     _cancelRequested = false;
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 20);
     _downloadClient = client;
     _activeDownloads[target.path] = this;
     try {
       debugPrint('LLM: fetching ${model.name} (${model.megabytes} MB)');
       if (_cancelRequested) throw StateError('download cancelled');
       final request = await client.getUrl(Uri.parse(model.url));
+      // Always one whole file: no Range header is sent, and a server that
+      // answers a partial range (206 or Content-Range) is refused outright so
+      // two different transfers can never be spliced together.
       final response = await request.close();
-      if (response.statusCode != 200) {
-        debugPrint('LLM: ${model.url} answered ${response.statusCode}');
+      if (response.statusCode != 200 ||
+          response.headers.value(HttpHeaders.contentRangeHeader) != null) {
+        debugPrint(
+          'LLM: ${model.name} answered ${response.statusCode} '
+          '(range/resume refused)',
+        );
+        _status = LlmStatus.unavailable;
+        return false;
+      }
+      if (response.contentLength >= 0 && response.contentLength != model.bytes) {
+        debugPrint(
+          'LLM: ${model.name} wrong size '
+          '(${response.contentLength} != ${model.bytes}) — discarded',
+        );
         _status = LlmStatus.unavailable;
         return false;
       }
       final digest = Sha256().toSync().newHashSink();
+      // Create the .part exclusively, so an attacker cannot pre-place a file or
+      // symlink at this name and have the download write through it.
+      part.createSync(exclusive: true);
+      if (!isPrivateModelDirectorySync(part.parent.path)) {
+        throw StateError('download directory is not private');
+      }
+      Process.runSync('chmod', <String>['600', part.path]);
+      final int partMode = FileStat.statSync(part.path).mode & 0x1ff;
+      if (partMode != 0x180 ||
+          FileSystemEntity.typeSync(part.path, followLinks: false) !=
+              FileSystemEntityType.file) {
+        throw StateError('download part is not private');
+      }
       final sink = part.openWrite();
       var received = 0;
       var reported = 0;
@@ -741,6 +1342,9 @@ class Llm {
       try {
         await for (final chunk in response) {
           if (_cancelRequested) throw StateError('download cancelled');
+          if (received + chunk.length > model.bytes) {
+            throw StateError('model too large');
+          }
           sink.add(chunk);
           digest.add(chunk);
           received += chunk.length;
@@ -763,28 +1367,66 @@ class Llm {
         await sink.close();
         digest.close();
       }
-      final actual = digest.hashSync().bytes
+      if (received != model.bytes) {
+        debugPrint(
+          'LLM: ${model.name} wrong size '
+          '($received != ${model.bytes}) — discarded',
+        );
+        _deleteModelPath(part);
+        _status = LlmStatus.unavailable;
+        return false;
+      }
+      final actual = digest
+          .hashSync()
+          .bytes
           .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
           .join();
       if (actual != model.sha256) {
-        debugPrint('LLM: ${model.name} failed its hash '
-            '($actual != ${model.sha256}) — discarded');
-        if (part.existsSync()) part.deleteSync();
+        debugPrint(
+          'LLM: ${model.name} failed its hash '
+          '($actual != ${model.sha256}) — discarded',
+        );
+        _deleteModelPath(part);
+        _status = LlmStatus.unavailable;
+        return false;
+      }
+      // Verify what actually landed on disk, not only the stream: a .part
+      // swapped for a regular file with the same name is caught here.
+      if (!await verifyLlmModelFile(
+            part,
+            model,
+            fullHash: true,
+            requireGguf: verifyModelFiles,
+          ) ||
+          !isStrictRegularModelFileSync(part.path) ||
+          (verifyModelFiles && !isValidGgufHeaderSync(part.path)) ||
+          FileSystemEntity.typeSync(part.path, followLinks: false) !=
+              FileSystemEntityType.file) {
+        debugPrint('LLM: downloaded ${model.name} is not the verified file');
+        _deleteModelPath(part);
         _status = LlmStatus.unavailable;
         return false;
       }
       part.renameSync(target.path);
+      if (!isStrictRegularModelFileSync(target.path) ||
+          (verifyModelFiles && !isValidGgufHeaderSync(target.path)) ||
+          (FileStat.statSync(target.path).mode & 0x1ff) != 0x180) {
+        debugPrint('LLM: cached ${model.name} changed during rename');
+        _deleteModelPath(target);
+        _status = LlmStatus.unavailable;
+        return false;
+      }
       onProgress?.call(1);
       debugPrint('LLM: ${model.name} cached (${model.megabytes} MB, hash ok)');
       // A file, not a loaded model: the next question still has to load it.
       _status = LlmStatus.idle;
       return true;
     } on Object catch (e) {
-      debugPrint('LLM: no model download ($e)');
+      debugPrint('LLM: no model download (${e.runtimeType})');
       // Nothing half-written is kept after a failure or a cancel: the next
       // status check must see either a complete model or none at all.
       try {
-        if (part.existsSync()) part.deleteSync();
+        _deleteModelPath(part);
       } on Object catch (_) {}
       _status = LlmStatus.unavailable;
       return false;
@@ -803,9 +1445,12 @@ class Llm {
       unawaited(() async {
         if (_status != LlmStatus.ready) return;
         await _runtime.unload();
+        _dropVerifiedSnapshot();
         _status = LlmStatus.idle;
-        debugPrint('LLM: ${model.name} unloaded after idle '
-            '(${idleTimeout.inSeconds}s)');
+        debugPrint(
+          'LLM: ${model.name} unloaded after idle '
+          '(${idleTimeout.inSeconds}s)',
+        );
       }());
     });
   }

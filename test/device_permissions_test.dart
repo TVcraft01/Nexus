@@ -14,6 +14,7 @@ import 'package:nexus/core/agent_contract.dart';
 import 'package:nexus/core/brain.dart';
 import 'package:nexus/core/device_permissions.dart';
 import 'package:nexus/core/identity.dart';
+import 'package:nexus/core/pair_scope.dart';
 import 'package:nexus/core/store.dart';
 import 'package:nexus/main_ui.dart'
     show PeerRequestDecision, decidePeerRequest;
@@ -382,7 +383,13 @@ void main() {
     tearDown(() async {
       await meshA.stop();
       await meshB.stop();
-      if (tmp.existsSync()) await tmp.delete(recursive: true);
+      for (int i = 0; i < 25 && tmp.existsSync(); i++) {
+        try {
+          await tmp.delete(recursive: true);
+        } catch (_) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      }
     });
 
     Future<void> pair() async {
@@ -452,11 +459,19 @@ void main() {
       expect(reply.message, contains('Not allowed yet'));
       expect(reply.message, contains('Settings → Permissions'));
 
-      // Granting it lets the same action run, and the answer is the body's.
-      await meshA.grantPermission('perm-b', NexusPermission.controlActions);
+      // Ticking the scope with a fresh yes lets the same action run, and the
+      // answer is the body's.
+      expect(
+        await meshA.setDeviceScopes(
+          'perm-b',
+          <PairScope>{PairScope.pcActions},
+          freshYes: true,
+        ),
+        isTrue,
+      );
       await _waitFor(
         () => meshB.peerGrants('perm-a').contains(NexusPermission.controlActions),
-        reason: 'the paired device never learned what it was granted',
+        reason: 'the paired device never learned what was ticked',
       );
       final Future<AgentDispatchResult?> second = meshB.sendAgentRequest(
         'perm-a',
@@ -555,7 +570,18 @@ void main() {
       expect(request.from, 'perm-b');
       expect(request.permissions, <NexusPermission>[NexusPermission.readFiles]);
 
-      await meshA.grantPermission('perm-b', NexusPermission.readFiles);
+      expect(
+        await meshA.setDeviceScopes(
+          'perm-b',
+          <PairScope>{PairScope.files},
+          freshYes: true,
+        ),
+        isTrue,
+      );
+      await _waitFor(
+        () => meshB.peerGrants('perm-a').contains(NexusPermission.readFiles),
+        reason: 'the paired device never learned what was ticked',
+      );
       final entries = await meshB.listRemoteFiles(peerA, '');
       expect(entries, isNotNull, reason: meshB.lastFileError);
       expect(entries!.single.name, 'hello.txt');
@@ -579,7 +605,18 @@ void main() {
       final IncomingPermissionRequest request = await waitRequest();
       expect(request.permissions, <NexusPermission>[NexusPermission.shareAiModel]);
 
-      await meshA.grantPermission('perm-b', NexusPermission.shareAiModel);
+      expect(
+        await meshA.setDeviceScopes(
+          'perm-b',
+          <PairScope>{PairScope.modelFiles},
+          freshYes: true,
+        ),
+        isTrue,
+      );
+      await _waitFor(
+        () => meshB.peerGrants('perm-a').contains(NexusPermission.shareAiModel),
+        reason: 'the paired device never learned what was ticked',
+      );
       final BrainReply? allowed = await meshB.requestBrainAnswer(
         'perm-a',
         system: 'be helpful',

@@ -7,6 +7,31 @@ import 'package:nexus/core/command_service.dart';
 void main() {
   const interpreter = CommandInterpreter();
 
+  test('go back is not a music control; music needs music words', () {
+    final goBack = interpreter.interpret('go back');
+    expect(
+      goBack.command?.action,
+      isNot(AgentActions.mediaPrev),
+      reason: 'go back is the phone back gesture, never previous track',
+    );
+    expect(
+      interpreter.interpret('previous').command?.action,
+      AgentActions.mediaPrev,
+    );
+    expect(
+      interpreter.interpret('previous song').command?.action,
+      AgentActions.mediaPrev,
+    );
+    expect(
+      interpreter.interpret('previous track').command?.action,
+      AgentActions.mediaPrev,
+    );
+    expect(
+      interpreter.interpret('next track').command?.action,
+      AgentActions.mediaNext,
+    );
+  });
+
   test('many phrasings map to device.list', () {
     for (final phrase in [
       'show my devices',
@@ -31,33 +56,35 @@ void main() {
     }
   });
 
-  test('"play my playlist" controls playback; a named song searches Deezer',
-      () {
-    // "play my playlist" is a control command — no library search, no
-    // query argument. A named song or vibe is a real music search that
-    // opens the top hit; never a silent fake play.
-    final playlist = interpreter.interpret('play my playlist');
-    expect(playlist.outcome, InterpretOutcome.matched);
-    expect(playlist.command!.action, AgentActions.mediaPlay);
-    expect(playlist.command!.arguments['query'], isNull);
-    final joe = interpreter.interpret('joue ma playlist');
-    expect(joe.command!.action, AgentActions.mediaPlay);
-    for (final phrase in [
-      'play chill vibes',
-      'play hotline bling',
-      'joue du jazz',
-    ]) {
-      final result = interpreter.interpret(phrase);
-      expect(result.outcome, InterpretOutcome.matched, reason: phrase);
-      expect(result.command!.action, AgentActions.musicSearch, reason: phrase);
-      expect(
-        result.command!.arguments['query'],
-        isNotEmpty,
-        reason: phrase,
-      );
-      expect(result.command!.target, 'local', reason: phrase);
-    }
-  });
+  test(
+    '"play my playlist" controls playback; a named song searches Deezer',
+    () {
+      // "play my playlist" is a control command — no library search, no
+      // query argument. A named song or vibe is a real music search that
+      // opens the top hit; never a silent fake play.
+      final playlist = interpreter.interpret('play my playlist');
+      expect(playlist.outcome, InterpretOutcome.matched);
+      expect(playlist.command!.action, AgentActions.mediaPlay);
+      expect(playlist.command!.arguments['query'], isNull);
+      final joe = interpreter.interpret('joue ma playlist');
+      expect(joe.command!.action, AgentActions.mediaPlay);
+      for (final phrase in [
+        'play chill vibes',
+        'play hotline bling',
+        'joue du jazz',
+      ]) {
+        final result = interpreter.interpret(phrase);
+        expect(result.outcome, InterpretOutcome.matched, reason: phrase);
+        expect(
+          result.command!.action,
+          AgentActions.musicSearch,
+          reason: phrase,
+        );
+        expect(result.command!.arguments['query'], isNotEmpty, reason: phrase);
+        expect(result.command!.target, 'local', reason: phrase);
+      }
+    },
+  );
 
   test('"bring me home" and friends open navigation', () {
     for (final phrase in ['bring me home', 'take me home']) {
@@ -88,10 +115,14 @@ void main() {
     }
     // "with my brother" is a companion, not an app — the destination keeps
     // the whole phrase and no app is claimed.
-    final companion = interpreter.interpret('take me to the restaurant with my brother');
+    final companion = interpreter.interpret(
+      'take me to the restaurant with my brother',
+    );
     expect(companion.command!.action, AgentActions.navOpen);
-    expect(companion.command!.arguments['query'],
-        'the restaurant with my brother');
+    expect(
+      companion.command!.arguments['query'],
+      'the restaurant with my brother',
+    );
     expect(companion.command!.arguments['app'], isNull);
     // "with netflix" is not a nav app: never mis-routes, stays unmatched.
     final unknown = interpreter.interpret('navigate home with netflix');
@@ -145,41 +176,47 @@ void main() {
       AnswerContext noDevices() =>
           AnswerContext(facts: [], devices: () => const [], local: null);
 
-      test('word operators and transcript symbols are one sum, computed here',
-          () {
-        // Every row is one operation between two numbers — the arithmetic a
-        // speech transcript contains. Each asserts the action AND the
-        // computed answer, not just that something matched.
-        for (final (phrase, expr, value) in [
-          ('12 times 5', '12*5', 60.0),
-          ('what is 12 times 5', '12*5', 60.0),
-          ('how much is 12 times 5', '12*5', 60.0),
-          ('12 x 5', '12*5', 60.0),
-          ('12 × 5', '12*5', 60.0),
-          ('12 multiplied by 5', '12*5', 60.0),
-          ('12*5', '12*5', 60.0),
-          ('12 plus 8', '12+8', 20.0),
-          ('12 and 8', '12+8', 20.0),
-          ('10 minus 4', '10-4', 6.0),
-          ('20 divided by 4', '20/4', 5.0),
-          ('20 ÷ 4', '20/4', 5.0),
-          ('9 over 3', '9/3', 3.0),
-          ('50 percent of 80', '50/100*80', 40.0),
-          ('15% of 80', '15/100*80', 12.0),
-          ('calculate 5 times 3', '5*3', 15.0),
-          ('compute 7 minus 9', '7-9', -2.0),
-          ('solve 8 over 2', '8/2', 4.0),
-          ('work out 2 plus 2', '2+2', 4.0),
-          ('what is 2.5 plus 3', '2.5+3', 5.5),
-        ]) {
-          final result = interpreter.interpret(phrase);
-          expect(result.outcome, InterpretOutcome.matched, reason: phrase);
-          expect(result.command!.action, AgentActions.mathCalc, reason: phrase);
-          expect(result.command!.target, 'local', reason: phrase);
-          expect(result.command!.arguments['expr'], expr, reason: phrase);
-          expect(evaluateMath(expr), value, reason: phrase);
-        }
-      });
+      test(
+        'word operators and transcript symbols are one sum, computed here',
+        () {
+          // Every row is one operation between two numbers — the arithmetic a
+          // speech transcript contains. Each asserts the action AND the
+          // computed answer, not just that something matched.
+          for (final (phrase, expr, value) in [
+            ('12 times 5', '12*5', 60.0),
+            ('what is 12 times 5', '12*5', 60.0),
+            ('how much is 12 times 5', '12*5', 60.0),
+            ('12 x 5', '12*5', 60.0),
+            ('12 × 5', '12*5', 60.0),
+            ('12 multiplied by 5', '12*5', 60.0),
+            ('12*5', '12*5', 60.0),
+            ('12 plus 8', '12+8', 20.0),
+            ('12 and 8', '12+8', 20.0),
+            ('10 minus 4', '10-4', 6.0),
+            ('20 divided by 4', '20/4', 5.0),
+            ('20 ÷ 4', '20/4', 5.0),
+            ('9 over 3', '9/3', 3.0),
+            ('50 percent of 80', '50/100*80', 40.0),
+            ('15% of 80', '15/100*80', 12.0),
+            ('calculate 5 times 3', '5*3', 15.0),
+            ('compute 7 minus 9', '7-9', -2.0),
+            ('solve 8 over 2', '8/2', 4.0),
+            ('work out 2 plus 2', '2+2', 4.0),
+            ('what is 2.5 plus 3', '2.5+3', 5.5),
+          ]) {
+            final result = interpreter.interpret(phrase);
+            expect(result.outcome, InterpretOutcome.matched, reason: phrase);
+            expect(
+              result.command!.action,
+              AgentActions.mathCalc,
+              reason: phrase,
+            );
+            expect(result.command!.target, 'local', reason: phrase);
+            expect(result.command!.arguments['expr'], expr, reason: phrase);
+            expect(evaluateMath(expr), value, reason: phrase);
+          }
+        },
+      );
 
       test('the answer is the number, said short', () {
         String textOf(String phrase) {
@@ -218,41 +255,48 @@ void main() {
         // unchanged.
         for (final phrase in ['12*5', '2 + 2', '10 / 2']) {
           expect(
-            interpreter.interpret(phrase).command!.arguments.containsKey(
-                  'spoken',
-                ),
+            interpreter
+                .interpret(phrase)
+                .command!
+                .arguments
+                .containsKey('spoken'),
             isFalse,
             reason: phrase,
           );
         }
       });
 
-      test('a missing side or a second operation is not this rule\'s sentence',
-          () {
-        for (final phrase in [
-          '12 x', // operator with no right operand
-          'twelve times five', // number words are not understood (yet)
-          'eggs and milk', // "and" between nouns is not addition
-          '15 minutes', // a duration, not a sum
-        ]) {
-          final result = interpreter.interpret(phrase);
-          expect(
-            result.command?.action,
-            isNot(AgentActions.mathCalc),
-            reason: phrase,
-          );
-        }
-      });
+      test(
+        'a missing side or a second operation is not this rule\'s sentence',
+        () {
+          for (final phrase in [
+            '12 x', // operator with no right operand
+            'twelve times five', // number words are not understood (yet)
+            'eggs and milk', // "and" between nouns is not addition
+            '15 minutes', // a duration, not a sum
+          ]) {
+            final result = interpreter.interpret(phrase);
+            expect(
+              result.command?.action,
+              isNot(AgentActions.mathCalc),
+              reason: phrase,
+            );
+          }
+        },
+      );
 
       test('a sum cannot steal a phrase that means something else', () {
         // "and" is an addition operator only between two numbers; around
         // people, items or memories it means what it always meant.
         final call = interpreter.interpret('call mom and dad');
         expect(call.command!.action, AgentActions.callPlace);
-        final shop = interpreter.interpret('add milk and eggs to my shopping list');
+        final shop = interpreter.interpret(
+          'add milk and eggs to my shopping list',
+        );
         expect(shop.command!.action, AgentActions.shoppingListAdd);
-        final remember =
-            interpreter.interpret('remember that 12 times 5 is my code');
+        final remember = interpreter.interpret(
+          'remember that 12 times 5 is my code',
+        );
         expect(remember.command!.action, AgentActions.memoryRemember);
       });
 
@@ -262,7 +306,11 @@ void main() {
         final chain = interpreter.interpret('7 plus 3 times 2');
         expect(chain.command!.action, AgentActions.mathCalc);
         expect(chain.command!.arguments['expr'], '7+3*2');
-        expect(evaluateMath('7+3*2'), 13, reason: 'precedence, not left-to-right');
+        expect(
+          evaluateMath('7+3*2'),
+          13,
+          reason: 'precedence, not left-to-right',
+        );
         final grouped = interpreter.interpret('what is (2+3)*4');
         expect(grouped.command!.action, AgentActions.mathCalc);
         final result = localAnswer(grouped.command!, noDevices());
@@ -276,23 +324,25 @@ void main() {
       // the dot on the extension eaten with the spaces. Android's recognizer
       // cannot be asked for word boundaries, so the parser puts them back.
 
-      test('a glued transcript is re-segmented with the parser\'s vocabulary',
-          () {
-        final get = interpreter.interpret('getreportpdffrommypc');
-        expect(get.outcome, InterpretOutcome.matched);
-        expect(get.command!.action, AgentActions.fileFetch);
-        expect(get.command!.arguments['filename'], 'report.pdf');
-        expect(get.command!.arguments['deviceName'], 'pc');
+      test(
+        'a glued transcript is re-segmented with the parser\'s vocabulary',
+        () {
+          final get = interpreter.interpret('getreportpdffrommypc');
+          expect(get.outcome, InterpretOutcome.matched);
+          expect(get.command!.action, AgentActions.fileFetch);
+          expect(get.command!.arguments['filename'], 'report.pdf');
+          expect(get.command!.arguments['deviceName'], 'pc');
 
-        final fetch = interpreter.interpret('fetchreportpdffrommypc');
-        expect(fetch.command!.action, AgentActions.fileFetch);
-        expect(fetch.command!.arguments['filename'], 'report.pdf');
-        expect(fetch.command!.arguments['deviceName'], 'pc');
+          final fetch = interpreter.interpret('fetchreportpdffrommypc');
+          expect(fetch.command!.action, AgentActions.fileFetch);
+          expect(fetch.command!.arguments['filename'], 'report.pdf');
+          expect(fetch.command!.arguments['deviceName'], 'pc');
 
-        final copy = interpreter.interpret('copynotestxttomyphone');
-        expect(copy.command!.action, AgentActions.clipboardWrite);
-        expect(copy.command!.arguments['text'], 'notes.txt');
-      });
+          final copy = interpreter.interpret('copynotestxttomyphone');
+          expect(copy.command!.action, AgentActions.clipboardWrite);
+          expect(copy.command!.arguments['text'], 'notes.txt');
+        },
+      );
 
       test('segmentation changes the spaces, never the meaning', () {
         // Each glued form resolves exactly as the sentence the user said —
@@ -307,8 +357,11 @@ void main() {
           final onGlued = interpreter.interpret(glued);
           final onSpaced = interpreter.interpret(spoken);
           expect(onGlued.outcome, onSpaced.outcome, reason: glued);
-          expect(onGlued.command?.action, onSpaced.command?.action,
-              reason: glued);
+          expect(
+            onGlued.command?.action,
+            onSpaced.command?.action,
+            reason: glued,
+          );
         }
       });
 
@@ -320,8 +373,10 @@ void main() {
           'get report.pdf from my pc',
         );
         expect(CommandInterpreter.segmentUnspaced('hellothere'), 'hellothere');
-        expect(interpreter.interpret('hellothere').outcome,
-            InterpretOutcome.unknown);
+        expect(
+          interpreter.interpret('hellothere').outcome,
+          InterpretOutcome.unknown,
+        );
       });
 
       test('nothing recognizable stays nothing', () {
@@ -333,9 +388,11 @@ void main() {
           'qwertyuiopasdfgh', // over the gate, no command in it
           'theroadtonowhere', // exactly at the gate — untouched
         ]) {
-          expect(interpreter.interpret(phrase).outcome,
-              InterpretOutcome.unknown,
-              reason: phrase);
+          expect(
+            interpreter.interpret(phrase).outcome,
+            InterpretOutcome.unknown,
+            reason: phrase,
+          );
         }
       });
     });
@@ -404,7 +461,9 @@ void main() {
       expect(inParis.command!.action, AgentActions.weatherGet);
       expect(inParis.command!.arguments['place'], 'paris');
       expect(
-        interpreter.interpret('will it rain in paris').command!
+        interpreter
+            .interpret('will it rain in paris')
+            .command!
             .arguments['kind'],
         'rain',
       );
@@ -581,29 +640,31 @@ void main() {
       );
     });
 
-    test('general "why" questions match nothing; the assistant asks the AI',
-        () {
-      for (final phrase in ['why can i be a cat', 'why is the sky blue']) {
-        expect(
-          interpreter.interpret(phrase).outcome,
-          InterpretOutcome.unknown,
-          reason: phrase,
-        );
-      }
-      // The special why-questions keep their owners: the record, the last
-      // failure, and memory's provenance.
-      for (final phrase in [
-        'why did you do that',
-        "why can't you do this",
-        'why do you know that',
-      ]) {
-        expect(
-          interpreter.interpret(phrase).outcome,
-          InterpretOutcome.matched,
-          reason: phrase,
-        );
-      }
-    });
+    test(
+      'general "why" questions match nothing; the assistant asks the AI',
+      () {
+        for (final phrase in ['why can i be a cat', 'why is the sky blue']) {
+          expect(
+            interpreter.interpret(phrase).outcome,
+            InterpretOutcome.unknown,
+            reason: phrase,
+          );
+        }
+        // The special why-questions keep their owners: the record, the last
+        // failure, and memory's provenance.
+        for (final phrase in [
+          'why did you do that',
+          "why can't you do this",
+          'why do you know that',
+        ]) {
+          expect(
+            interpreter.interpret(phrase).outcome,
+            InterpretOutcome.matched,
+            reason: phrase,
+          );
+        }
+      },
+    );
 
     test('folder questions reach the assistant, never the web', () {
       // "what's in my downloads" is the local brain's own example sentence
@@ -646,57 +707,70 @@ void main() {
       expect(unknown.command!.arguments['kind'], 'who');
     });
 
-    test('"who is X" resolves per phrase: people to memory, online to devices',
-        () {
-      // (a)(b): person questions, marked so unknown names fall through.
-      for (final phrase in ['who is albert einstein', 'who is john']) {
-        final r = interpreter.interpret(phrase);
-        expect(r.outcome, InterpretOutcome.matched, reason: phrase);
-        expect(r.command!.action, AgentActions.memoryQuestion, reason: phrase);
-        expect(r.command!.arguments['kind'], 'who', reason: phrase);
-      }
-      // (c): no intent claims it — the LLM fallback owns it.
-      expect(
-        interpreter.interpret('why can i be a cat').outcome,
-        InterpretOutcome.unknown,
-      );
-      // (d): the fleet question is the device list, never a person lookup.
-      for (final phrase in ['who is online', "who's online"]) {
-        final r = interpreter.interpret(phrase);
-        expect(r.outcome, InterpretOutcome.matched, reason: phrase);
-        expect(r.command!.action, AgentActions.deviceList, reason: phrase);
-      }
-      // ...but only the exact phrase: anything longer is a sentence.
-      final longer = interpreter.interpret('who is online right now');
-      expect(longer.command!.action, AgentActions.memoryQuestion);
-      // (e): a name, resolved against the registry by the service.
-      final pc = interpreter.interpret('who is my pc');
-      expect(pc.command!.action, AgentActions.memoryQuestion);
-      expect(pc.command!.arguments['topic'], 'pc');
-      expect(pc.command!.arguments['kind'], 'who');
-    });
+    test(
+      '"who is X" resolves per phrase: people to memory, online to devices',
+      () {
+        // (a)(b): person questions, marked so unknown names fall through.
+        for (final phrase in ['who is albert einstein', 'who is john']) {
+          final r = interpreter.interpret(phrase);
+          expect(r.outcome, InterpretOutcome.matched, reason: phrase);
+          expect(
+            r.command!.action,
+            AgentActions.memoryQuestion,
+            reason: phrase,
+          );
+          expect(r.command!.arguments['kind'], 'who', reason: phrase);
+        }
+        // (c): no intent claims it — the LLM fallback owns it.
+        expect(
+          interpreter.interpret('why can i be a cat').outcome,
+          InterpretOutcome.unknown,
+        );
+        // (d): the fleet question is the device list, never a person lookup.
+        for (final phrase in ['who is online', "who's online"]) {
+          final r = interpreter.interpret(phrase);
+          expect(r.outcome, InterpretOutcome.matched, reason: phrase);
+          expect(r.command!.action, AgentActions.deviceList, reason: phrase);
+        }
+        // ...but only the exact phrase: anything longer is a sentence.
+        final longer = interpreter.interpret('who is online right now');
+        expect(longer.command!.action, AgentActions.memoryQuestion);
+        // (e): a name, resolved against the registry by the service.
+        final pc = interpreter.interpret('who is my pc');
+        expect(pc.command!.action, AgentActions.memoryQuestion);
+        expect(pc.command!.arguments['topic'], 'pc');
+        expect(pc.command!.arguments['kind'], 'who');
+      },
+    );
 
-    test("the assistant asks back for personal facts instead of searching the web", () {
-      // "what is my name" / "what is my wifi password" must ask the user
-      // for the answer (and remember it), never search the web for their
-      // own secret. "what is my name" moved OUT of this class: the name now
-      // has a real profile store and personalizes greetings, so it routes
-      // to profile.get (which answers honestly when unknown and points to
-      // "call me Sam") instead of a generic memory ask-back.
-      for (final pair in [
-        (
-          'what is my wifi password',
-          'memory.ask.my wifi password',
-          'your wifi password',
-        ),
-      ]) {
-        final r = interpreter.interpret(pair.$1);
-        expect(r.outcome, InterpretOutcome.needsInfo, reason: pair.$1);
-        expect(r.missingArgKey, pair.$2, reason: pair.$1);
-        expect(r.question, contains(pair.$3), reason: pair.$1);
-        expect(r.command!.action, AgentActions.memoryQuestion, reason: pair.$1);
-      }
-    });
+    test(
+      "the assistant asks back for personal facts instead of searching the web",
+      () {
+        // "what is my name" / "what is my wifi password" must ask the user
+        // for the answer (and remember it), never search the web for their
+        // own secret. "what is my name" moved OUT of this class: the name now
+        // has a real profile store and personalizes greetings, so it routes
+        // to profile.get (which answers honestly when unknown and points to
+        // "call me Sam") instead of a generic memory ask-back.
+        for (final pair in [
+          (
+            'what is my wifi password',
+            'memory.ask.my wifi password',
+            'your wifi password',
+          ),
+        ]) {
+          final r = interpreter.interpret(pair.$1);
+          expect(r.outcome, InterpretOutcome.needsInfo, reason: pair.$1);
+          expect(r.missingArgKey, pair.$2, reason: pair.$1);
+          expect(r.question, contains(pair.$3), reason: pair.$1);
+          expect(
+            r.command!.action,
+            AgentActions.memoryQuestion,
+            reason: pair.$1,
+          );
+        }
+      },
+    );
 
     test('normalization drops a trailing run of sentence punctuation', () {
       expect(
@@ -708,9 +782,15 @@ void main() {
         'what time is it',
       );
       expect(CommandInterpreter.normalizePhrase('help!!'), 'help');
-      expect(CommandInterpreter.normalizePhrase('open youtube.'), 'open youtube');
+      expect(
+        CommandInterpreter.normalizePhrase('open youtube.'),
+        'open youtube',
+      );
       // Siri-style dictation can append the ellipsis character instead of dots.
-      expect(CommandInterpreter.normalizePhrase('remember this…'), 'remember this');
+      expect(
+        CommandInterpreter.normalizePhrase('remember this…'),
+        'remember this',
+      );
       expect(
         CommandInterpreter.normalizePhrase('call mom please?'),
         'call mom',
@@ -760,10 +840,7 @@ void main() {
         expect(r.outcome, InterpretOutcome.matched, reason: phrase);
       }
       // A bare "hey," is still a greeting, not empty input.
-      expect(
-        interpreter.interpret('hey,').command!.action,
-        AgentActions.greet,
-      );
+      expect(interpreter.interpret('hey,').command!.action, AgentActions.greet);
       // Wake-word stripping never eats a contact: "call siri" stays a call.
       expect(
         interpreter.interpret('call siri').command!.action,
@@ -813,7 +890,11 @@ void main() {
         ('add dinner to google calendar', 'dinner', 'google'),
         ('add dinner to my google calendar', 'dinner', 'google'),
         ('schedule a meeting in outlook calendar', 'a meeting', 'outlook'),
-        ('add lunch with mom to my google calendar', 'lunch with mom', 'google'),
+        (
+          'add lunch with mom to my google calendar',
+          'lunch with mom',
+          'google',
+        ),
         ('plan diner sur outlook calendrier', 'diner', 'outlook'),
       ]) {
         final r = interpreter.interpret(phrase);
@@ -823,7 +904,10 @@ void main() {
         expect(r.command!.arguments['app'], app, reason: phrase);
       }
       // Without an app name the system new-event screen still opens.
-      for (final phrase in ['add dinner to my calendar', 'add dinner to the calendar']) {
+      for (final phrase in [
+        'add dinner to my calendar',
+        'add dinner to the calendar',
+      ]) {
         final r = interpreter.interpret(phrase);
         expect(r.command!.action, AgentActions.calendarAdd, reason: phrase);
         expect(r.command!.arguments['app'], isNull, reason: phrase);
@@ -859,7 +943,11 @@ void main() {
       ]) {
         final r = interpreter.interpret(phrase);
         expect(r.outcome, InterpretOutcome.matched, reason: phrase);
-        expect(r.command!.action, AgentActions.flashlightToggle, reason: phrase);
+        expect(
+          r.command!.action,
+          AgentActions.flashlightToggle,
+          reason: phrase,
+        );
       }
       for (final phrase in [
         'how much battery do i have',
@@ -952,8 +1040,10 @@ void main() {
         'sunrise',
       );
       expect(
-        interpreter.interpret('a quelle heure est le coucher de soleil')
-            .command!.arguments['kind'],
+        interpreter
+            .interpret('a quelle heure est le coucher de soleil')
+            .command!
+            .arguments['kind'],
         'sunset',
       );
     });
@@ -1001,7 +1091,11 @@ void main() {
       }
       // "whats on" normalizes to "what is on": alone it is a schedule
       // question, but "what is on netflix" must not become a calendar read.
-      for (final phrase in ['whats on', 'whats on tomorrow', "what's on my agenda"]) {
+      for (final phrase in [
+        'whats on',
+        'whats on tomorrow',
+        "what's on my agenda",
+      ]) {
         final r = interpreter.interpret(phrase);
         expect(r.outcome, InterpretOutcome.matched, reason: phrase);
         expect(r.command!.action, AgentActions.calendarRead, reason: phrase);
@@ -1013,7 +1107,11 @@ void main() {
       }
       for (final phrase in ['what is on netflix tonight', 'whats on tv']) {
         final r = interpreter.interpret(phrase);
-        expect(r.command!.action, isNot(AgentActions.calendarRead), reason: phrase);
+        expect(
+          r.command!.action,
+          isNot(AgentActions.calendarRead),
+          reason: phrase,
+        );
       }
       // Generic play stays a control command, never a Deezer search.
       for (final phrase in ['play some music', 'joue de la musique']) {
@@ -1056,7 +1154,11 @@ void main() {
         ('play some music on spotify', '', 'spotify'),
         ('play hotline bling on deezer', 'hotline bling', 'deezer'),
         ('play hotline bling with spotify', 'hotline bling', 'spotify'),
-        ('play hotline bling in youtube music', 'hotline bling', 'youtube music'),
+        (
+          'play hotline bling in youtube music',
+          'hotline bling',
+          'youtube music',
+        ),
         ('play hotline bling on the deezer app', 'hotline bling', 'deezer'),
         ('joue hotline bling sur deezer', 'hotline bling', 'deezer'),
         ('joue de la musique sur spotify', '', 'spotify'),
@@ -1099,10 +1201,16 @@ void main() {
       }
       // Song titles that merely contain "on" keep the literal search.
       final band = interpreter.interpret('play in the band');
-      expect(band.command!.action, AgentActions.musicSearch,
-          reason: 'song title');
-      expect(band.command!.arguments['query'], 'in the band',
-          reason: 'song title');
+      expect(
+        band.command!.action,
+        AgentActions.musicSearch,
+        reason: 'song title',
+      );
+      expect(
+        band.command!.arguments['query'],
+        'in the band',
+        reason: 'song title',
+      );
     });
 
     test('always use X / stop using X set and clear the app default', () {
@@ -1110,24 +1218,49 @@ void main() {
         ('always use deezer', 'set', 'music', 'deezer', 'Deezer'),
         ('use spotify', 'set', 'music', 'spotify', 'Spotify'),
         ('use spotify from now on', 'set', 'music', 'spotify', 'Spotify'),
-        ('use youtube music from now on', 'set', 'music', 'youtube music',
-            'YouTube Music'),
+        (
+          'use youtube music from now on',
+          'set',
+          'music',
+          'youtube music',
+          'YouTube Music',
+        ),
         ('use spotify for music', 'set', 'music', 'spotify', 'Spotify'),
         ('utilise spotify', 'set', 'music', 'spotify', 'Spotify'),
         ('use waze for directions', 'set', 'navigation', 'waze', 'Waze'),
-        ('use google maps from now on', 'set', 'navigation', 'google maps',
-            'Google Maps'),
+        (
+          'use google maps from now on',
+          'set',
+          'navigation',
+          'google maps',
+          'Google Maps',
+        ),
         ('always use google', 'set', 'calendar', 'google', 'Google Calendar'),
-        ('use outlook for calendar', 'set', 'calendar', 'outlook',
-            'Outlook Calendar'),
-        ('use google calendar from now on', 'set', 'calendar', 'google',
-            'Google Calendar'),
+        (
+          'use outlook for calendar',
+          'set',
+          'calendar',
+          'outlook',
+          'Outlook Calendar',
+        ),
+        (
+          'use google calendar from now on',
+          'set',
+          'calendar',
+          'google',
+          'Google Calendar',
+        ),
         ('stop using deezer', 'clear', 'music', 'deezer', 'Deezer'),
         ('dont use spotify anymore', 'clear', 'music', 'spotify', 'Spotify'),
         ('arrete d utiliser spotify', 'clear', 'music', 'spotify', 'Spotify'),
         ('no longer use waze', 'clear', 'navigation', 'waze', 'Waze'),
-        ('quit using google calendar', 'clear', 'calendar', 'google',
-            'Google Calendar'),
+        (
+          'quit using google calendar',
+          'clear',
+          'calendar',
+          'google',
+          'Google Calendar',
+        ),
       ]) {
         final r = interpreter.interpret(phrase);
         expect(r.outcome, InterpretOutcome.matched, reason: phrase);
@@ -1146,50 +1279,81 @@ void main() {
         'stop using netflix',
       ]) {
         final r = interpreter.interpret(phrase);
-        expect(r.command?.action, isNot(AgentActions.appDefault),
-            reason: phrase);
+        expect(
+          r.command?.action,
+          isNot(AgentActions.appDefault),
+          reason: phrase,
+        );
       }
     });
 
     test('everyday user phrasings route to the right action', () {
       // "stop" family: music pauses, never a fake app-close of "the music".
-      for (final phrase in ['stop', 'stop the music', 'stop music',
-          'stop the song', 'stop it', 'arrete la musique']) {
+      for (final phrase in [
+        'stop',
+        'stop the music',
+        'stop music',
+        'stop the song',
+        'stop it',
+        'arrete la musique',
+      ]) {
         final r = interpreter.interpret(phrase);
         expect(r.command!.action, AgentActions.mediaPause, reason: phrase);
       }
       // …while real close/timer phrases stay untouched.
-      expect(interpreter.interpret('close spotify').command!.action,
-          AgentActions.appClose);
-      expect(interpreter.interpret('stop the timer').command!.action,
-          AgentActions.timerCancel);
-      expect(interpreter.interpret('stop the alarm').command!.action,
-          AgentActions.alarmDismiss);
+      expect(
+        interpreter.interpret('close spotify').command!.action,
+        AgentActions.appClose,
+      );
+      expect(
+        interpreter.interpret('stop the timer').command!.action,
+        AgentActions.timerCancel,
+      );
+      expect(
+        interpreter.interpret('stop the alarm').command!.action,
+        AgentActions.alarmDismiss,
+      );
       // Volume asymmetry: "turn volume down" works like "volume up".
-      expect(interpreter.interpret('turn volume down').command!.action,
-          AgentActions.volumeSet);
-      expect(interpreter.interpret('turn volume down').command!.arguments['mode'],
-          'down');
-      expect(interpreter.interpret('turn volume up').command!.arguments['mode'],
-          'up');
-      expect(interpreter.interpret('turn it up').command!.arguments['mode'],
-          'up');
-      expect(interpreter.interpret('unmute').command!.arguments['mode'],
-          'toggle');
+      expect(
+        interpreter.interpret('turn volume down').command!.action,
+        AgentActions.volumeSet,
+      );
+      expect(
+        interpreter.interpret('turn volume down').command!.arguments['mode'],
+        'down',
+      );
+      expect(
+        interpreter.interpret('turn volume up').command!.arguments['mode'],
+        'up',
+      );
+      expect(
+        interpreter.interpret('turn it up').command!.arguments['mode'],
+        'up',
+      );
+      expect(
+        interpreter.interpret('unmute').command!.arguments['mode'],
+        'toggle',
+      );
       // Weather: bare-city and tomorrow forms are real commands.
       final w = interpreter.interpret('weather paris');
       expect(w.command!.action, AgentActions.weatherGet);
       expect(w.command!.arguments['place'], 'paris');
-      expect(interpreter.interpret('whats the weather tomorrow').command!.action,
-          AgentActions.weatherGet);
-      expect(interpreter.interpret('weather in london').command!.arguments['place'],
-          'london');
+      expect(
+        interpreter.interpret('whats the weather tomorrow').command!.action,
+        AgentActions.weatherGet,
+      );
+      expect(
+        interpreter.interpret('weather in london').command!.arguments['place'],
+        'london',
+      );
       // "remind me in 10 minutes" is a delay → a real timer.
       final t = interpreter.interpret('remind me in 10 minutes');
       expect(t.command!.action, AgentActions.timerSet);
       expect(t.command!.arguments['seconds'], 600);
-      expect(interpreter.interpret('remind me to call mom').command!.action,
-          AgentActions.reminderSet);
+      expect(
+        interpreter.interpret('remind me to call mom').command!.action,
+        AgentActions.reminderSet,
+      );
       // "call mom on facetime" is a video call, never a polluted contact.
       final c = interpreter.interpret('call mom on facetime');
       expect(c.command!.action, AgentActions.callPlace);
@@ -1197,80 +1361,101 @@ void main() {
       expect(c.command!.arguments['mode'], 'video');
       expect(c.command!.arguments['app'], 'facetime');
       // Pronouns resume playback; never a Deezer search for the word "it".
-      expect(interpreter.interpret('play it again').command!.action,
-          AgentActions.mediaPlay);
-      expect(interpreter.interpret('play that song').command!.action,
-          AgentActions.mediaPlay);
+      expect(
+        interpreter.interpret('play it again').command!.action,
+        AgentActions.mediaPlay,
+      );
+      expect(
+        interpreter.interpret('play that song').command!.action,
+        AgentActions.mediaPlay,
+      );
       final p = interpreter.interpret('play it on spotify');
       expect(p.command!.action, AgentActions.musicSearch);
       expect(p.command!.arguments['query'], '');
       expect(p.command!.arguments['app'], 'spotify');
       // Device suffixes never pollute the song title.
       expect(
-          interpreter.interpret('play hotline bling on my phone')
-              .command!.arguments['query'],
-          'hotline bling');
+        interpreter
+            .interpret('play hotline bling on my phone')
+            .command!
+            .arguments['query'],
+        'hotline bling',
+      );
       // Calendar horizons understand day names and "anything" forms.
       expect(
-          interpreter.interpret('what do i have on friday')
-              .command!.arguments['when'],
-          'week');
+        interpreter
+            .interpret('what do i have on friday')
+            .command!
+            .arguments['when'],
+        'week',
+      );
       expect(
-          interpreter.interpret('do i have anything tomorrow')
-              .command!.arguments['when'],
-          'tomorrow');
+        interpreter
+            .interpret('do i have anything tomorrow')
+            .command!
+            .arguments['when'],
+        'tomorrow',
+      );
       // Bare arithmetic with word operators.
       final m = interpreter.interpret('15 percent of 80');
       expect(m.command!.action, AgentActions.mathCalc);
       expect(m.command!.arguments['expr'], '15/100*80');
       // "15 minutes" alone is a duration, not arithmetic.
-      expect(interpreter.interpret('15 minutes').command?.action,
-          isNot(AgentActions.mathCalc));
+      expect(
+        interpreter.interpret('15 minutes').command?.action,
+        isNot(AgentActions.mathCalc),
+      );
       // Bare cancel-timer and thanks.
-      expect(interpreter.interpret('cancel timer').command!.action,
-          AgentActions.timerCancel);
-      expect(interpreter.interpret('thanks').command!.action,
-          AgentActions.greet);
+      expect(
+        interpreter.interpret('cancel timer').command!.action,
+        AgentActions.timerCancel,
+      );
+      expect(
+        interpreter.interpret('thanks').command!.action,
+        AgentActions.greet,
+      );
     });
 
-    test('call me X / my name is X set the profile; what is my name reads it',
-        () {
-      for (final (phrase, kind, name) in [
-        ('call me sam', 'user', 'Sam'),
-        ('call me sam smith', 'user', 'Sam Smith'),
-        ('my name is sam', 'user', 'Sam'),
-        ('my names sam', 'user', 'Sam'),
-        ('you can call me sam', 'user', 'Sam'),
-        ('je m appelle sam', 'user', 'Sam'),
-        ('call yourself sophie', 'assistant', 'Sophie'),
-        ('your name is sophie', 'assistant', 'Sophie'),
-        ('renames toi sophie', 'assistant', 'Sophie'),
-      ]) {
-        final r = interpreter.interpret(phrase);
-        expect(r.outcome, InterpretOutcome.matched, reason: phrase);
-        expect(r.command!.action, AgentActions.profileSet, reason: phrase);
-        expect(r.command!.arguments['kind'], kind, reason: phrase);
-        expect(r.command!.arguments['name'], name, reason: phrase);
-      }
-      for (final phrase in [
-        'what is my name',
-        'whats my name',
-        'do you know my name',
-        'who am i',
-        'what do you call me',
-      ]) {
-        final r = interpreter.interpret(phrase);
-        expect(r.command!.action, AgentActions.profileGet, reason: phrase);
-      }
-      // Time words are not names: "call me tomorrow" stays a call phrase
-      // and must never claim the profile.
-      final t = interpreter.interpret('call me tomorrow');
-      expect(t.command?.action, isNot(AgentActions.profileSet));
-      // Real calls are untouched.
-      final c = interpreter.interpret('call mom');
-      expect(c.command!.action, AgentActions.callPlace);
-      expect(c.command!.arguments['contact'], 'mom');
-    });
+    test(
+      'call me X / my name is X set the profile; what is my name reads it',
+      () {
+        for (final (phrase, kind, name) in [
+          ('call me sam', 'user', 'Sam'),
+          ('call me sam smith', 'user', 'Sam Smith'),
+          ('my name is sam', 'user', 'Sam'),
+          ('my names sam', 'user', 'Sam'),
+          ('you can call me sam', 'user', 'Sam'),
+          ('je m appelle sam', 'user', 'Sam'),
+          ('call yourself sophie', 'assistant', 'Sophie'),
+          ('your name is sophie', 'assistant', 'Sophie'),
+          ('renames toi sophie', 'assistant', 'Sophie'),
+        ]) {
+          final r = interpreter.interpret(phrase);
+          expect(r.outcome, InterpretOutcome.matched, reason: phrase);
+          expect(r.command!.action, AgentActions.profileSet, reason: phrase);
+          expect(r.command!.arguments['kind'], kind, reason: phrase);
+          expect(r.command!.arguments['name'], name, reason: phrase);
+        }
+        for (final phrase in [
+          'what is my name',
+          'whats my name',
+          'do you know my name',
+          'who am i',
+          'what do you call me',
+        ]) {
+          final r = interpreter.interpret(phrase);
+          expect(r.command!.action, AgentActions.profileGet, reason: phrase);
+        }
+        // Time words are not names: "call me tomorrow" stays a call phrase
+        // and must never claim the profile.
+        final t = interpreter.interpret('call me tomorrow');
+        expect(t.command?.action, isNot(AgentActions.profileSet));
+        // Real calls are untouched.
+        final c = interpreter.interpret('call mom');
+        expect(c.command!.action, AgentActions.callPlace);
+        expect(c.command!.arguments['contact'], 'mom');
+      },
+    );
 
     test('currency converts stay unitConvert; french words captured', () {
       final usd = interpreter.interpret('convert 100 usd to eur');
@@ -1307,7 +1492,10 @@ void main() {
         );
       }
       expect(
-        interpreter.interpret('convert 100\$ in yen').command!.arguments['from'],
+        interpreter
+            .interpret('convert 100\$ in yen')
+            .command!
+            .arguments['from'],
         '\$',
       );
       // Unknown units never hijack a normal sentence.
@@ -1336,7 +1524,9 @@ void main() {
       expect(tokyo.command!.action, AgentActions.timezoneGet);
       expect(tokyo.command!.arguments['place'], 'tokyo');
       expect(
-        interpreter.interpret('quelle heure est il a montreal').command!
+        interpreter
+            .interpret('quelle heure est il a montreal')
+            .command!
             .arguments['place'],
         'montreal',
       );
@@ -1387,11 +1577,7 @@ void main() {
       // "send this" names no value, and "send to this"/"send to that" name no
       // recipient — a demonstrative has no referent in a typed conversation,
       // so a message to a person called "this" is invented either way.
-      for (final phrase in [
-        'send this',
-        'send to this',
-        'send to that',
-      ]) {
+      for (final phrase in ['send this', 'send to this', 'send to that']) {
         final result = interpreter.interpret(phrase);
         expect(result.outcome, InterpretOutcome.unknown, reason: phrase);
         expect(
@@ -1402,151 +1588,158 @@ void main() {
       }
     });
 
-    test('a named recipient with nothing to send is understood, not refused', () {
-      // The sentence names who to send to and nothing else, so the recipient
-      // is parsed and one detail is genuinely missing — the state that asks
-      // for it, not "I don't understand" for a sentence whose recipient is
-      // right there. The name is the user's own word with the preposition
-      // taken off: "to mom" is a recipient called mom, never a contact
-      // literally named "to mom".
-      for (final entry in const {
-        'send to mom': 'mom',
-        'send to my wife': 'my wife',
-        'send to jamie': 'jamie',
-        'send to dr smith': 'dr smith',
-        // A run of prepositions is consumed whole: a typo names mom, it does
-        // not name a person called "to mom".
-        'send to to mom': 'mom',
-        'send onto mom': 'mom',
-      }.entries) {
-        final result = interpreter.interpret(entry.key);
-        expect(result.outcome, InterpretOutcome.needsInfo, reason: entry.key);
-        expect(result.missingArgKey, 'message.body', reason: entry.key);
-        final command = result.command!;
-        expect(command.action, AgentActions.messageSend, reason: entry.key);
-        expect(command.arguments['contact'], entry.value, reason: entry.key);
-        expect(
-          command.arguments['contact'],
-          isNot(contains(' to ')),
-          reason: '${entry.key} must not fold the preposition into the name',
-        );
-      }
-    });
+    test(
+      'a named recipient with nothing to send is understood, not refused',
+      () {
+        // The sentence names who to send to and nothing else, so the recipient
+        // is parsed and one detail is genuinely missing — the state that asks
+        // for it, not "I don't understand" for a sentence whose recipient is
+        // right there. The name is the user's own word with the preposition
+        // taken off: "to mom" is a recipient called mom, never a contact
+        // literally named "to mom".
+        for (final entry in const {
+          'send to mom': 'mom',
+          'send to my wife': 'my wife',
+          'send to jamie': 'jamie',
+          'send to dr smith': 'dr smith',
+          // A run of prepositions is consumed whole: a typo names mom, it does
+          // not name a person called "to mom".
+          'send to to mom': 'mom',
+          'send onto mom': 'mom',
+        }.entries) {
+          final result = interpreter.interpret(entry.key);
+          expect(result.outcome, InterpretOutcome.needsInfo, reason: entry.key);
+          expect(result.missingArgKey, 'message.body', reason: entry.key);
+          final command = result.command!;
+          expect(command.action, AgentActions.messageSend, reason: entry.key);
+          expect(command.arguments['contact'], entry.value, reason: entry.key);
+          expect(
+            command.arguments['contact'],
+            isNot(contains(' to ')),
+            reason: '${entry.key} must not fold the preposition into the name',
+          );
+        }
+      },
+    );
 
-    test('a recipient after the value is the recipient, and the value is the body', () {
-      // "send hello to mom" names both halves of its own sentence: what is
-      // sent, and who it goes to. Reading it as a contact called "hello to
-      // mom" invents a name nobody said; refusing it claims Nexus did not
-      // parse a sentence whose parts it plainly did. So the words before the
-      // preposition are the body, and what follows is the recipient. An
-      // earlier pass refused all of these on purpose; the recipient being
-      // understood is what a person asking for it expects.
-      for (final entry in const {
-        'send hello to mom': ('mom', 'hello'),
-        'send love you to mom': ('mom', 'love you'),
-        'send happy birthday to mom': ('mom', 'happy birthday'),
-      }.entries) {
-        final result = interpreter.interpret(entry.key);
-        expect(result.outcome, InterpretOutcome.matched, reason: entry.key);
-        final command = result.command!;
-        expect(command.action, AgentActions.messageSend, reason: entry.key);
-        expect(command.arguments['contact'], entry.value.$1, reason: entry.key);
-        expect(command.arguments['body'], entry.value.$2, reason: entry.key);
-      }
+    test(
+      'a recipient after the value is the recipient, and the value is the body',
+      () {
+        // "send hello to mom" names both halves of its own sentence: what is
+        // sent, and who it goes to. Reading it as a contact called "hello to
+        // mom" invents a name nobody said; refusing it claims Nexus did not
+        // parse a sentence whose parts it plainly did. So the words before the
+        // preposition are the body, and what follows is the recipient. An
+        // earlier pass refused all of these on purpose; the recipient being
+        // understood is what a person asking for it expects.
+        for (final entry in const {
+          'send hello to mom': ('mom', 'hello'),
+          'send love you to mom': ('mom', 'love you'),
+          'send happy birthday to mom': ('mom', 'happy birthday'),
+        }.entries) {
+          final result = interpreter.interpret(entry.key);
+          expect(result.outcome, InterpretOutcome.matched, reason: entry.key);
+          final command = result.command!;
+          expect(command.action, AgentActions.messageSend, reason: entry.key);
+          expect(
+            command.arguments['contact'],
+            entry.value.$1,
+            reason: entry.key,
+          );
+          expect(command.arguments['body'], entry.value.$2, reason: entry.key);
+        }
 
-      // A device is a destination for the text, not a person: the clipboard
-      // reading keeps every phrase that already worked.
-      final device = interpreter.interpret('send hello to my pc');
-      expect(device.command!.action, AgentActions.clipboardWrite);
-      expect(device.command!.arguments['text'], 'hello');
+        // A device is a destination for the text, not a person: the clipboard
+        // reading keeps every phrase that already worked.
+        final device = interpreter.interpret('send hello to my pc');
+        expect(device.command!.action, AgentActions.clipboardWrite);
+        expect(device.command!.arguments['text'], 'hello');
 
-      // Nothing before the preposition is not a body, and nothing after it is
-      // not a recipient: 'send this to mom' names no value to send.
-      for (final phrase in const [
-        'send this to',
-        'send it to',
-        'send this to mom',
-        'send it to mom',
-      ]) {
-        final result = interpreter.interpret(phrase);
-        expect(result.outcome, InterpretOutcome.unknown, reason: phrase);
-        expect(
-          result.command?.action,
-          isNot(AgentActions.messageSend),
-          reason: '$phrase must not become a message to an invented contact',
-        );
-      }
+        // Nothing before the preposition is not a body, and nothing after it is
+        // not a recipient: 'send this to mom' names no value to send.
+        for (final phrase in const [
+          'send this to',
+          'send it to',
+          'send this to mom',
+          'send it to mom',
+        ]) {
+          final result = interpreter.interpret(phrase);
+          expect(result.outcome, InterpretOutcome.unknown, reason: phrase);
+          expect(
+            result.command?.action,
+            isNot(AgentActions.messageSend),
+            reason: '$phrase must not become a message to an invented contact',
+          );
+        }
 
-      // A recipient the address book could be handed is a name or a
-      // relationship. One Nexus *describes* rather than names — "my fridge",
-      // "the couch" — is not a person, and the address-book reading of it
-      // proved the point against itself: read that way, the answer the
-      // contract layer produced was "I don't have a number for 'my fridge'
-      // yet. Teach me with 'remember that my fridge is 0612345678'" — a phone
-      // number offered for an appliance. Refusing is what this family already
-      // does with every object it cannot hand to the address book.
-      for (final phrase in [
-        'send hello to my fridge',
-        'send hello to the couch',
-        'send happy birthday to the couch',
-      ]) {
-        final result = interpreter.interpret(phrase);
-        expect(result.outcome, InterpretOutcome.unknown, reason: phrase);
-        expect(
-          result.command?.action,
-          isNot(AgentActions.messageSend),
-          reason: '$phrase must not become a message to an invented contact',
-        );
-      }
+        // A recipient the address book could be handed is a name or a
+        // relationship. One Nexus *describes* rather than names — "my fridge",
+        // "the couch" — is not a person, and the address-book reading of it
+        // proved the point against itself: read that way, the answer the
+        // contract layer produced was "I don't have a number for 'my fridge'
+        // yet. Teach me with 'remember that my fridge is 0612345678'" — a phone
+        // number offered for an appliance. Refusing is what this family already
+        // does with every object it cannot hand to the address book.
+        for (final phrase in [
+          'send hello to my fridge',
+          'send hello to the couch',
+          'send happy birthday to the couch',
+        ]) {
+          final result = interpreter.interpret(phrase);
+          expect(result.outcome, InterpretOutcome.unknown, reason: phrase);
+          expect(
+            result.command?.action,
+            isNot(AgentActions.messageSend),
+            reason: '$phrase must not become a message to an invented contact',
+          );
+        }
 
-      // A name, and a relationship by its own word, are people without any
-      // guessing — the one list is [IntentArgs.relationshipWords], and it is
-      // the whole of what tells "my wife" apart from "my fridge".
-      for (final entry in const {
-        'send hello to jamie': ('jamie', 'hello'),
-        'send hello to my wife': ('my wife', 'hello'),
-        'send love you to my mom': ('my mom', 'love you'),
-        'send hello to dr smith': ('dr smith', 'hello'),
-      }.entries) {
-        final result = interpreter.interpret(entry.key);
-        expect(result.outcome, InterpretOutcome.matched, reason: entry.key);
-        expect(
-          result.command!.action,
-          AgentActions.messageSend,
-          reason: entry.key,
-        );
-        expect(
-          result.command!.arguments['contact'],
-          entry.value.$1,
-          reason: entry.key,
-        );
-        expect(
-          result.command!.arguments['body'],
-          entry.value.$2,
-          reason: entry.key,
-        );
-      }
+        // A name, and a relationship by its own word, are people without any
+        // guessing — the one list is [IntentArgs.relationshipWords], and it is
+        // the whole of what tells "my wife" apart from "my fridge".
+        for (final entry in const {
+          'send hello to jamie': ('jamie', 'hello'),
+          'send hello to my wife': ('my wife', 'hello'),
+          'send love you to my mom': ('my mom', 'love you'),
+          'send hello to dr smith': ('dr smith', 'hello'),
+        }.entries) {
+          final result = interpreter.interpret(entry.key);
+          expect(result.outcome, InterpretOutcome.matched, reason: entry.key);
+          expect(
+            result.command!.action,
+            AgentActions.messageSend,
+            reason: entry.key,
+          );
+          expect(
+            result.command!.arguments['contact'],
+            entry.value.$1,
+            reason: entry.key,
+          );
+          expect(
+            result.command!.arguments['body'],
+            entry.value.$2,
+            reason: entry.key,
+          );
+        }
 
-      // An object that ends where a name should start names nobody: the
-      // recipient is missing, and "hello to" is not a contact either.
-      for (final phrase in [
-        'send hello to',
-        'send happy birthday onto',
-      ]) {
-        final result = interpreter.interpret(phrase);
-        expect(result.outcome, InterpretOutcome.unknown, reason: phrase);
-        expect(
-          result.command?.action,
-          isNot(AgentActions.messageSend),
-          reason: phrase,
-        );
-      }
+        // An object that ends where a name should start names nobody: the
+        // recipient is missing, and "hello to" is not a contact either.
+        for (final phrase in ['send hello to', 'send happy birthday onto']) {
+          final result = interpreter.interpret(phrase);
+          expect(result.outcome, InterpretOutcome.unknown, reason: phrase);
+          expect(
+            result.command?.action,
+            isNot(AgentActions.messageSend),
+            reason: phrase,
+          );
+        }
 
-      // A real object with no recipient is still a person's name.
-      final person = interpreter.interpret('send mom happy birthday');
-      expect(person.command!.action, AgentActions.messageSend);
-      expect(person.command!.arguments['contact'], 'mom happy birthday');
-    });
+        // A real object with no recipient is still a person's name.
+        final person = interpreter.interpret('send mom happy birthday');
+        expect(person.command!.action, AgentActions.messageSend);
+        expect(person.command!.arguments['contact'], 'mom happy birthday');
+      },
+    );
 
     test('a draft that says when or where is still a draft', () {
       // Regression pin, measured against the build before the recipient work:
@@ -1674,11 +1867,7 @@ void main() {
       // An object that carries a recipient and names nobody is not a contact,
       // and neither is a demonstrative: "text to" has no name after the
       // preposition.
-      for (final phrase in [
-        'text to',
-        'text this',
-        'text it',
-      ]) {
+      for (final phrase in ['text to', 'text this', 'text it']) {
         final result = interpreter.interpret(phrase);
         expect(result.outcome, InterpretOutcome.unknown, reason: phrase);
         expect(
@@ -1691,11 +1880,7 @@ void main() {
       // A copy goes to a device and nowhere else, and a preposition is never
       // the text: "copy to mom" used to put the words "to mom" on the
       // clipboard and push them to every paired device.
-      for (final phrase in [
-        'copy to mom',
-        'copy hello to mom',
-        'copy to',
-      ]) {
+      for (final phrase in ['copy to mom', 'copy hello to mom', 'copy to']) {
         final result = interpreter.interpret(phrase);
         expect(result.outcome, InterpretOutcome.unknown, reason: phrase);
       }
@@ -1775,7 +1960,9 @@ void main() {
       // "onto my pc" on the clipboard, while "send this onto my pc" was
       // already right. Every verb, every preposition, one answer.
       for (final preposition in const ['to', 'onto', 'on']) {
-        final withValue = interpreter.interpret('copy hello $preposition my pc');
+        final withValue = interpreter.interpret(
+          'copy hello $preposition my pc',
+        );
         expect(
           withValue.command!.action,
           AgentActions.clipboardWrite,
@@ -1836,11 +2023,7 @@ void main() {
           AgentActions.helpGet,
           reason: '$phrase asks about a capability; it must not do the thing',
         );
-        expect(
-          result.command!.arguments['topic'],
-          isNotNull,
-          reason: phrase,
-        );
+        expect(result.command!.arguments['topic'], isNotNull, reason: phrase);
       }
     });
 
@@ -1856,11 +2039,7 @@ void main() {
       ]) {
         final result = interpreter.interpret(phrase);
         expect(result.outcome, InterpretOutcome.matched, reason: phrase);
-        expect(
-          result.command!.action,
-          AgentActions.deviceList,
-          reason: phrase,
-        );
+        expect(result.command!.action, AgentActions.deviceList, reason: phrase);
         expect(
           result.command!.arguments['detail'],
           'capabilities',
@@ -1883,11 +2062,7 @@ void main() {
       for (final entry in expected.entries) {
         final result = interpreter.interpret(entry.key);
         expect(result.outcome, InterpretOutcome.matched, reason: entry.key);
-        expect(
-          result.command!.action,
-          AgentActions.helpGet,
-          reason: entry.key,
-        );
+        expect(result.command!.action, AgentActions.helpGet, reason: entry.key);
         expect(
           result.command!.arguments['topic'] ?? '',
           entry.value,

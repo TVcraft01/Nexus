@@ -56,7 +56,16 @@ class MicrophoneAccess {
   /// open, and the reason is what the button goes on to say.
   static Future<MicrophonePermissionResult> requestOnce() async {
     final override = debugRequestOverride;
-    if (override != null) return override();
+    if (override != null) {
+      try {
+        return await override();
+      } catch (_) {
+        return const MicrophonePermissionResult(
+          granted: false,
+          message: 'This device has no microphone for Nexus to ask.',
+        );
+      }
+    }
     try {
       final raw = await _channel.invokeMapMethod<String, dynamic>(
         'requestMicrophone',

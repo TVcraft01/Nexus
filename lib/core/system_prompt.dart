@@ -70,7 +70,7 @@ class SystemPrompt extends ChangeNotifier {
         notifyListeners();
       }
     } catch (error) {
-      debugPrint('PROMPT: no saved instruction ($error)');
+      debugPrint('PROMPT: no saved instruction (${error.runtimeType})');
     } finally {
       _attached = true;
     }
@@ -93,7 +93,7 @@ class SystemPrompt extends ChangeNotifier {
         await prefs.setString(key, limited);
       }
     } catch (error) {
-      debugPrint('PROMPT: could not store the instruction ($error)');
+      debugPrint('PROMPT: could not store the instruction (${error.runtimeType})');
     }
   }
 

@@ -191,7 +191,7 @@ class SerialBridge {
         await _openPort(info);
       }
     } catch (e) {
-      debugPrint('NEXUS serial: scan failed: $e');
+      debugPrint('NEXUS serial: scan failed (${e.runtimeType})');
     } finally {
       _scanLatch.release();
     }
@@ -202,7 +202,9 @@ class SerialBridge {
     try {
       port = await transport.open(info);
     } catch (e) {
-      debugPrint('NEXUS serial: could not open ${info.port}: $e');
+      debugPrint(
+        'NEXUS serial: could not open a serial port (${e.runtimeType})',
+      );
       return;
     }
     final open = _OpenPort(info, port);

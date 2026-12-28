@@ -2,7 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart' show Listenable, debugPrint;
+import 'package:flutter/foundation.dart'
+    show Listenable, debugPrint, visibleForTesting;
 
 import '../core/identity.dart';
 
@@ -322,6 +323,34 @@ class DiscoveryService {
   int _announced = 0;
   int _failedSends = 0;
   int _received = 0;
+
+  /// How many source addresses may be remembered for reply rate limiting,
+  /// and how many may be remembered for the "heard" log line. Both tables are
+  /// hard-bounded so a storm of spoofed peers cannot grow memory forever.
+  static const int maxReplyPeers = 256;
+  static const int maxHeardLogPeers = 256;
+  static const Duration replyInterval = Duration(seconds: 2);
+  static const Duration replyKeep = Duration(seconds: 30);
+  static const Duration heardLogInterval = Duration(seconds: 10);
+  static const Duration heardLogKeep = Duration(seconds: 60);
+
+  /// Longest peer id accepted from a datagram. Real ids are short; a huge id
+  /// would only be an attempt to grow discovery memory.
+  static const int maxDiscoveryIdLength = 128;
+
+  /// Unicast replies already sent to a source address, so two devices cannot
+  /// answer each other's answers in an endless loop, even when a peer changes
+  /// its source port or sends spoofed ids.
+  final Map<String, DateTime> _lastReplies = <String, DateTime>{};
+
+  /// Last time a reply was sent for a peer id, so the same id cannot pull a
+  /// reply from every spoofed source address. Mirrors the PC's recent-peer
+  /// suppression.
+  final Map<String, DateTime> _lastRepliesById = <String, DateTime>{};
+
+  /// Last time a "heard" line was logged per source address, so a broadcast
+  /// storm cannot flood the log.
+  final Map<String, DateTime> _lastHeardLog = <String, DateTime>{};
   String? _lastSendError;
   bool _reportedSendFailure = false;
 
@@ -350,6 +379,7 @@ class DiscoveryService {
     // longer goes deaf when the activity dies.
 
     await _bind();
+    if (!_started) return;
     _broadcastTimer = Timer.periodic(const Duration(seconds: 3), (_) => unawaited(_announce()));
     if (networkWatchInterval > Duration.zero) {
       _ifaceIps = await _localIPv4s();
@@ -372,15 +402,26 @@ class DiscoveryService {
       // update restarting over the old process). Announce from an ephemeral
       // port and keep trying to get the real one back.
       _socket = await socketFactory(InternetAddress.anyIPv4, 0);
-      debugPrint('NEXUS discovery: port $port was busy ($e) — '
+      debugPrint('NEXUS discovery: port $port was busy (${e.runtimeType}) — '
           'announcing from ${_socket!.port}, but this device cannot hear '
           'other devices until the port is free.');
       _reboundTimer ??= Timer.periodic(reboundInterval, (_) => unawaited(_rebind()));
     }
 
+    final DiscoverySocket? bound = _socket;
+    if (!_started || bound == null) {
+      bound?.close();
+      return;
+    }
     await _joinGroups();
-    _socket!.listen(_onDatagram);
-    debugPrint('NEXUS discovery: listening on ${_socket!.address.address}:${_socket!.port}');
+    // A stop while the bind or join was in flight must not resurrect a closed
+    // socket or throw on a null one.
+    if (!_started || _socket != bound) {
+      bound.close();
+      return;
+    }
+    bound.listen(_onDatagram);
+    debugPrint('NEXUS discovery: listening on ${bound.address.address}:${bound.port}');
     unawaited(_probeReceive());
   }
 
@@ -428,6 +469,7 @@ class DiscoveryService {
     for (int i = 0; i < probeTries && _selfCheck == null; i++) {
       await Future<void>.delayed(probeWait);
     }
+    if (!_started || _socket != socket) return;
     if (_selfCheck == null) {
       _selfCheck = false;
       debugPrint(
@@ -456,15 +498,25 @@ class DiscoveryService {
         if (!_started) return;
         _repairs++;
         final DiscoverySocket? previous = _socket;
+        final DiscoverySocket? fresh;
         try {
-          _socket = await socketFactory(InternetAddress.anyIPv4, port);
+          fresh = await socketFactory(InternetAddress.anyIPv4, port);
         } catch (e) {
           debugPrint('NEXUS discovery: rebind attempt $attempt could not open '
-              'port $port ($e)');
+              'port $port (${e.runtimeType})');
           continue;
         }
+        if (!_started) {
+          fresh.close();
+          return;
+        }
+        _socket = fresh;
         await _joinGroups();
-        _socket!.listen(_onDatagram);
+        if (!_started || _socket != fresh) {
+          fresh.close();
+          return;
+        }
+        fresh.listen(_onDatagram);
         previous?.close();
         await _probeReceive(repairIfDeaf: false);
         if (_selfCheck == true) {
@@ -499,20 +551,30 @@ class DiscoveryService {
       return;
     }
     final DiscoverySocket? previous = _socket;
+    final DiscoverySocket? fresh;
     try {
-      _socket = await socketFactory(InternetAddress.anyIPv4, port);
+      fresh = await socketFactory(InternetAddress.anyIPv4, port);
     } catch (_) {
       return; // still busy — try again next tick
     }
+    if (!_started) {
+      fresh.close();
+      return;
+    }
+    _socket = fresh;
     await _joinGroups();
-    _socket!.listen(_onDatagram);
+    if (!_started || _socket != fresh) {
+      fresh.close();
+      return;
+    }
+    fresh.listen(_onDatagram);
     previous?.close();
     _reboundTimer?.cancel();
     _reboundTimer = null;
     // A rebind means the peer-visible port changed, so tell the network again
     // immediately instead of waiting for the next timer tick.
     unawaited(_announce());
-    debugPrint('NEXUS discovery: rebound to ${_socket!.address.address}:${_socket!.port}');
+    debugPrint('NEXUS discovery: rebound to ${fresh.address.address}:${fresh.port}');
     unawaited(_probeReceive());
   }
 
@@ -650,50 +712,104 @@ class DiscoveryService {
   int get repairs => _repairs;
   int get repairSuccesses => _repairSuccesses;
 
+  @visibleForTesting
+  int get debugReplyTableSize => _lastReplies.length;
+
+  @visibleForTesting
+  int get debugHeardLogTableSize => _lastHeardLog.length;
+
   Future<void> _onDatagram(
     List<int> data,
     InternetAddress from,
     int fromPort,
   ) async {
+    if (!_started) return;
     final socket = _socket;
     if (socket == null) return;
     try {
       final json = jsonDecode(utf8.decode(data));
       if (json is! Map<String, dynamic>) return;
       final id = json['id'];
-      if (id is! String) return;
+      if (id is! String || id.isEmpty) return;
       if (id == _probeId) {
         // The receive test answered: this socket can hear. Not a device.
         _selfCheck = true;
         return;
       }
       if (id == identity.id) return;
-      final port = (json['port'] as num?)?.toInt();
-      if (port == null || port <= 0) return;
+      if (id.length > maxDiscoveryIdLength || !isValidDeviceId(id)) return;
+      final Object? rawPort = json['port'];
+      final int? port = rawPort is num ? rawPort.toInt() : null;
+      if (port == null || port <= 0 || port > 65535) return;
+      final Object? rawName = json['name'];
+      final Object? rawPlatform = json['platform'];
+      final Object? rawRam = json['ram'];
       final device = DiscoveredDevice(
         id: id,
-        name: (json['name'] as String?) ?? 'Unknown device',
-        platform: (json['platform'] as String?) ?? 'other',
+        name: sanitizeDeviceName(
+          rawName is String ? rawName : 'Unknown device',
+        ),
+        platform: sanitizePlatformToken(
+          rawPlatform is String ? rawPlatform : 'other',
+        ),
         address: from.address,
         port: port,
-        ramBytes: (json['ram'] as num?)?.toInt(),
+        ramBytes: rawRam is num ? rawRam.toInt() : null,
         lastSeen: DateTime.now(),
       );
       await onDiscovered(device);
+      // A stop or socket repair while the callback ran invalidates this
+      // packet: do not log, count, or repopulate the reply table for a
+      // stopped service.
+      if (!_started || _socket != socket) return;
       _received++;
-      debugPrint('NEXUS discovery: heard ${device.name} (${device.id}) at ${device.address}:${device.port}');
+      final DateTime now = DateTime.now();
+      // One "heard" line per source every ten seconds: normal discovery still
+      // logs, a broadcast storm cannot flood the log.
+      _lastHeardLog.removeWhere(
+        (String _, DateTime at) => now.difference(at) > heardLogKeep,
+      );
+      final DateTime? lastLog = _lastHeardLog[from.address];
+      if ((lastLog == null || now.difference(lastLog) >= heardLogInterval) &&
+          (lastLog != null || _lastHeardLog.length < maxHeardLogPeers)) {
+        _lastHeardLog[from.address] = now;
+        debugPrint(
+          'NEXUS discovery: heard ${device.name} (${device.id}) at '
+          '${device.address}:${device.port}',
+        );
+      }
 
       // Reply by unicast so the sender learns about us even on networks
-      // where multicast is filtered.
-      final reply = utf8.encode(jsonEncode({
-        'v': 1,
-        'id': identity.id,
-        'name': identity.name,
-        'platform': identity.platform,
-        'port': _tcpPort,
-        if (ramBytes != null) 'ram': ramBytes,
-      }));
-      socket.send(reply, from, fromPort);
+      // where multicast is filtered. At most once every two seconds per
+      // source address: a peer that also replies to announcements, changes
+      // its source port, or sends spoofed ids cannot turn discovery into a
+      // reply loop or a reply flood. The table is hard-bounded.
+      _lastReplies.removeWhere(
+        (String _, DateTime at) => now.difference(at) > replyKeep,
+      );
+      _lastRepliesById.removeWhere(
+        (String _, DateTime at) => now.difference(at) > replyKeep,
+      );
+      final DateTime? last = _lastReplies[from.address];
+      final DateTime? lastForId = _lastRepliesById[id];
+      final bool idFresh = lastForId != null &&
+          now.difference(lastForId) < replyInterval;
+      if (!idFresh &&
+          (last == null || now.difference(last) >= replyInterval) &&
+          (last != null || _lastReplies.length < maxReplyPeers) &&
+          (lastForId != null || _lastRepliesById.length < maxReplyPeers)) {
+        _lastReplies[from.address] = now;
+        _lastRepliesById[id] = now;
+        final reply = utf8.encode(jsonEncode({
+          'v': 1,
+          'id': identity.id,
+          'name': identity.name,
+          'platform': identity.platform,
+          'port': _tcpPort,
+          if (ramBytes != null) 'ram': ramBytes,
+        }));
+        socket.send(reply, from, fromPort);
+      }
     } catch (_) {
       // Garbage on the wire (or another app using this port) — ignore.
     }
@@ -706,6 +822,8 @@ class DiscoveryService {
 
   Future<void> stop() async {
     _started = false;
+    _lastReplies.clear();
+    _lastHeardLog.clear();
     _broadcastTimer?.cancel();
     _broadcastTimer = null;
     _reboundTimer?.cancel();

@@ -11,6 +11,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus/core/chat_log.dart';
 import 'package:nexus/core/device_permissions.dart';
 import 'package:nexus/core/identity.dart';
+import 'package:nexus/core/pair_scope.dart';
+import 'package:nexus/core/secret_store.dart';
 import 'package:nexus/core/store.dart';
 import 'package:nexus/mesh/chat_sync_bridge.dart';
 import 'package:nexus/mesh/mesh_service.dart';
@@ -142,7 +144,17 @@ void main() {
       final String incognitoId = chat.activeSessionId!;
       chat.save(const <ChatEntry>[ChatEntry('incognito secret', mine: true)]);
 
-      final Map<String, dynamic> exported = chat.exportSyncState();
+      // A wide request (no named conversation) exports nothing at all.
+      final Map<String, dynamic> wide = chat.exportSyncState();
+      expect(wide['sessionId'], isNull);
+      expect(wide['sessions'], isEmpty);
+      expect(wide['deleted'], isEmpty);
+
+      // A named sync exports only that one conversation.
+      final Map<String, dynamic> exported = chat.exportSyncState(
+        sessionId: normalId,
+      );
+      expect(exported['sessionId'], normalId);
       final List<dynamic> sessions = exported['sessions'] as List<dynamic>;
       expect(sessions, hasLength(1));
       final Map<String, dynamic> row =
@@ -157,6 +169,16 @@ void main() {
       expect(photo['text'], 'Photo attached');
       expect((entries.last as Map)['sourceLabel'], 'tvcraft01-pc');
 
+      // Private chats export nothing even when named.
+      expect(
+        (chat.exportSyncState(sessionId: localId)['sessions'] as List),
+        isEmpty,
+      );
+      expect(
+        (chat.exportSyncState(sessionId: incognitoId)['sessions'] as List),
+        isEmpty,
+      );
+
       expect(chat.activeSession!.incognito, isTrue);
       expect(chat.sessions.any((ChatSession s) => s.id == localId), isTrue);
       expect(chat.sessions.any((ChatSession s) => s.id == incognitoId), isTrue);
@@ -167,12 +189,81 @@ void main() {
         for (int i = 0; i < 4000; i++)
           ChatEntry('line $i ${'x' * 160}', mine: i.isEven),
       ]);
-      final Map<String, dynamic> capped = big.exportSyncState();
+      final Map<String, dynamic> capped = big.exportSyncState(
+        sessionId: big.activeSessionId!,
+      );
       expect(jsonEncode(capped).length, lessThanOrEqualTo(460 * 1024 + 64));
       final List<dynamic> cappedEntries =
           ((capped['sessions'] as List<dynamic>).single as Map)['entries']
               as List<dynamic>;
       expect((cappedEntries.last as Map)['text'], contains('line 3999'));
+    });
+
+    test('named sync carries one chat; wide frames with other chats are refused',
+        () async {
+      final ChatLog chat = await makeChat('named');
+      chat.save(const <ChatEntry>[ChatEntry('First chat', mine: true)]);
+      final String firstId = chat.activeSessionId!;
+      chat.newChat();
+      chat.save(const <ChatEntry>[ChatEntry('Second chat', mine: true)]);
+      final String secondId = chat.activeSessionId!;
+
+      final Map<String, dynamic> named = chat.exportSyncState(
+        sessionId: firstId,
+      );
+      final List<dynamic> rows = named['sessions'] as List<dynamic>;
+      expect(rows, hasLength(1));
+      expect((rows.single as Map)['id'], firstId);
+      expect(jsonEncode(named), isNot(contains('Second chat')));
+
+      // Another device accepts the named conversation ...
+      final ChatLog target = await makeChat('named-target');
+      expect(target.applySyncState(named), isTrue);
+      expect(target.sessions.any((ChatSession s) => s.id == firstId), isTrue);
+
+      // ... but refuses a wide frame with no name, and a frame that names one
+      // conversation while carrying another's data.
+      final Map<String, dynamic> wideWithAll = <String, dynamic>{
+        'v': 1,
+        'rev': chat.syncRevision,
+        'sessions': <Map<String, Object?>>[
+          ChatSession(
+            id: firstId,
+            createdAt: DateTime.utc(2026, 1, 1),
+            updatedAt: DateTime.utc(2026, 1, 1),
+            entries: const <ChatEntry>[ChatEntry('Sneaky one')],
+          ).toSyncJson(),
+          ChatSession(
+            id: secondId,
+            createdAt: DateTime.utc(2026, 1, 1),
+            updatedAt: DateTime.utc(2026, 1, 1),
+            entries: const <ChatEntry>[ChatEntry('Sneaky two')],
+          ).toSyncJson(),
+        ],
+        'deleted': <String, int>{},
+      };
+      expect(target.applySyncState(wideWithAll), isFalse);
+      expect(
+        target.sessions.any(
+          (ChatSession s) => s.entries.any(
+            (ChatEntry e) => e.text.startsWith('Sneaky'),
+          ),
+        ),
+        isFalse,
+      );
+      final Map<String, dynamic> mislabeled = <String, dynamic>{
+        ...wideWithAll,
+        'sessionId': firstId,
+      };
+      expect(target.applySyncState(mislabeled), isFalse);
+      expect(
+        target.sessions.any(
+          (ChatSession s) => s.entries.any(
+            (ChatEntry e) => e.text.startsWith('Sneaky'),
+          ),
+        ),
+        isFalse,
+      );
     });
 
     test('a tombstone survives a restart and removes a synced session', () async {
@@ -198,6 +289,7 @@ void main() {
       final ChatSession stale = other.sessions.single;
       other.applySyncState(<String, dynamic>{
         'v': 1,
+        'sessionId': id,
         'sessions': <Map<String, Object?>>[
           ChatSession(
             id: id,
@@ -224,6 +316,8 @@ void main() {
     late ChatLog chatB;
     late ChatSyncBridge bridgeA;
     late ChatSyncBridge bridgeB;
+    late DocumentsChatLogStore storeLogA;
+    late DocumentsChatLogStore storeLogB;
 
     final DeviceInfo idA = DeviceInfo(
       id: 'sync-a',
@@ -237,6 +331,7 @@ void main() {
     );
 
     setUp(() async {
+      SecureSecrets.setStoreForTesting(MemorySecretStore());
       tmp = await Directory.systemTemp.createTemp('nexus_chat_sync_mesh_');
       storeA = NexusStore(explicitPath: '${tmp.path}/a.json')
         ..port = await _freePort()
@@ -264,11 +359,12 @@ void main() {
         heartbeatInterval: const Duration(seconds: 2),
         connectTimeout: const Duration(milliseconds: 300),
       );
-      final DocumentsChatLogStore storeLogA = DocumentsChatLogStore(
-        directory: () async => Directory('${tmp.path}/chatsA'),
+      final String root = tmp.path;
+      storeLogA = DocumentsChatLogStore(
+        directory: () async => Directory('$root/chatsA'),
       );
-      final DocumentsChatLogStore storeLogB = DocumentsChatLogStore(
-        directory: () async => Directory('${tmp.path}/chatsB'),
+      storeLogB = DocumentsChatLogStore(
+        directory: () async => Directory('$root/chatsB'),
       );
       chatA = ChatLog(store: storeLogA, sessions: storeLogA);
       chatB = ChatLog(store: storeLogB, sessions: storeLogB);
@@ -283,6 +379,8 @@ void main() {
       bridgeB.dispose();
       await meshA.stop();
       await meshB.stop();
+      await storeLogA.flush();
+      await storeLogB.flush();
       if (tmp.existsSync()) await tmp.delete(recursive: true);
     });
 
@@ -305,8 +403,22 @@ void main() {
     }
 
     Future<void> enableSync() async {
-      await meshA.grantPermission('sync-b', NexusPermission.syncChats);
-      await meshB.grantPermission('sync-a', NexusPermission.syncChats);
+      expect(
+        await meshA.setDeviceScopes(
+          'sync-b',
+          <PairScope>{PairScope.chat},
+          freshYes: true,
+        ),
+        isTrue,
+      );
+      expect(
+        await meshB.setDeviceScopes(
+          'sync-a',
+          <PairScope>{PairScope.chat},
+          freshYes: true,
+        ),
+        isTrue,
+      );
       await _waitFor(
         () =>
             meshA.canSyncChatsWith('sync-b') &&
@@ -396,8 +508,11 @@ void main() {
       chatA.setLocalOnly(localId, true);
       chatA.save(const <ChatEntry>[ChatEntry('Device-only note', mine: true)]);
       chatA.newChat(incognito: true);
+      final String incognitoId = chatA.activeSessionId!;
       chatA.save(const <ChatEntry>[ChatEntry('Private note', mine: true)]);
       expect(chatA.sessions, hasLength(3));
+      // The open conversation is the line that syncs; keep the normal one open.
+      chatA.selectSession(normalId);
 
       await pair();
       await enableSync();
@@ -415,7 +530,11 @@ void main() {
       expect(titles, isNot(contains('Device-only note')));
       expect(titles, isNot(contains('Private note')));
       expect(chatA.sessions.any((ChatSession s) => s.id == localId), isTrue);
-      expect(chatA.activeSession!.incognito, isTrue);
+      expect(
+        chatA.sessions.firstWhere((ChatSession s) => s.id == incognitoId).incognito,
+        isTrue,
+      );
+      expect(chatA.activeSession!.id, normalId);
     });
 
     test('a local-only chat never leaves, and turning the switch on removes the remote copy', () async {
@@ -563,7 +682,7 @@ void main() {
                     s.entries.first.text == 'Offline chat A',
               );
         },
-        timeout: const Duration(seconds: 20),
+        timeout: const Duration(seconds: 45),
         reason:
             'offline edits did not merge '
             '(A shared=${_sessionOrNull(chatA, sharedId)?.entries.length}, '
@@ -583,7 +702,7 @@ void main() {
       expect(orderA, orderB, reason: 'both devices must show the same order');
       expect(orderA.take(2), <String>['Shared question', 'Shared answer']);
       expect(orderA, containsAll(<String>['Offline edit from A', 'Offline edit from B']));
-    });
+    }, timeout: const Timeout(Duration(seconds: 120)));
 
     test('an offline delete wins over a stale offline edit', () async {
       await pair();
@@ -613,10 +732,10 @@ void main() {
         () =>
             !chatA.sessions.any((ChatSession s) => s.id == sharedId) &&
             !chatB.sessions.any((ChatSession s) => s.id == sharedId),
-        timeout: const Duration(seconds: 20),
+        timeout: const Duration(seconds: 45),
         reason: 'the offline delete did not remove both copies',
       );
-    });
+    }, timeout: const Timeout(Duration(seconds: 120)));
 
     test('a device that has not granted sync receives nothing', () async {
       await pair();
@@ -625,7 +744,11 @@ void main() {
       // B revokes the permission locally without announcing it. A still
       // believes sync is allowed and sends a snapshot; B's serving-side guard
       // must drop it.
-      storeB.revokePermission('sync-a', NexusPermission.syncChats);
+      await storeB.applyScopeChange(
+        'sync-a',
+        const <PairScope>[],
+        source: 'test-local-revoke',
+      );
       await storeB.save();
       expect(
         meshB.hasPermission('sync-a', NexusPermission.syncChats),

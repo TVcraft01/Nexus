@@ -20,7 +20,8 @@ import 'package:nexus/main_ui.dart'
         NexusTheme,
         SettingsTab,
         kNexusPeerRequestsRow,
-        showPeerRequestPolicySheet;
+        showPeerRequestPolicySheet,
+        isSamePeerRequestAction;
 import 'package:nexus/mesh/mesh_service.dart'
     show IncomingAgentAction, MeshService, PairedDevice;
 
@@ -95,7 +96,7 @@ void main() {
   Future<void> pumpDevices(
     WidgetTester tester, {
     IncomingAgentAction? request,
-    Future<void> Function(bool approve)? onAnswered,
+    Future<void> Function(IncomingAgentAction action, bool approve)? onAnswered,
   }) async {
     await tester.pumpWidget(
       MaterialApp(
@@ -156,7 +157,7 @@ void main() {
       await pumpDevices(
         tester,
         request: _incoming(trusted: true),
-        onAnswered: (bool approve) async => answers.add(approve),
+        onAnswered: (IncomingAgentAction action, bool approve) async => answers.add(approve),
       );
 
       await tester.tap(
@@ -327,4 +328,22 @@ void main() {
       );
     });
   });
+  test('a replaced peer request is not the same action object', () {
+    final IncomingAgentAction first = _incoming(trusted: true);
+    final IncomingAgentAction second = IncomingAgentAction(
+      (String requestId, AgentDispatchResult result) async => true,
+      from: 'phone-1',
+      request: AgentRequest(
+        requestId: 'card-2',
+        target: 'car-1',
+        action: AgentActions.mediaPause,
+      ),
+      trusted: true,
+      policy: AgentPolicy.ask,
+    );
+    expect(isSamePeerRequestAction(first, first), isTrue);
+    expect(isSamePeerRequestAction(second, first), isFalse);
+    expect(isSamePeerRequestAction(null, first), isFalse);
+  });
+
 }

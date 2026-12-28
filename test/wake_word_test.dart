@@ -4,6 +4,14 @@ import 'dart:typed_data';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus/mesh/wake_word.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// A 192-number voice vector pointing along [axis] (1 unit there, 0 elsewhere).
+Float32List unitVector(int axis) {
+  final Float32List v = Float32List(192);
+  v[axis] = 1;
+  return v;
+}
 
 /// Fake engine: no ONNX, no microphone. Each chunk either trips the latch
 /// ([fireOnChunk]) or clears it, mirroring isActivated's latch-then-clear
@@ -161,6 +169,84 @@ void main() {
     platform.incoming.add(silentChunk());
     await Future<void>.delayed(const Duration(milliseconds: 50));
     expect(wakes, 1);
+  });
+
+  test('no voiceprint: a wake behaves as before, no refusal', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final engine = FakeEngine()..fireOnChunk = true;
+    final platform = FakePlatform();
+    final controller = WakeWordController(
+      engine: engine,
+      platform: platform,
+    );
+    var wakes = 0;
+    var refusals = 0;
+    controller.onWake = () => wakes++;
+    controller.onVoiceRefused = (_) => refusals++;
+    // Even if the embedder would say "different", without a voiceprint the
+    // check must not run.
+    controller.voiceEmbedderForTest = (_) => unitVector(1);
+    addTearDown(() async {
+      await controller.stop();
+      await platform.incoming.close();
+    });
+
+    expect(await controller.start(), isTrue);
+    expect(controller.voiceprint, isNull);
+    platform.incoming.add(silentChunk());
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(wakes, 1);
+    expect(refusals, 0);
+  });
+
+  test('voiceprint: a similar voice wakes, a different voice is refused', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final engine = FakeEngine()..fireOnChunk = true;
+    final platform = FakePlatform();
+    final controller = WakeWordController(
+      engine: engine,
+      platform: platform,
+      cooldown: Duration.zero,
+    );
+    var wakes = 0;
+    var refusals = 0;
+    double? lastSimilarity;
+    controller.onWake = () => wakes++;
+    controller.onVoiceRefused = (double? sim) {
+      refusals++;
+      lastSimilarity = sim;
+    };
+    addTearDown(() async {
+      await controller.stop();
+      await platform.incoming.close();
+    });
+
+    expect(await controller.start(), isTrue);
+    controller.setVoiceprintForTest(unitVector(0).toList());
+
+    // Same voice (same direction): similarity 1.0 -> accepted, wake fires.
+    controller.voiceEmbedderForTest = (_) => unitVector(0);
+    platform.incoming.add(silentChunk());
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(wakes, 1);
+    expect(refusals, 0);
+
+    // Different voice (orthogonal): similarity 0 -> refused, no wake, no mic.
+    controller.voiceEmbedderForTest = (_) => unitVector(1);
+    platform.incoming.add(silentChunk());
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(wakes, 1);
+    expect(refusals, 1);
+    // The score is never exposed to callers or logs any more.
+    expect(lastSimilarity, isNull);
+
+    // Embedder failed (null query): refused, no wake.
+    controller.voiceEmbedderForTest = (_) => null;
+    platform.incoming.add(silentChunk());
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(wakes, 1);
+    expect(refusals, 2);
+    expect(lastSimilarity, isNull);
   });
 
   test('silence: an unanswered wake goes idle, speech cancels it', () async {

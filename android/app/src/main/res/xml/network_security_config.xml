@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Network policy owned by this app.
+
+  The iroh/rustls-platform-verifier dependency merges its own file with this
+  name that allows cleartext to hundreds of CA/CRL domains. This app file wins
+  the resource merge and replaces that list.
+
+  Cleartext is off by default. It is allowed only to loopback, for the local
+  Ollama and agent bridge on this device. The paired-PC link uses pinned TLS.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+</network-security-config>

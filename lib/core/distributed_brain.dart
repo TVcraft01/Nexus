@@ -56,8 +56,7 @@ class DistributedBrain extends LocalBrain {
     final device = tiny;
     if (device != null) {
       final answer = await device.ask(system: system, history: history);
-      if (answer != null &&
-          answer.confidence >= escalateBelowConfidence) {
+      if (answer != null && answer.confidence >= escalateBelowConfidence) {
         return (text: answer.text, reachable: true);
       }
       // No answer, or an unsure one — this question is too big: escalate.

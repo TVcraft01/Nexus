@@ -17,6 +17,7 @@
 import 'package:flutter/services.dart' show MethodChannel;
 
 import 'reminders.dart';
+import 'text_safety.dart' show redactUrlsInText;
 
 /// Schedules exact Android alarms and posts reminder notifications through
 /// the `dev.nexus.nexus/reminders` channel (see ReminderAlarms.kt).
@@ -33,21 +34,37 @@ class ReminderAlarms {
 
   /// One stable notification id per reminder, shared by the alarm receiver
   /// and the in-app post — computed in Dart so both sides agree without a
-  /// round trip.
-  static int notificationId(String id) => id.hashCode & 0x7fffffff;
+  /// round trip. DJB2 is pinned here (not String.hashCode) so an app update
+  /// can never orphan an armed alarm under a different id.
+  static int notificationId(String id) {
+    var hash = 5381;
+    for (final unit in id.codeUnits) {
+      hash = ((hash << 5) + hash + unit) & 0x7fffffff;
+    }
+    return hash;
+  }
 
   /// Hands every pending reminder to AlarmManager and cancels alarms whose
   /// reminders are gone or spent. Called on every engine change and at
   /// startup; each schedule replaces the previous one for that id.
   Future<void> sync(Iterable<Reminder> reminders) async {
+    // The newest entry for an id always wins, even when the newer duplicate
+    // is already fired. Only the winning unfired entries stay scheduled.
+    final Map<String, Reminder> latest = <String, Reminder>{};
+    for (final Reminder reminder in reminders) {
+      latest[reminder.id] = reminder;
+    }
     final pending = <String, Reminder>{};
-    for (final reminder in reminders) {
-      if (!reminder.fired) pending[reminder.id] = reminder;
+    for (final MapEntry<String, Reminder> entry in latest.entries) {
+      if (!entry.value.fired) pending[entry.key] = entry.value;
     }
     for (final id in _synced.toList()) {
       if (!pending.containsKey(id)) {
         _synced.remove(id);
-        await _call('cancelReminder', {'id': id});
+        await _call('cancelReminder', {
+          'id': id,
+          'notificationId': notificationId(id),
+        });
       }
     }
     for (final reminder in pending.values) {
@@ -55,7 +72,7 @@ class ReminderAlarms {
       await _call('scheduleReminder', {
         'id': reminder.id,
         'notificationId': notificationId(reminder.id),
-        'text': reminder.text,
+        'text': redactUrlsInText(reminder.text),
         'triggerAtMillis': reminder.dueAt.millisecondsSinceEpoch,
       });
     }
@@ -67,7 +84,7 @@ class ReminderAlarms {
     await _call('showReminderNotification', {
       'id': reminder.id,
       'notificationId': notificationId(reminder.id),
-      'text': reminder.text,
+      'text': redactUrlsInText(reminder.text),
     });
   }
 

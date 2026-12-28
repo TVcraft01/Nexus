@@ -207,8 +207,11 @@ void main() {
       visionLabels: <String>['Monochrome', 'Device'],
     );
 
+    // OCR text is never written to disk or synced; labels and the image stay.
+    expect(entry.toJson().containsKey('visionText'), isFalse);
+    expect(entry.toSyncJson().containsKey('visionText'), isFalse);
     final ChatEntry? back = ChatEntry.fromJson(entry.toJson());
-    expect(back!.visionText, 'NEXUS VISION TEST');
+    expect(back!.visionText, isNull);
     expect(back.visionLabels, <String>['Monochrome', 'Device']);
     expect(back.imagePath, '/tmp/photo.jpg');
   });
@@ -302,7 +305,14 @@ void main() {
     expect(next.entries.last.text, 'Warm and clear.');
 
     await next.clearAll();
-    expect(await store.readSessions(), isNull);
+    final ChatSessionData? wiped = await store.readSessions();
+    expect(wiped, isNotNull);
+    expect(wiped!.sessions, isEmpty, reason: 'no chat content may survive');
+    expect(
+      wiped.deletedAt.containsKey('chat-1'),
+      isTrue,
+      reason: 'the delete marker must survive a restart',
+    );
     expect(await store.read(), isNull);
   });
 

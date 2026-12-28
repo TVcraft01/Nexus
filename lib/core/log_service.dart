@@ -22,6 +22,8 @@ import 'package:flutter/foundation.dart'
         visibleForTesting;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'nexus_log.dart' show NexusLog;
+
 /// How many lines survive. Old lines fall off the front.
 const int kLogLineLimit = 500;
 
@@ -60,6 +62,11 @@ class LogService extends ChangeNotifier {
 
   final List<LogLine> _lines = <LogLine>[];
 
+  /// True after a captured line ended inside an unclosed quote. Following
+  /// lines are the private continuation (speech split over several writes)
+  /// until the closing quote arrives, so they are dropped instead of kept.
+  bool _openQuote = false;
+
   bool _developerUnlocked = false;
   bool _attached = false;
 
@@ -88,19 +95,35 @@ class LogService extends ChangeNotifier {
   }
 
   /// Records [message], splitting multi-line output so the limit counts lines
-  /// rather than calls.
-  void log(String message) {
+  /// rather than calls. Returns the sanitized line(s) that should be printed
+  /// to the platform log, with any private quote continuation removed.
+  String capture(String message) {
     final String trimmed = message.trimRight();
-    if (trimmed.isEmpty) return;
+    if (trimmed.isEmpty) return '';
     final DateTime now = DateTime.now();
+    final List<String> kept = <String>[];
     for (final String line in trimmed.split('\n')) {
       if (line.trim().isEmpty) continue;
-      _lines.add(LogLine(at: now, text: line));
+      if (_openQuote) {
+        if (NexusLog.containsQuoteCharacter(line)) _openQuote = false;
+        continue;
+      }
+      final String safe = NexusLog.sanitizeForDisplay(line);
+      if (safe.isEmpty) continue;
+      kept.add(safe);
+      _lines.add(LogLine(at: now, text: safe));
+      if (NexusLog.hasUnclosedQuote(line)) _openQuote = true;
     }
     if (_lines.length > kLogLineLimit) {
       _lines.removeRange(0, _lines.length - kLogLineLimit);
     }
-    notifyListeners();
+    if (kept.isNotEmpty) notifyListeners();
+    return kept.join(' ');
+  }
+
+  /// Records [message] in the Developer Logs ring.
+  void log(String message) {
+    capture(message);
   }
 
   /// Unlocks Developer Logs and remembers it for the next launch.
@@ -158,8 +181,10 @@ class LogService extends ChangeNotifier {
     _installed = true;
     final DebugPrintCallback original = debugPrint;
     debugPrint = (String? message, {int? wrapWidth}) {
-      if (message != null) LogService.instance.log(message);
-      original(message, wrapWidth: wrapWidth);
+      final String? safe = message == null
+          ? null
+          : LogService.instance.capture(message);
+      original(safe, wrapWidth: wrapWidth);
     };
   }
 }

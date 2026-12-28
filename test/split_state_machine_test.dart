@@ -758,6 +758,68 @@ void main() {
       await setup.cleanup();
     });
 
+    test('a token arriving after the user said stop is ignored', () async {
+      final (MemoryMessenger client, MemoryMessenger server) =
+          MemoryMessenger.pair();
+      final SplitCoordinator coordinator = SplitCoordinator(
+        messenger: client,
+        prefix: model.prefix,
+        modelHash: model.modelHash,
+        tokenizerHash: model.tokenizerHash,
+        maxTokens: 3,
+        deadlines: _short,
+      );
+      final Completer<void> stepSeen = Completer<void>();
+      final StreamSubscription<SplitMessage> sub = server.incoming.listen((
+        SplitMessage msg,
+      ) async {
+        if (msg.type == SplitMessageType.prepare) {
+          await server.send(
+            SplitMessage.ready(
+              sessionId: msg.sessionId,
+              seq: 0,
+              modelHash: model.modelHash,
+              tokenizerHash: model.tokenizerHash,
+              layerCut: kRefLayerCut,
+              totalLayers: kRefTotalLayers,
+              tensor: _spec(),
+            ),
+          );
+        } else if (msg.type == SplitMessageType.prefill) {
+          await server.send(
+            SplitMessage.token(
+              sessionId: msg.sessionId,
+              seq: 1,
+              token: 2,
+              pos: 0,
+              done: false,
+            ),
+          );
+        } else if (msg.type == SplitMessageType.step) {
+          if (!stepSeen.isCompleted) stepSeen.complete();
+        }
+      });
+      final Future<SplitRunResult> run = coordinator.run();
+      await stepSeen.future;
+      coordinator.cancel();
+      // A model answer that arrives after stop must change nothing.
+      await server.send(
+        SplitMessage.token(
+          sessionId: 'whatever',
+          seq: 2,
+          token: 9,
+          pos: 1,
+          done: true,
+        ),
+      );
+      final SplitRunResult result = await run;
+      expect(result.ok, isFalse);
+      expect(result.errorCode, SplitErrorCode.timeout);
+      expect(result.tokens, <int>[2]);
+      await sub.cancel();
+      await server.close();
+    });
+
     test('stage refuses a frame for an unknown session', () async {
       final setup = await startStage();
       final String session = newSplitSessionId();

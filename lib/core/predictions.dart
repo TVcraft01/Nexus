@@ -23,8 +23,17 @@ class Predictions {
   const Predictions();
 
   static const _answerWords = {
-    'yes', 'yep', 'yeah', 'sure', 'ok', 'okay', 'y',
-    'no', 'nope', 'do it', 'go ahead',
+    'yes',
+    'yep',
+    'yeah',
+    'sure',
+    'ok',
+    'okay',
+    'y',
+    'no',
+    'nope',
+    'do it',
+    'go ahead',
   };
 
   /// The user's most-asked phrases, most frequent first (alphabetical on

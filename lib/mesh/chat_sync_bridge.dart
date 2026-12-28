@@ -14,8 +14,10 @@ import 'mesh_service.dart';
 class ChatSyncBridge {
   ChatSyncBridge({required this.mesh, required this.chat}) {
     mesh.chatSyncSnapshot = _snapshot;
+    mesh.chatSyncActiveConversation = _activeConversation;
+    mesh.chatSyncPendingConversations = _pendingConversations;
     mesh.onChatSyncReceived = _received;
-    _subscription = chat.localChanges.listen((_) => _schedule());
+    _subscription = chat.localChanges.listen(_schedule);
   }
 
   static ChatSyncBridge? _installed;
@@ -41,30 +43,56 @@ class ChatSyncBridge {
   final MeshService mesh;
   final ChatLog chat;
 
-  StreamSubscription<void>? _subscription;
+  StreamSubscription<String>? _subscription;
   Timer? _timer;
   bool _disposed = false;
+  final Set<String> _dirty = <String>{};
 
-  Map<String, dynamic> _snapshot() => chat.exportSyncState();
+  Map<String, dynamic> _snapshot(String sessionId) =>
+      chat.exportSyncState(sessionId: sessionId);
+
+  String? _activeConversation() => chat.activeSessionId;
+
+  List<String> _pendingConversations() => _dirty.toList();
 
   Future<void> _received(String from, Map<String, dynamic> state) async {
+    // Drop malformed or oversized frames before touching memory or disk. A
+    // valid frame that changes nothing (an already-known tombstone) is still
+    // accepted; the mesh's stale-tombstone resend handles that case.
+    if (!ChatLog.isSafeSyncPayload(state)) {
+      throw const FormatException('invalid chat sync payload');
+    }
     chat.applySyncState(state);
   }
 
-  void _schedule() {
-    if (_disposed) return;
+  void _schedule(String sessionId) {
+    if (_disposed || sessionId.isEmpty) return;
+    if (_dirty.length >= 256 && !_dirty.contains(sessionId)) {
+      _dirty.remove(_dirty.first);
+    }
+    _dirty.add(sessionId);
     _timer?.cancel();
     _timer = Timer(const Duration(milliseconds: 150), () {
       _timer = null;
-      if (!_disposed) unawaited(mesh.pushChatSync());
+      if (!_disposed) unawaited(_pushDirty());
     });
+  }
+
+  Future<void> _pushDirty() async {
+    final String? active = chat.activeSessionId;
+    final Set<String> ids = <String>{..._dirty};
+    if (active != null && active.isNotEmpty) ids.add(active);
+    for (final String id in ids) {
+      final bool sent = await mesh.pushChatSync(sessionId: id);
+      if (sent) _dirty.remove(id);
+    }
   }
 
   /// Sends any pending edit now. Used by tests and on app resume.
   Future<void> flush() async {
     _timer?.cancel();
     _timer = null;
-    await mesh.pushChatSync();
+    await _pushDirty();
   }
 
   void dispose() {
@@ -75,6 +103,8 @@ class ChatSyncBridge {
     _subscription = null;
     if (identical(_installed, this)) _installed = null;
     mesh.chatSyncSnapshot = null;
+    mesh.chatSyncActiveConversation = null;
+    mesh.chatSyncPendingConversations = null;
     mesh.onChatSyncReceived = null;
   }
 }

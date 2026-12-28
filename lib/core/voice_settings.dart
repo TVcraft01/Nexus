@@ -97,7 +97,7 @@ class VoiceSettings extends ChangeNotifier {
       final SharedPreferences prefs = await SharedPreferences.getInstance();
       await prefs.setBool(speakRepliesKey, value);
     } catch (error) {
-      debugPrint('VOICE: could not store the spoken-reply choice ($error)');
+      debugPrint('VOICE: could not store the spoken-reply choice (${error.runtimeType})');
     }
   }
 
@@ -122,7 +122,7 @@ class VoiceSettings extends ChangeNotifier {
       }
       _speakReplies = prefs.getBool(speakRepliesKey) ?? true;
     } catch (error) {
-      debugPrint('VOICE: no language preference ($error)');
+      debugPrint('VOICE: no language preference (${error.runtimeType})');
     }
     await _apply();
   }
@@ -138,7 +138,7 @@ class VoiceSettings extends ChangeNotifier {
       final SharedPreferences prefs = await SharedPreferences.getInstance();
       await prefs.setString(key, next);
     } catch (error) {
-      debugPrint('VOICE: could not store the language ($error)');
+      debugPrint('VOICE: could not store the language (${error.runtimeType})');
     }
   }
 

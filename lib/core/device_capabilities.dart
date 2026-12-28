@@ -25,11 +25,7 @@
 library;
 
 import 'package:flutter/foundation.dart'
-    show
-        TargetPlatform,
-        defaultTargetPlatform,
-        debugPrint,
-        visibleForTesting;
+    show TargetPlatform, defaultTargetPlatform, debugPrint, visibleForTesting;
 import 'package:flutter/services.dart' show MethodChannel;
 
 import 'llm.dart' show kLlmRamFloorBytes, totalRamBytes;
@@ -177,7 +173,7 @@ class DeviceCapabilities {
       await _channel.invokeMethod<void>('openAppSettings');
       return true;
     } catch (error) {
-      debugPrint('DEVICE: no settings page to open ($error)');
+      debugPrint('DEVICE: no settings page to open (${error.runtimeType})');
       return false;
     }
   }

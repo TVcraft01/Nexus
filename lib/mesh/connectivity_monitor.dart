@@ -33,22 +33,25 @@ import 'package:flutter/services.dart' show MethodChannel, ServicesBinding;
 class ConnectivityMonitor {
   static const _channel = MethodChannel('dev.nexus.nexus/network_events');
 
-  static Stream<void>? _changes;
+  static Stream<bool>? _changes;
 
-  /// Broadcast stream of network transitions. Empty off Android, and empty
+  /// Broadcast stream of network transitions. `true` = a network is available,
+  /// `false` = the default network was lost. Empty off Android, and empty
   /// where there is no Flutter binding to carry a channel at all.
-  static Stream<void> get changes => _changes ??= _open();
+  static Stream<bool> get changes => _changes ??= _open();
 
-  static Stream<void> _open() {
+  static Stream<bool> _open() {
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
-      return const Stream<void>.empty();
+      return const Stream<bool>.empty();
     }
-    if (!_bindingReady) return const Stream<void>.empty();
-    late StreamController<void> controller;
-    controller = StreamController<void>.broadcast(
+    if (!_bindingReady) return const Stream<bool>.empty();
+    late StreamController<bool> controller;
+    controller = StreamController<bool>.broadcast(
       onListen: () async {
         _channel.setMethodCallHandler((call) async {
-          if (call.method == 'networkChanged') controller.add(null);
+          if (call.method == 'networkChanged') {
+            controller.add(call.arguments?.toString() != 'lost');
+          }
           return null;
         });
         try {

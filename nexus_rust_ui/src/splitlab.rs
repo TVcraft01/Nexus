@@ -725,10 +725,15 @@ pub fn llama_model_path() -> std::path::PathBuf {
     nexus::documents_dir().join(LLAMA_MODEL_FILE)
 }
 
+/// True only for the pinned Llama 3.2 1B file: exact size, SHA-256 and GGUF
+/// header. A truncated or same-size edited file is not the model.
+pub fn verify_llama_model(path: &std::path::Path) -> bool {
+    crate::language::verify_pinned_file(path, LLAMA_MODEL_BYTES, LLAMA_MODEL_SHA256)
+        && has_gguf_header(path)
+}
+
 pub fn llama_model_present() -> bool {
-    fs::metadata(llama_model_path())
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false)
+    verify_llama_model(&llama_model_path())
 }
 
 pub fn start_download(job: Arc<Mutex<DownloadJob>>) {
@@ -756,9 +761,24 @@ fn download_worker(job: &Arc<Mutex<DownloadJob>>) -> Result<String, String> {
             .map_err(|_| "The download did not finish. Check your connection and try again.")?;
     }
     let part = target.with_file_name(format!("{LLAMA_MODEL_FILE}.part"));
+    if let Ok(meta) = fs::symlink_metadata(&part) {
+        if meta.file_type().is_symlink() {
+            return Err("The download did not finish. Check your connection and try again.".to_string());
+        }
+    }
     let _ = fs::remove_file(&part);
+    let max_size = LLAMA_MODEL_BYTES.to_string();
     let mut child = Command::new("curl")
-        .args(["-fsSL", "--retry", "3", "--connect-timeout", "20", "--output"])
+        .args([
+            "-fsSL",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "20",
+            "--max-filesize",
+            &max_size,
+            "--output",
+        ])
         .arg(&part)
         .arg(LLAMA_MODEL_URL)
         .stdin(Stdio::null())
@@ -780,8 +800,11 @@ fn download_worker(job: &Arc<Mutex<DownloadJob>>) -> Result<String, String> {
         }
         thread::sleep(Duration::from_millis(150));
     }
-    let size = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    if size != LLAMA_MODEL_BYTES || sha256_file(&part).as_deref() != Some(LLAMA_MODEL_SHA256) {
+    let size = fs::symlink_metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if !crate::language::strict_regular_file(&part, LLAMA_MODEL_BYTES)
+        || size != LLAMA_MODEL_BYTES
+        || sha256_file(&part).as_deref() != Some(LLAMA_MODEL_SHA256)
+    {
         let _ = fs::remove_file(&part);
         return Err("The download did not finish. Check your connection and try again.".to_string());
     }
@@ -793,12 +816,21 @@ fn download_worker(job: &Arc<Mutex<DownloadJob>>) -> Result<String, String> {
         let _ = fs::remove_file(&part);
         return Err("The download did not finish. Check your connection and try again.".to_string());
     }
+    if !crate::language::strict_regular_file(&target, LLAMA_MODEL_BYTES) {
+        let _ = fs::remove_file(&target);
+        return Err("The downloaded model is not a regular file. Check your connection and try again.".to_string());
+    }
     Ok("Llama 3.2 1B downloaded and verified.".to_string())
 }
 
 fn has_gguf_header(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
     let mut magic = [0u8; 4];
-    File::open(path)
+    // O_NOFOLLOW: a symlink swapped in after the pinned check is not opened.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0o400000)
+        .open(path)
         .and_then(|mut file| file.read_exact(&mut magic))
         .map(|_| &magic == b"GGUF")
         .unwrap_or(false)

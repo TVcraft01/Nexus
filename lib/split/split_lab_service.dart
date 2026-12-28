@@ -749,9 +749,8 @@ class SplitLabService extends ChangeNotifier {
   Future<String?> _realModelPath() async {
     if (realModelPathOverride != null) return realModelPathOverride!();
     try {
+      if (!await realSplitModelPresent()) return null;
       final File file = await realSplitModelFile();
-      if (!file.existsSync()) return null;
-      if (file.lengthSync() != kLlamaModel.bytes) return null;
       return file.path;
     } catch (_) {
       return null;

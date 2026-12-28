@@ -12,6 +12,10 @@
 
 part of '../main_ui.dart';
 
+const int kAgentNameLimit = 80;
+const int kAgentGoalLimit = 1000;
+const int kAgentScheduleLimit = 80;
+
 /// The page itself, for a test that pushed it.
 const Key kNexusAgentsPage = Key('nexus-agents-page');
 
@@ -684,9 +688,15 @@ class _NewAgentSheetState extends State<_NewAgentSheet> {
     final String schedule = _schedule.text.trim();
     final String? problem = switch (null) {
       _ when name.isEmpty => 'Give the automation a name.',
+      _ when name.runes.length > kAgentNameLimit =>
+        'Keep the name under $kAgentNameLimit characters.',
       _ when widget.store.agent(name) != null =>
         'There is already an automation called “$name”.',
       _ when goal.isEmpty => 'Say what it should do.',
+      _ when goal.runes.length > kAgentGoalLimit =>
+        'Keep the goal under $kAgentGoalLimit characters.',
+      _ when schedule.runes.length > kAgentScheduleLimit =>
+        'Keep the hours under $kAgentScheduleLimit characters.',
       _ when schedule.isNotEmpty && AgentSchedule.parse(schedule) == null =>
         'Write the hours as 9:00-18:00, or leave the field empty.',
       _ when _selected.isEmpty => 'Choose at least one tool it may use.',
@@ -751,6 +761,7 @@ class _NewAgentSheetState extends State<_NewAgentSheet> {
                 label: 'Name',
                 hint: 'Wi-Fi check',
                 controller: _name,
+                maxLength: kAgentNameLimit,
                 textInputAction: TextInputAction.next,
               ),
               const SizedBox(height: 12),
@@ -759,6 +770,7 @@ class _NewAgentSheetState extends State<_NewAgentSheet> {
                 hint: 'Check my Wi-Fi signal and speed',
                 controller: _goal,
                 maxLines: 2,
+                maxLength: kAgentGoalLimit,
               ),
               const SizedBox(height: 12),
               _Field(
@@ -766,6 +778,7 @@ class _NewAgentSheetState extends State<_NewAgentSheet> {
                 hint: '9:00-18:00 on weekdays',
                 helper: 'Leave it empty to run only when you ask.',
                 controller: _schedule,
+                maxLength: kAgentScheduleLimit,
               ),
               const SizedBox(height: 18),
               const NexusSectionLabel('What it may do on its own'),
@@ -835,6 +848,7 @@ class _Field extends StatelessWidget {
     this.hint,
     this.helper,
     this.maxLines = 1,
+    this.maxLength,
     this.textInputAction,
   });
 
@@ -843,6 +857,7 @@ class _Field extends StatelessWidget {
   final String? helper;
   final TextEditingController controller;
   final int maxLines;
+  final int? maxLength;
   final TextInputAction? textInputAction;
 
   @override
@@ -855,6 +870,7 @@ class _Field extends StatelessWidget {
     return TextField(
       controller: controller,
       maxLines: maxLines,
+      maxLength: maxLength,
       textInputAction: textInputAction,
       style: NexusType.bubble(c),
       decoration: InputDecoration(

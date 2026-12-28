@@ -2,13 +2,27 @@
 <!--
   Android Auto Backup rules for API < 31 (android:fullBackupContent).
 
-  Two things must never leave this phone in a backup:
+  These things must never leave this phone in a backup:
 
-    file      nexus/state.json
-      The app's own JSON store, which holds pairing secrets, remembered facts
-      (including anything a person described as a password), history and the
-      device identity. It was already being backed up before the offline
-      pairing work; that exposure ends here.
+    file        . (the whole app-support folder)
+      All app-private support files are excluded: nexus/state.json and the
+      TLS link key, identity.seed, agents.json and the agent run log,
+      agent-revert scripts, downloaded models and any future private file.
+
+    file        nexus (includes nexus/state.json)
+      Kept explicitly for older Android parsers and readers: the app's own
+      JSON store and TLS link key live here too.
+
+    root        app_flutter
+      Flutter's application-documents directory is /data/user/0/<pkg>/app_flutter,
+      which Android puts in the root backup domain, NOT the file domain. This
+      covers attachments, received files, the chat/memory store, nexus.log and
+      any other document the app saves there.
+
+    file        attachments
+    file        nexus.log
+    external    nexus.log
+      Legacy/other locations for attachments and diagnostic logs.
 
     sharedpref  nexus.xml
       flutter_secure_storage's data file for this app's `nexus` namespace.
@@ -20,10 +34,40 @@
       The namespace's wrapped key file (see flutter_secure_storage's
       FlutterSecureStorageConfig.getEffectiveKeyStoragePrefsName).
 
+    sharedpref  FlutterSharedPreferences.xml
+      Flutter settings and legacy chat/state copies.
+
+    sharedpref  nexus_reminders.xml
+    sharedpref  nexus_location_reminders.xml
+    sharedpref  nexus_reminders_shown.xml
+      Native reminder text, place-fence text and notification ids.
+
+    sharedpref  nexus_wake.xml
+      Wake-word settings. A restore must not switch listening on by itself;
+      the owner turns it on again on the restored phone.
+
+    external    .
+      The whole app-specific external folder (diagnostic log and any future file).
+
   data_extraction_rules.xml carries the same excludes for API 31+.
 -->
 <full-backup-content>
+    <exclude domain="file" path="." />
     <exclude domain="file" path="nexus/state.json" />
+    <exclude domain="file" path="nexus" />
+    <exclude domain="root" path="app_flutter" />
+    <exclude domain="file" path="attachments" />
+    <exclude domain="file" path="app_flutter/attachments" />
+    <exclude domain="file" path="nexus.log" />
+    <exclude domain="file" path="app_flutter/nexus.log" />
+    <exclude domain="external" path="nexus.log" />
+    <exclude domain="external" path="." />
     <exclude domain="sharedpref" path="nexus.xml" />
     <exclude domain="sharedpref" path="FlutterSecureKeyStorage:nexus.xml" />
+    <exclude domain="sharedpref" path="FlutterSecureStorageConfiguration:nexus.xml" />
+    <exclude domain="sharedpref" path="FlutterSharedPreferences.xml" />
+    <exclude domain="sharedpref" path="nexus_reminders.xml" />
+    <exclude domain="sharedpref" path="nexus_location_reminders.xml" />
+    <exclude domain="sharedpref" path="nexus_reminders_shown.xml" />
+    <exclude domain="sharedpref" path="nexus_wake.xml" />
 </full-backup-content>

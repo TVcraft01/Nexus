@@ -7,6 +7,8 @@
 // was indistinguishable from one the user typed. Anything Nexus said about
 // its own memory would have been invented.
 //
+import 'text_safety.dart' show redactUrlsInText;
+
 // This file is the owner of provenance. Every remembered thing carries a
 // [MemoryStamp]: where it came from ([MemoryOrigin]), the specific source in
 // the user's terms, when it was learned, and when it was last used.
@@ -68,9 +70,13 @@ extension MemoryOriginWording on MemoryOrigin {
       MemoryOrigin.explicit =>
         where.isEmpty ? 'you told me this' : 'you told me this on $where',
       MemoryOrigin.device =>
-        where.isEmpty ? 'this came from a paired device' : 'this came from $where',
+        where.isEmpty
+            ? 'this came from a paired device'
+            : 'this came from $where',
       MemoryOrigin.system =>
-        where.isEmpty ? 'I created this from your own answer' : 'I created this when $where',
+        where.isEmpty
+            ? 'I created this from your own answer'
+            : 'I created this when $where',
       // Stated as a limit, not as an answer: the entry itself is real, its
       // origin is not known, and saying so is the only honest option.
       MemoryOrigin.legacy =>
@@ -110,12 +116,16 @@ class MemoryStamp {
 
   MemoryStamp({
     required this.origin,
-    required this.source,
+    required String source,
     required this.learnedAt,
     this.lastUsedAt,
-    this.inferredFrom,
-  }) {
-    if (source.trim().isEmpty) {
+    String? inferredFrom,
+  }) : source = redactUrlsInText(source),
+       inferredFrom =
+           inferredFrom == null ? null : redactUrlsInText(inferredFrom) {
+    // Provenance keeps its origin value, but a URL inside the source text
+    // must not reach a card, log or stored file.
+    if (this.source.trim().isEmpty) {
       throw ArgumentError(
         'a remembered thing must name its source; got an empty one',
       );
@@ -126,23 +136,18 @@ class MemoryStamp {
       );
     }
     if (origin == MemoryOrigin.inferred &&
-        (inferredFrom ?? '').trim().isEmpty) {
-      throw ArgumentError(
-        'an inference must name what it was inferred from',
-      );
+        (this.inferredFrom ?? '').trim().isEmpty) {
+      throw ArgumentError('an inference must name what it was inferred from');
     }
   }
 
   /// A stamp for something learned now.
-  factory MemoryStamp.now(
-    MemoryOrigin origin,
-    String source, {
-    DateTime? at,
-  }) => MemoryStamp(
-    origin: origin,
-    source: source,
-    learnedAt: at ?? DateTime.now(),
-  );
+  factory MemoryStamp.now(MemoryOrigin origin, String source, {DateTime? at}) =>
+      MemoryStamp(
+        origin: origin,
+        source: source,
+        learnedAt: at ?? DateTime.now(),
+      );
 
   /// The stamp for an entry stored before origins were recorded. Only
   /// migration may create one, which is what keeps it from becoming a
@@ -242,8 +247,8 @@ class MemoryFact {
   final String text;
   final MemoryStamp stamp;
 
-  MemoryFact(this.text, this.stamp) {
-    if (text.trim().isEmpty) {
+  MemoryFact(String text, this.stamp) : text = redactUrlsInText(text) {
+    if (this.text.trim().isEmpty) {
       throw ArgumentError('a remembered fact must have text');
     }
   }
@@ -273,7 +278,10 @@ class MemoryFact {
     return identical(marked, stamp) ? this : MemoryFact(text, marked);
   }
 
-  Map<String, dynamic> toJson() => {'text': text, 'stamp': stamp.toJson()};
+  Map<String, dynamic> toJson() => {
+    'text': redactUrlsInText(text),
+    'stamp': stamp.toJson(),
+  };
 
   /// Reads one stored fact. The old format was a bare string, and those
   /// entries become [MemoryOrigin.legacy] — the only way a legacy stamp is
@@ -292,11 +300,12 @@ class MemoryFact {
       }
       final stamp = json['stamp'];
       if (stamp is! Map) {
-        throw const FormatException(
-          'a stored fact with no origin is refused',
-        );
+        throw const FormatException('a stored fact with no origin is refused');
       }
-      return MemoryFact(text, MemoryStamp.fromJson(Map<String, dynamic>.from(stamp)));
+      return MemoryFact(
+        redactUrlsInText(text),
+        MemoryStamp.fromJson(Map<String, dynamic>.from(stamp)),
+      );
     }
     throw FormatException('unreadable stored fact: ${raw.runtimeType}');
   }
@@ -419,5 +428,3 @@ class MemoryLedger {
   @override
   String toString() => 'MemoryLedger(${_stamps.length} entries)';
 }
-
-

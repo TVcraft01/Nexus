@@ -125,7 +125,7 @@ class _NexusChatBubbleState extends State<NexusChatBubble> {
               borderRadius: const BorderRadius.all(NexusLayout.bubble),
             ),
             child: Text(
-              widget.text,
+              formatMixedDirection(widget.text),
               style: widget.thinking
                   ? NexusType.bubble(
                       c,
@@ -144,10 +144,13 @@ class _NexusChatBubbleState extends State<NexusChatBubble> {
   Widget _theirs(NexusUiColors c) {
     // Strip control tags again here: a restored or streamed answer can reach
     // the bubble without passing through the splitter on the way to the paint.
-    final String text = stripControlTags(
+    final String cleanText = stripControlTags(
       widget.text,
       streaming: widget.thinking,
     );
+    final String text = formatMixedDirection(cleanText);
+    // Copy and speech get the stored words without the display-only isolates.
+    final String actionText = stripBidiControls(cleanText);
     final String cleanedReasoning = stripControlTags(
       widget.reasoning ?? '',
       streaming: widget.thinking,
@@ -232,7 +235,7 @@ class _NexusChatBubbleState extends State<NexusChatBubble> {
                         ? Padding(
                             padding: const EdgeInsets.only(top: 2),
                             child: _MessageActions(
-                              text: text,
+                              text: actionText,
                               liked: widget.liked,
                               disliked: widget.disliked,
                               onLike: widget.onLike,
@@ -1794,7 +1797,7 @@ class NexusSystemBubble extends StatelessWidget {
               const SizedBox(width: 7),
               Flexible(
                 child: Text(
-                  text,
+                  formatMixedDirection(text),
                   style: NexusType.rowMeta(c)
                       .copyWith(fontSize: 13, color: c.textStrong),
                 ),

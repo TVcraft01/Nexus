@@ -17,6 +17,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus/core/crypto.dart';
 import 'package:nexus/core/identity.dart';
+import 'package:nexus/core/pair_scope.dart';
 import 'package:nexus/core/protocol.dart';
 import 'package:nexus/core/store.dart';
 import 'package:nexus/mesh/iroh_link.dart';
@@ -129,6 +130,13 @@ Future<_Pair> _pair({
     code: session.code,
   );
   expect(result.ok, isTrue, reason: result.error);
+  // Round 59: these tests are about presence and sender checks, not scopes.
+  // Tick memory/routines and chat on both sides so genuine frames are handled
+  // and only the forged conditions under test can refuse them.
+  expect(await a.setDeviceScopes('device-b',
+      {PairScope.memoryRoutines, PairScope.chat}, freshYes: true), isTrue);
+  expect(await b.setDeviceScopes('device-a',
+      {PairScope.memoryRoutines, PairScope.chat}, freshYes: true), isTrue);
   return (a: a, b: b, code: session.code, tmp: tmp);
 }
 
@@ -208,9 +216,11 @@ Map<String, dynamic> _encrypted({
   required String from,
   required String type,
   required Map<String, dynamic> payload,
+  String to = 'device-a',
 }) => {
   'type': type,
   'from': from,
+  'to': to,
   'payload': payload,
   'id': '$type-$from-${DateTime.now().microsecondsSinceEpoch}',
   'ts': DateTime.now().millisecondsSinceEpoch,
@@ -484,9 +494,6 @@ void main() {
     test('a replayed encrypted frame is dropped', () async {
       final h = await _pair(portA: 53455, portB: 53456);
 
-      var adopted = 0;
-      h.a.onProfileReceived = (_, _) => adopted++;
-
       // A frame of the kind only a paired device can send, built with the
       // shared secret — exactly what an attacker replays after capturing it.
       final key = await deriveSessionKey(
@@ -511,16 +518,102 @@ void main() {
 
       await _strangerSends(h.a.port, captured);
       await Future<void>.delayed(const Duration(milliseconds: 300));
-      expect(adopted, 1, reason: 'the frame is genuine and is applied once');
+      expect(
+        h.a.pendingSyncOffers.where((o) => o.kind.name == 'profile'),
+        hasLength(1),
+        reason: 'the frame is genuine and is offered once',
+      );
 
       await _strangerSends(h.a.port, captured);
       await Future<void>.delayed(const Duration(milliseconds: 300));
       expect(
-        adopted,
-        1,
-        reason: 'the same captured bytes must not be applied twice',
+        h.a.pendingSyncOffers.where((o) => o.kind.name == 'profile'),
+        hasLength(1),
+        reason: 'the same captured bytes must not be offered twice',
       );
 
+      await h.a.stop();
+      await h.b.stop();
+    });
+
+    test(
+      'a captured encrypted frame stays dropped after the cache is flooded',
+      () async {
+        final h = await _pair(portA: 53459, portB: 53460);
+        final key = await deriveSessionKey(
+          pairingSecret: h.code,
+          myId: 'device-b',
+          peerId: 'device-a',
+        );
+        Future<Map<String, dynamic>> encFrame(String id) async {
+          final enc = await encryptToB64(
+            encodeJson(
+              NexusMessage(
+                type: NexusMessage.agentProfile,
+                from: 'device-b',
+                to: 'device-a',
+                payload: {'assistantName': 'Sophie $id'},
+                id: id,
+                ts: DateTime.now().millisecondsSinceEpoch,
+              ).toJson(),
+            ),
+            key,
+          );
+          return {'enc': enc};
+        }
+
+        final captured = await encFrame('captured-before-flood');
+        await _strangerSends(h.a.port, captured);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        expect(
+          h.a.pendingSyncOffers.where((o) => o.kind.name == 'profile'),
+          hasLength(1),
+        );
+
+        // More fresh frames than the old 300-entry FIFO held: an evicting cache
+        // would now forget the captured id and accept it a second time.
+        for (int i = 0; i < 310; i++) {
+          await _strangerSends(h.a.port, await encFrame('flood-$i'));
+        }
+        await Future<void>.delayed(const Duration(seconds: 1));
+        final int beforeReplay = h.a.pendingSyncOffers.length;
+        await _strangerSends(h.a.port, captured);
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+        expect(
+          h.a.pendingSyncOffers.length,
+          beforeReplay,
+          reason: 'flooding fresh ids must not evict a captured id',
+        );
+        await h.a.stop();
+        await h.b.stop();
+      },
+    );
+
+    test('an old encrypted frame is dropped', () async {
+      final h = await _pair(portA: 53457, portB: 53458);
+      var adopted = 0;
+      h.a.onProfileReceived = (_, _) => adopted++;
+      final key = await deriveSessionKey(
+        pairingSecret: h.code,
+        myId: 'device-b',
+        peerId: 'device-a',
+      );
+      final enc = await encryptToB64(
+        encodeJson(
+          NexusMessage(
+            type: NexusMessage.agentProfile,
+            from: 'device-b',
+            to: 'device-a',
+            payload: {'assistantName': 'Old Frame'},
+            id: 'old-encrypted',
+            ts: DateTime.now().millisecondsSinceEpoch - 300000,
+          ).toJson(),
+        ),
+        key,
+      );
+      await _strangerSends(h.a.port, {'enc': enc});
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(adopted, 0, reason: 'an old encrypted frame must be dropped');
       await h.a.stop();
       await h.b.stop();
     });
@@ -595,6 +688,15 @@ void main() {
         )).ok,
         isTrue,
       );
+      // Round 59: these tests exercise sender identity, not scopes. Tick the
+      // memory and chat boxes on each pairing so genuine frames are handled.
+      for (final MeshService m in <MeshService>[a, b, c]) {
+        final String peer = m == a ? 'device-b' : 'device-a';
+        expect(await m.setDeviceScopes(peer,
+            {PairScope.memoryRoutines, PairScope.chat}, freshYes: true), isTrue);
+      }
+      expect(await a.setDeviceScopes('device-c',
+          {PairScope.memoryRoutines, PairScope.chat}, freshYes: true), isTrue);
       await _waitFor(() => a.isPaired('device-b') && a.isPaired('device-c'));
       await c.stop();
       await _waitFor(() => !a.isOnline('device-c'));
@@ -715,6 +817,100 @@ void main() {
       await h.b.stop();
     });
 
+    test(
+      'memory, brain and chat sharing need a paired sender and this target',
+      () async {
+        final h = await _pair(portA: 53520, portB: 53521);
+        var chatSyncCalls = 0;
+        h.a.onChatSyncReceived = (_, _) => chatSyncCalls++;
+        final key = await deriveSessionKey(
+          pairingSecret: h.code,
+          myId: 'device-b',
+          peerId: 'device-a',
+        );
+        Future<Map<String, dynamic>> frame(
+          String type,
+          Map<String, dynamic> payload, {
+          String to = 'device-a',
+          String secret = '',
+        }) async {
+          final useKey = secret.isEmpty
+              ? key
+              : await deriveSessionKey(
+                  pairingSecret: secret,
+                  myId: 'device-b',
+                  peerId: 'device-a',
+                );
+          final enc = await encryptToB64(
+            encodeJson(
+              NexusMessage(
+                type: type,
+                from: 'device-b',
+                to: to,
+                payload: payload,
+                id: 'share-${DateTime.now().microsecondsSinceEpoch}',
+                ts: DateTime.now().millisecondsSinceEpoch,
+              ).toJson(),
+            ),
+            useKey,
+          );
+          return {'enc': enc};
+        }
+
+        // Paired key, wrong target: nothing lands.
+        await _strangerSends(
+          h.a.port,
+          await frame(NexusMessage.agentFact, {
+            'text': 'wrong target fact',
+          }, to: 'device-c'),
+        );
+        await _strangerSends(
+          h.a.port,
+          await frame(NexusMessage.chatSync, {
+            'chats': <Object>[],
+          }, to: 'device-c'),
+        );
+        await _strangerSends(
+          h.a.port,
+          await frame(NexusMessage.brainAsk, {
+            'requestId': 'r1',
+            'history': <Object>[],
+          }, to: 'device-c'),
+        );
+        // Unpaired key: nothing lands.
+        await _strangerSends(
+          h.a.port,
+          await frame(NexusMessage.agentFact, {
+            'text': 'unpaired fact',
+          }, secret: 'some-other-secret-0123456789'),
+        );
+        await _strangerSends(
+          h.a.port,
+          await frame(NexusMessage.chatSync, {
+            'chats': <Object>[],
+          }, secret: 'some-other-secret-0123456789'),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 700));
+        expect(h.a.store.agentFacts, isEmpty);
+        expect(chatSyncCalls, 0);
+
+        // Counterweight: the same fact addressed to this device does land.
+        await _strangerSends(
+          h.a.port,
+          await frame(NexusMessage.agentFact, {'text': 'legitimate fact'}),
+        );
+        await _waitFor(() => h.a.pendingSyncOffers.isNotEmpty);
+        expect(h.a.store.agentFacts, isEmpty, reason: 'waits for approval');
+        expect(
+          await h.a.approveSyncOffer(h.a.pendingSyncOffers.first.id),
+          isTrue,
+        );
+        expect(h.a.store.agentFacts, hasLength(1));
+        await h.a.stop();
+        await h.b.stop();
+      },
+    );
+
     test('the peer that owns the connection is still believed', () async {
       // The counterweight: the guard keys on identity, not on "this connection
       // is now suspicious". B's own frames must still land, with B's name on
@@ -742,6 +938,16 @@ void main() {
         ),
       );
       await Future<void>.delayed(const Duration(milliseconds: 700));
+      await _waitFor(() => h.a.pendingSyncOffers.isNotEmpty);
+      expect(
+        h.a.pendingSyncOffers,
+        hasLength(1),
+        reason: 'only the peer that owns the connection is offered',
+      );
+      expect(
+        await h.a.approveSyncOffer(h.a.pendingSyncOffers.first.id),
+        isTrue,
+      );
 
       expect(h.a.store.agentFacts, hasLength(1));
       final landed = h.a.store.agentFacts.single;
@@ -786,46 +992,57 @@ void main() {
       await h.b.stop();
     });
 
-    test('paired peers refresh each other’s direct ticket in presence', () async {
-      final h = await _pair(portA: 53480, portB: 53481);
-      const String ticketA = 'nexus://iroh?t=pc-ticket-aaaaaaaaaaaaaaaa';
-      const String ticketB = 'nexus://iroh?t=phone-ticket-bbbbbbbbbbbbbb';
-      final IrohLink linkA = IrohLink(
-        (List<int> _) async => _TicketEndpoint(ticketA),
-      );
-      final IrohLink linkB = IrohLink(
-        (List<int> _) async => _TicketEndpoint(ticketB),
-      );
-      addTearDown(linkA.dispose);
-      addTearDown(linkB.dispose);
-      await linkA.start(<int>[1]);
-      await linkB.start(<int>[2]);
-      h.a.attachIroh(linkA);
-      h.b.attachIroh(linkB);
-      await h.a.beat();
-      await h.b.beat();
+    test(
+      'paired peers refresh each other’s direct ticket in presence',
+      () async {
+        final h = await _pair(portA: 53480, portB: 53481);
+        const String ticketA = 'nexus://iroh?t=pc-ticket-aaaaaaaaaaaaaaaa';
+        const String ticketB = 'nexus://iroh?t=phone-ticket-bbbbbbbbbbbbbb';
+        final IrohLink linkA = IrohLink(
+          (List<int> _) async => _TicketEndpoint(ticketA),
+        );
+        final IrohLink linkB = IrohLink(
+          (List<int> _) async => _TicketEndpoint(ticketB),
+        );
+        addTearDown(linkA.dispose);
+        addTearDown(linkB.dispose);
+        await linkA.start(<int>[1]);
+        await linkB.start(<int>[2]);
+        h.a.attachIroh(linkA);
+        h.b.attachIroh(linkB);
+        await h.a.beat();
+        await h.b.beat();
 
-      await _waitFor(
-        () =>
-            h.a.pairedDevices.singleWhere((d) => d.id == 'device-b').irohTicket ==
-                ticketB &&
-            h.b.pairedDevices.singleWhere((d) => d.id == 'device-a').irohTicket ==
-                ticketA,
-        timeout: const Duration(seconds: 10),
-      );
-      expect(
-        h.a.store.pairedDevices.singleWhere((d) => d['id'] == 'device-b')['irohTicket'],
-        ticketB,
-        reason: 'the refreshed ticket is saved in the store',
-      );
-      expect(
-        h.b.store.pairedDevices.singleWhere((d) => d['id'] == 'device-a')['irohTicket'],
-        ticketA,
-      );
+        await _waitFor(
+          () =>
+              h.a.pairedDevices
+                      .singleWhere((d) => d.id == 'device-b')
+                      .irohTicket ==
+                  ticketB &&
+              h.b.pairedDevices
+                      .singleWhere((d) => d.id == 'device-a')
+                      .irohTicket ==
+                  ticketA,
+          timeout: const Duration(seconds: 10),
+        );
+        expect(
+          h.a.store.pairedDevices.singleWhere(
+            (d) => d['id'] == 'device-b',
+          )['irohTicket'],
+          ticketB,
+          reason: 'the refreshed ticket is saved in the store',
+        );
+        expect(
+          h.b.store.pairedDevices.singleWhere(
+            (d) => d['id'] == 'device-a',
+          )['irohTicket'],
+          ticketA,
+        );
 
-      await h.a.stop();
-      await h.b.stop();
-    });
+        await h.a.stop();
+        await h.b.stop();
+      },
+    );
 
     test('a legitimate peer still refreshes its own route', () async {
       // A peer that moves: it connects from a new address and announces a new
@@ -848,7 +1065,11 @@ void main() {
         port: 53471,
       );
       await _strangerSends(h.a.port, frame, host: lan);
-      await Future<void>.delayed(const Duration(milliseconds: 300));
+      await _waitFor(
+        () =>
+            h.a.pairedDevices.singleWhere((d) => d.id == 'device-b').address ==
+            lan,
+      );
 
       peer = h.a.pairedDevices.singleWhere((d) => d.id == 'device-b');
       expect(

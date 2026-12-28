@@ -123,8 +123,12 @@ void main() {
     _FakeFallback fallback, {
     VisionFileFetcher? fetch,
   }) => VlmVisionService.test(
-    filesFor: (VisionModelPair pair) =>
-        VisionModelFiles(pair, directory: () async => dir, fetch: fetch),
+    filesFor: (VisionModelPair pair) => VisionModelFiles(
+      pair,
+      directory: () async => dir,
+      fetch: fetch,
+      verifyModelFiles: false,
+    ),
     inference: () => model,
     fallback: () => fallback,
   );
@@ -300,6 +304,7 @@ void main() {
     final VisionModelFiles files = VisionModelFiles(
       kVisionSmall,
       directory: () async => dir,
+      verifyModelFiles: false,
       fetch: (LlmModel model, {void Function(double)? onProgress}) async {
         onProgress?.call(0.5);
         File('${dir.path}/${model.name}.gguf')
@@ -322,6 +327,7 @@ void main() {
     final VisionModelFiles files = VisionModelFiles(
       kVisionSmall,
       directory: () async => dir,
+      verifyModelFiles: false,
       fetch: (LlmModel model, {void Function(double)? onProgress}) async {
         calls++;
         if (calls == 2) return false;

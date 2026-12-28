@@ -164,7 +164,7 @@ class LlamaCppBackend implements TextGenerationBackend {
         maxTokens: maxTokens,
       );
     } on Object catch (e) {
-      debugPrint('AI: on-device generation failed ($e)');
+      debugPrint('AI: on-device generation failed (${e.runtimeType})');
       throw const OnDeviceAiException('The on-device model stopped answering.');
     }
     final String trimmed = answer.trim();
@@ -181,10 +181,7 @@ class LlamaCppBackend implements TextGenerationBackend {
   }
 
   @override
-  Stream<String> generateStream(
-    String prompt, {
-    List<AiTurn>? history,
-  }) async* {
+  Stream<String> generateStream(String prompt, {List<AiTurn>? history}) async* {
     _warmChoice();
     if (!await isModelPresent()) throw const ModelNotFoundException();
     if (_engine == null) await _ensureMemoryForLoad(await _resolvedChoice());
@@ -215,7 +212,7 @@ class LlamaCppBackend implements TextGenerationBackend {
         yield piece;
       }
     } on Object catch (e) {
-      debugPrint('AI: on-device streaming failed ($e)');
+      debugPrint('AI: on-device streaming failed (${e.runtimeType})');
       throw answered
           ? const OnDeviceAiException(kOnDeviceStreamFailureText)
           : const OnDeviceAiException('The on-device model stopped answering.');

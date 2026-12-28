@@ -15,7 +15,8 @@
 // wording for the action, not two that drift apart as either side is edited.
 library;
 
-import 'package:flutter/foundation.dart' show ChangeNotifier, immutable, visibleForTesting;
+import 'package:flutter/foundation.dart'
+    show ChangeNotifier, immutable, visibleForTesting;
 
 /// How many lines survive a session. Fifty is several screens of scrolling and
 /// still small enough to stay in memory; the screen shows the newest ten.
@@ -27,7 +28,11 @@ const int kAuditRecent = 10;
 /// One executed action, stamped when it ran.
 @immutable
 class AuditEntry {
-  const AuditEntry({required this.at, required this.action, required this.label});
+  const AuditEntry({
+    required this.at,
+    required this.action,
+    required this.label,
+  });
 
   final DateTime at;
 
@@ -84,11 +89,7 @@ class ActionAudit extends ChangeNotifier {
   /// [at] is injected for the same reason every clock in this app is: a test
   /// pins "10:42 AM" instead of racing the second hand. The label loses its
   /// trailing full stop because it is a list item, not a sentence.
-  void record({
-    required String action,
-    required String label,
-    DateTime? at,
-  }) {
+  void record({required String action, required String label, DateTime? at}) {
     final String tidy = label.trim().replaceFirst(RegExp(r'[.]+$'), '');
     if (tidy.isEmpty) return;
     _entries.insert(

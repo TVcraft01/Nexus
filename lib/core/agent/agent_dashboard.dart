@@ -117,7 +117,16 @@ class AgentDashboard {
     HttpResponse response,
     String action,
   ) async {
-    final String body = await utf8.decoder.bind(request).join();
+    const int maxActionBody = 4096;
+    final List<int> bytes = <int>[];
+    await for (final List<int> chunk in request) {
+      if (bytes.length + chunk.length > maxActionBody) {
+        await _text(response, HttpStatus.requestEntityTooLarge, 'body too large');
+        return;
+      }
+      bytes.addAll(chunk);
+    }
+    final String body = utf8.decode(bytes, allowMalformed: true);
     final Map<String, String> fields = Uri.splitQueryString(
       body.trim().isEmpty ? '' : body,
     );

@@ -41,7 +41,10 @@ enum IconMode {
 
   /// [token] back to a mode — [fallback] for a value written by another build,
   /// so an unknown string can never wedge the service.
-  static IconMode fromToken(String? token, {IconMode fallback = IconMode.auto}) {
+  static IconMode fromToken(
+    String? token, {
+    IconMode fallback = IconMode.auto,
+  }) {
     for (final mode in values) {
       if (mode.token == token) return mode;
     }
@@ -151,9 +154,10 @@ class ChannelLauncherIconSwitcher implements LauncherIconSwitcher {
   @override
   Future<bool> apply(IconMode mode) async {
     if (!supported) return false;
-    final bool? accepted = await _channel.invokeMethod<bool>('setIcon', <String, Object?>{
-      'mode': mode.token,
-    });
+    final bool? accepted = await _channel.invokeMethod<bool>(
+      'setIcon',
+      <String, Object?>{'mode': mode.token},
+    );
     return accepted ?? false;
   }
 }

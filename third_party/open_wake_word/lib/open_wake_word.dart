@@ -5,6 +5,7 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -71,7 +72,7 @@ class OpenWakeWord {
 
       return result == 0;
     } catch (e) {
-      print('Failed to init OpenWakeWord: $e');
+      debugPrint('Failed to init OpenWakeWord: ${e.runtimeType}');
       return false;
     }
   }
@@ -96,9 +97,66 @@ class OpenWakeWord {
     return _bindings.oww_is_activated();
   }
 
+  /// Set the probability threshold that triggers a detection. Used for the
+  /// threshold learned from the user's voice samples.
+  static void setThreshold(double threshold) {
+    _bindings.oww_set_threshold(threshold);
+  }
+
   /// Free all resources consumed by the engine.
   static void destroy() {
     _bindings.oww_destroy();
+  }
+
+  /// Loads the on-device speaker model used for the voice check. Returns 0 on
+  /// success, a negative error code on failure. The asset is copied to the
+  /// app's documents folder once, like the wake word models.
+  static Future<int> initSpeaker(String modelAssetPath) async {
+    try {
+      final String path = await _extractAsset(modelAssetPath);
+      final ptr = path.toNativeUtf8();
+      final int result = _bindings.oww_spk_init(ptr.cast<Char>());
+      calloc.free(ptr);
+      return result;
+    } catch (e) {
+      debugPrint('Failed to init speaker model: ${e.runtimeType}');
+      return -1;
+    }
+  }
+
+  /// Size of the speaker embedding, or 0 when no speaker model is loaded.
+  static int get speakerDimension => _bindings.oww_spk_dim();
+
+  /// One speaker embedding for mono 16 kHz float32 samples in [-1, 1].
+  /// Returns null when the model is not loaded or the call fails. The vector
+  /// is not normalized.
+  static Float32List? speakerEmbedding(Float32List samples) {
+    final int dim = _bindings.oww_spk_dim();
+    if (dim <= 0 || samples.isEmpty) return null;
+    final ptr = calloc<Float>(samples.length);
+    final out = calloc<Float>(dim);
+    try {
+      ptr.asTypedList(samples.length).setAll(0, samples);
+      final int result = _bindings.oww_spk_embed(
+        ptr,
+        samples.length,
+        out,
+        dim,
+      );
+      if (result != 0) return null;
+      return Float32List.fromList(out.asTypedList(dim));
+    } catch (e) {
+      debugPrint('Speaker embedding failed: ${e.runtimeType}');
+      return null;
+    } finally {
+      calloc.free(ptr);
+      calloc.free(out);
+    }
+  }
+
+  /// Releases the speaker model.
+  static void releaseSpeaker() {
+    _bindings.oww_spk_release();
   }
 
   static Future<String> _extractAsset(String assetPath) async {

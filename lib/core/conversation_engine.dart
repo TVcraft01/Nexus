@@ -145,12 +145,14 @@ class ConversationEngine extends ChangeNotifier {
         // follows should be read out loud.
         _lastAskSpoken = true;
       }
-      _entries.add(ConversationEntry.result(
-        result,
-        teachKey: teachKey,
-        spokenAsk: _lastAskSpoken,
-        pending: pending,
-      ));
+      _entries.add(
+        ConversationEntry.result(
+          result,
+          teachKey: teachKey,
+          spokenAsk: _lastAskSpoken,
+          pending: pending,
+        ),
+      );
     }
     _pendingKey = switch (result.dispatch) {
       final AgentClarification clarification => clarification.key,
@@ -313,7 +315,8 @@ class ConversationEngine extends ChangeNotifier {
         pairedDevices: pairedDevices,
         onRunning: (call) {
           if (_disposed) return;
-          card = _swapCard(
+          card =
+              _swapCard(
                 card,
                 AgentDispatchResult(
                   status: AgentResultStatus.succeeded,
@@ -328,7 +331,7 @@ class ConversationEngine extends ChangeNotifier {
         },
       );
     } on Object catch (e) {
-      debugPrint('NEXUS converse: brain threw ($e)');
+      debugPrint('NEXUS converse: brain threw (${e.runtimeType})');
       reply = null;
     }
     if (_disposed) return;
@@ -344,9 +347,9 @@ class ConversationEngine extends ChangeNotifier {
       final message = reply == null
           ? 'Something went wrong while I was thinking — please try again.'
           : reachable
-              ? 'I couldn\'t come up with an answer — could you rephrase that?'
-              : 'The model isn\'t ready yet — it may still be downloading on '
-                  'first launch. Try again in a bit.';
+          ? 'I couldn\'t come up with an answer — could you rephrase that?'
+          : 'The model isn\'t ready yet — it may still be downloading on '
+                'first launch. Try again in a bit.';
       _swapCard(
         card,
         AgentDispatchResult(

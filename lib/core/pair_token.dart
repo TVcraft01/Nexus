@@ -26,7 +26,10 @@ import 'dart:math';
 import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// Key the token is stored under. Named here because a test reads it back.
+import 'secret_store.dart';
+
+/// Legacy SharedPreferences key. Named here because the migration removes it
+/// and a test reads it back to prove no plain copy remains.
 const String kPairTokenKey = 'pair_transfer_token';
 
 /// 32 random bytes, base64url without padding — 43 characters, which is long
@@ -65,17 +68,69 @@ class PairToken {
   static Future<String> _load() async {
     try {
       final SharedPreferences prefs = await SharedPreferences.getInstance();
-      final String? stored = prefs.getString(kPairTokenKey);
-      if (stored != null && stored.length >= 16) {
-        _memo = stored;
-        return stored;
+      final SecretStore secure = SecureSecrets.store;
+      String? saved;
+      try {
+        saved = await secure.read(SecureSecrets.keyPairToken);
+      } catch (error) {
+        debugPrint(
+          'PAIR TOKEN: secure store unavailable (${error.runtimeType})',
+        );
+      }
+      if (saved != null && saved.length >= 16) {
+        // The secure copy wins; any old plain copy is removed.
+        try {
+          if (prefs.containsKey(kPairTokenKey)) {
+            await prefs.remove(kPairTokenKey);
+          }
+        } catch (_) {}
+        _memo = saved;
+        return saved;
+      }
+      String? legacy;
+      try {
+        legacy = prefs.getString(kPairTokenKey);
+      } catch (_) {}
+      if (legacy != null && legacy.length >= 16) {
+        try {
+          await SecureSecrets.writeVerified(
+            SecureSecrets.keyPairToken,
+            legacy,
+          );
+          try {
+            await prefs.remove(kPairTokenKey);
+          } catch (_) {}
+          _memo = legacy;
+          return legacy;
+        } catch (error) {
+          debugPrint(
+            'PAIR TOKEN: legacy token could not move to secure store '
+            '(${error.runtimeType})',
+          );
+          // Never keep the old plain copy as a fallback. Pairing fails
+          // cleanly with a fresh in-memory token instead.
+          try {
+            await prefs.remove(kPairTokenKey);
+          } catch (_) {}
+        }
       }
       final String fresh = generatePairToken();
-      await prefs.setString(kPairTokenKey, fresh);
+      try {
+        await SecureSecrets.writeVerified(SecureSecrets.keyPairToken, fresh);
+        try {
+          if (prefs.containsKey(kPairTokenKey)) {
+            await prefs.remove(kPairTokenKey);
+          }
+        } catch (_) {}
+      } catch (error) {
+        debugPrint(
+          'PAIR TOKEN: secure store unavailable (${error.runtimeType})',
+        );
+      }
       _memo = fresh;
       return fresh;
     } catch (error) {
-      debugPrint('PAIR TOKEN: no preferences store ($error)');
+      debugPrint('PAIR TOKEN: storage unavailable (${error.runtimeType})');
       final String fresh = _memo ??= generatePairToken();
       return fresh;
     } finally {

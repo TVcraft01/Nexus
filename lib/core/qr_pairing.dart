@@ -48,11 +48,13 @@ class QrPairingToken {
   static final _rng = Random.secure();
   static const _pidAlphabet =
       'ABCDEFGHJKLMNPQRSTUVWXYZ23456789abcdefghjkmnpqrstuvwxyz';
-  static const _nonceAlphabet =
-      'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  static const _nonceAlphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
   static String _random(int len, String alphabet) => String.fromCharCodes(
-    List.generate(len, (_) => alphabet.codeUnitAt(_rng.nextInt(alphabet.length))),
+    List.generate(
+      len,
+      (_) => alphabet.codeUnitAt(_rng.nextInt(alphabet.length)),
+    ),
   );
 
   /// 32 random bytes as base64url (ephemeral per-QR key material, NOT a
@@ -72,7 +74,9 @@ class QrPairingToken {
       final b1 = i < bytes.length ? bytes[i++] : -1;
       final b2 = i < bytes.length ? bytes[i++] : -1;
       out.writeCharCode(chars.codeUnitAt(b0 >> 2));
-      out.writeCharCode(chars.codeUnitAt(((b0 & 3) << 4) | (b1 >= 0 ? b1 >> 4 : 0)));
+      out.writeCharCode(
+        chars.codeUnitAt(((b0 & 3) << 4) | (b1 >= 0 ? b1 >> 4 : 0)),
+      );
       if (b1 >= 0) {
         out.writeCharCode(
           chars.codeUnitAt(((b1 & 15) << 2) | (b2 >= 0 ? b2 >> 6 : 0)),
@@ -234,8 +238,7 @@ class QrPairingToken {
     );
   }
 
-  bool get expired =>
-      DateTime.now().millisecondsSinceEpoch >= expiryMs;
+  bool get expired => DateTime.now().millisecondsSinceEpoch >= expiryMs;
 }
 
 /// An inbound QR pairing request waiting for the shower's explicit accept.
@@ -258,8 +261,7 @@ class QrInboundRequest {
     required this.port,
   });
 
-  bool get expired =>
-      DateTime.now().millisecondsSinceEpoch >= expiryMs;
+  bool get expired => DateTime.now().millisecondsSinceEpoch >= expiryMs;
 }
 
 /// Pairing state machine for the QR flow:

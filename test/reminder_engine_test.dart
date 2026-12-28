@@ -88,11 +88,13 @@ void main() {
     expect(e.reminders, isEmpty);
     expect(persists, 0);
 
-    final line = jsonEncode(Reminder(
-      id: 'r-peer',
-      text: 'call mom',
-      dueAt: t0.add(const Duration(hours: 1)),
-    ).toJson());
+    final line = jsonEncode(
+      Reminder(
+        id: 'r-peer',
+        text: 'call mom',
+        dueAt: t0.add(const Duration(hours: 1)),
+      ).toJson(),
+    );
     e.adopt(line);
     expect(e.reminders, hasLength(1));
     expect(persists, 1, reason: 'adopted reminders persist locally too');
@@ -111,21 +113,28 @@ void main() {
     final fired = <Reminder>[];
     e.onFired = fired.add;
 
-    e.adopt(jsonEncode(Reminder(
-      id: 'r-1',
-      text: 'first',
-      dueAt: t0.subtract(const Duration(minutes: 2)),
-    ).toJson()));
-    e.adopt(jsonEncode(Reminder(
-      id: 'r-2',
-      text: 'second',
-      dueAt: t0.subtract(const Duration(minutes: 1)),
-    ).toJson()));
-    // Both adopted and already due — the adopt's own check fired them.
+    e.register('first', t0.subtract(const Duration(minutes: 2)));
+    e.register('second', t0.subtract(const Duration(minutes: 1)));
+    // Both local and already due — the register check fired them.
     expect(fired.map((r) => r.text), ['first', 'second']);
     expect(e.fired?.text, 'second', reason: 'the latest fire is the banner');
     expect(e.reminders, hasLength(2));
     expect(e.reminders.every((r) => r.fired), isTrue);
+    // A past-due reminder adopted from another device must not fire on arrival.
+    final e2 = engine();
+    final fired2 = <Reminder>[];
+    e2.onFired = fired2.add;
+    e2.adopt(
+      jsonEncode(
+        Reminder(
+          id: 'r-past',
+          text: 'old',
+          dueAt: t0.subtract(const Duration(minutes: 1)),
+        ).toJson(),
+      ),
+    );
+    expect(e2.reminders, isEmpty);
+    expect(fired2, isEmpty);
   });
 
   test('acknowledge guards: clearing nothing is a no-op, clearing the '
@@ -153,11 +162,13 @@ void main() {
     var persists = 0;
     e.onPersist = (_) => persists++;
 
-    final line = jsonEncode(Reminder(
-      id: 'r-old',
-      text: 'water plants',
-      dueAt: t0.add(const Duration(hours: 3)),
-    ).toJson());
+    final line = jsonEncode(
+      Reminder(
+        id: 'r-old',
+        text: 'water plants',
+        dueAt: t0.add(const Duration(hours: 3)),
+      ).toJson(),
+    );
     e.seed([line, line, 'garbage']);
     expect(e.reminders, hasLength(1));
     expect(persists, 0, reason: 'the store already holds these — no write');
@@ -174,11 +185,15 @@ void main() {
     final e = ReminderEngine();
     e.onPersist = (_) {};
     // A pending reminder so each tick does real work.
-    e.adopt(jsonEncode(Reminder(
-      id: 'r',
-      text: 'tick',
-      dueAt: t0.add(const Duration(hours: 1)),
-    ).toJson()));
+    e.adopt(
+      jsonEncode(
+        Reminder(
+          id: 'r',
+          text: 'tick',
+          dueAt: t0.add(const Duration(hours: 1)),
+        ).toJson(),
+      ),
+    );
 
     e.start();
     await tester.pump(const Duration(seconds: 30));

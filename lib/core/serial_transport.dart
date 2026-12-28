@@ -2,8 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/services.dart'
-    show EventChannel, MethodChannel;
+import 'package:flutter/services.dart' show EventChannel, MethodChannel;
 
 /// A physical serial port a microcontroller could be plugged into.
 class SerialPortInfo {
@@ -160,13 +159,16 @@ class AndroidUsbSerialTransport implements SerialTransport {
   @override
   Future<List<SerialPortInfo>> listPorts() async {
     try {
-      final raw = await _channel.invokeMethod<List<dynamic>>('list') ?? const [];
+      final raw =
+          await _channel.invokeMethod<List<dynamic>>('list') ?? const [];
       return raw
           .whereType<Map<dynamic, dynamic>>()
-          .map((m) => SerialPortInfo(
-                port: m['deviceId'].toString(),
-                label: (m['name'] as String?) ?? 'USB device',
-              ))
+          .map(
+            (m) => SerialPortInfo(
+              port: m['deviceId'].toString(),
+              label: (m['name'] as String?) ?? 'USB device',
+            ),
+          )
           .toList();
     } catch (_) {
       return const [];
@@ -234,7 +236,9 @@ class _AndroidPort implements SerialPort {
     _closed = true;
     await _bytes.close();
     try {
-      await AndroidUsbSerialTransport._channel.invokeMethod('close', {'deviceId': deviceId});
+      await AndroidUsbSerialTransport._channel.invokeMethod('close', {
+        'deviceId': deviceId,
+      });
     } catch (_) {}
     _transport._close(deviceId);
   }

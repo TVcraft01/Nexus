@@ -95,7 +95,7 @@ void main() {
     IncomingAgentAction? request,
     IncomingPermissionRequest? permissionRequest,
     Future<void> Function(bool allow)? onPermissionAnswered,
-    Future<void> Function(bool approve)? onAnswered,
+    Future<void> Function(IncomingAgentAction action, bool approve)? onAnswered,
   }) async {
     await tester.pumpWidget(
       MaterialApp(
@@ -309,7 +309,7 @@ void main() {
           trusted: true,
           permissionGranted: false,
         ),
-        onAnswered: (bool approve) async => answers.add(approve),
+        onAnswered: (IncomingAgentAction action, bool approve) async => answers.add(approve),
       );
 
       expect(

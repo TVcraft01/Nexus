@@ -31,7 +31,9 @@ import 'package:flutter/foundation.dart'
 
 import '../mesh/mesh_service.dart' as mesh_service;
 import 'ai_status.dart' show AiSource, AiStatus;
+import 'chat_limits.dart';
 import 'brain.dart' show BrainReply, ChatTurn;
+import 'chat_diagnostics.dart' show ChatFailureKind, ChatRoute;
 import 'device_permissions.dart' show kNexusNotAllowedYet;
 import 'model_capabilities.dart';
 import 'ollama_service.dart';
@@ -99,7 +101,95 @@ List<AiTurn> trimAiHistory(List<AiTurn> turns, {int limit = kAiHistoryLimit}) {
   while (start < recent.length && !recent[start].fromUser) {
     start++;
   }
-  return start == 0 ? recent : recent.sublist(start);
+  final List<AiTurn> window = start == 0 ? recent : recent.sublist(start);
+  // Count is not enough: a single huge turn or ten long ones still overflow the
+  // model's 2K context. Bound both characters per turn and the total.
+  final List<({bool fromUser, String text})> bounded = boundHistoryText(<({bool fromUser, String text})>[
+    for (final AiTurn turn in window)
+      (fromUser: turn.fromUser, text: turn.text),
+  ]);
+  return <AiTurn>[
+    for (final ({bool fromUser, String text}) turn in bounded)
+      AiTurn(fromUser: turn.fromUser, text: turn.text),
+  ];
+}
+
+/// The route a phone on-device model takes, with its small-model note.
+ChatRoute phoneChatRoute({String? extra}) {
+  final String id = ModelChoice.instance.choice.id;
+  final String note = <String>[
+    'local-small:$id',
+    if (extra != null && extra.trim().isNotEmpty) extra.trim(),
+  ].join(' ');
+  return ChatRoute(endpoint: 'phone', model: id, note: note);
+}
+
+/// A route for [service], or the phone's small model when a test fake stands in.
+ChatRoute chatRouteForService(LocalAiService service, {String? extra}) {
+  if (service is OnDeviceAiService) return phoneChatRoute(extra: extra);
+  if (service is OllamaService) {
+    return ChatRoute(
+      endpoint: 'pc',
+      model: service.model,
+      note: extra == null || extra.trim().isEmpty ? null : extra.trim(),
+    );
+  }
+  return ChatRoute(
+    endpoint: 'phone',
+    model: ModelChoice.instance.choice.id,
+    note: <String>[
+      'local-small:${ModelChoice.instance.choice.id}',
+      if (extra != null && extra.trim().isNotEmpty) extra.trim(),
+    ].join(' '),
+  );
+}
+
+/// A failure as the chat log names it: the kind plus a short reason.
+@immutable
+class ChatFailureInfo {
+  const ChatFailureInfo(this.kind, this.detail);
+
+  final ChatFailureKind kind;
+  final String detail;
+}
+
+/// Classifies [error] without changing the sentence the user sees.
+ChatFailureInfo classifyChatFailure(Object error) {
+  if (error is OllamaException) {
+    if (error.detail != null) {
+      return ChatFailureInfo(
+        error.kind ?? ChatFailureKind.no_endpoint,
+        error.detail!,
+      );
+    }
+    return ChatFailureInfo(
+      error.kind ?? ChatFailureKind.no_endpoint,
+      error.kind == null ? 'model endpoint unreachable' : error.message,
+    );
+  }
+  if (error is ModelNotFoundException) {
+    return const ChatFailureInfo(
+      ChatFailureKind.no_endpoint,
+      'no on-device model file',
+    );
+  }
+  if (error is InsufficientMemoryException) {
+    return ChatFailureInfo(ChatFailureKind.model, error.message);
+  }
+  if (error is OnDeviceAiException) {
+    final String lower = error.message.toLowerCase();
+    if (lower.contains('did not answer')) {
+      return ChatFailureInfo(ChatFailureKind.empty_reply, error.message);
+    }
+    return ChatFailureInfo(ChatFailureKind.model, error.message);
+  }
+  if (error is TimeoutException) {
+    return const ChatFailureInfo(ChatFailureKind.timeout, 'request timed out');
+  }
+  return ChatFailureInfo(
+    ChatFailureKind.model,
+    'unexpected ${error.runtimeType}',
+  );
 }
 
 /// What the shell needs from a brain.
@@ -178,8 +268,14 @@ abstract class LocalAiService {
   /// Empty memory and an empty custom field answer [system] unchanged, so a
   /// build with neither sends exactly the prompt it always did.
   static String systemWithMemory(String system) {
-    final String memory = memoryContext?.call().trim() ?? '';
-    final String custom = customInstructions?.call().trim() ?? '';
+    final String memory = clipForModel(
+      memoryContext?.call().trim() ?? '',
+      kMaxSystemMemoryChars,
+    );
+    final String custom = clipForModel(
+      customInstructions?.call().trim() ?? '',
+      kMaxHistoryTurnChars,
+    );
     final StringBuffer out = StringBuffer(system);
     if (memory.isNotEmpty) {
       out
@@ -195,7 +291,7 @@ abstract class LocalAiService {
         )
         ..write(custom);
     }
-    return out.toString();
+    return clipForModel(out.toString(), kMaxSystemPromptChars);
   }
 
   /// Answers [prompt], or throws.
@@ -250,6 +346,7 @@ abstract class SourceAwareAiService {
     String prompt, {
     List<AiTurn> history = const <AiTurn>[],
     void Function(String? source)? onSource,
+    void Function(ChatRoute route)? onRoute,
   });
 }
 
@@ -267,7 +364,11 @@ abstract class SourceAwareAiService {
 /// [kNexusOllamaUnreachableText] — the one sentence the shell already knows how
 /// to show as a red notice.
 class FallbackAiService
-    implements LocalAiService, TextGenerationBackend, LocalModelPresence {
+    implements
+        LocalAiService,
+        TextGenerationBackend,
+        SourceAwareAiService,
+        LocalModelPresence {
   const FallbackAiService({required this.onDevice, required this.pc});
 
   @override
@@ -292,15 +393,15 @@ class FallbackAiService
       // is not worth showing to a user who asked a question.
       debugPrint('AI: on-device answered with nothing; trying the PC');
     } on ModelNotFoundException catch (error) {
-      debugPrint('AI: ${error.message} Trying the PC.');
+      debugPrint('AI: on-device model missing (${error.runtimeType}); trying the PC');
     } on InsufficientMemoryException catch (error) {
       // Not a brain that failed: a model that does not fit. Asking the PC would
       // hide the one fact the user can act on — the model they picked is too big
       // for this phone — and the shell switches down to the smaller one.
-      debugPrint('AI: ${error.message} Not asking the PC.');
+      debugPrint('AI: not enough memory (${error.runtimeType}); not asking the PC');
       rethrow;
     } on Object catch (error) {
-      debugPrint('AI: on-device failed ($error); trying the PC');
+      debugPrint('AI: on-device failed (${error.runtimeType}); trying the PC');
     }
 
     try {
@@ -310,7 +411,7 @@ class FallbackAiService
     } on Object catch (error) {
       // A PC seam that throws something other than its own exception is still
       // "the PC did not answer", which is the sentence the user can act on.
-      debugPrint('AI: PC failed ($error)');
+      debugPrint('AI: PC failed (${error.runtimeType})');
       throw const OllamaException(kNexusOllamaUnreachableText);
     }
   }
@@ -328,8 +429,17 @@ class FallbackAiService
   Stream<String> generateResponseStream(
     String prompt, {
     List<AiTurn> history = const <AiTurn>[],
+  }) => generateResponseStreamWithSource(prompt, history: history);
+
+  @override
+  Stream<String> generateResponseStreamWithSource(
+    String prompt, {
+    List<AiTurn> history = const <AiTurn>[],
+    void Function(String? source)? onSource,
+    void Function(ChatRoute route)? onRoute,
   }) async* {
     bool answered = false;
+    onRoute?.call(chatRouteForService(onDevice));
     try {
       await for (final String piece in onDevice.generateResponseStream(
         prompt,
@@ -345,16 +455,17 @@ class FallbackAiService
       debugPrint('AI: on-device answered with nothing; trying the PC');
     } on InsufficientMemoryException catch (error) {
       // See [generateResponse]: too big is the user's decision to make.
-      debugPrint('AI: ${error.message} Not asking the PC.');
+      debugPrint('AI: not enough memory (${error.runtimeType}); not asking the PC');
       rethrow;
     } on OnDeviceAiException catch (error) {
       if (answered) rethrow;
-      debugPrint('AI: ${error.message} Trying the PC.');
+      debugPrint('AI: on-device failed (${error.runtimeType}); trying the PC');
     } on Object catch (error) {
       if (answered) rethrow;
-      debugPrint('AI: on-device failed ($error); trying the PC');
+      debugPrint('AI: on-device failed (${error.runtimeType}); trying the PC');
     }
 
+    onRoute?.call(chatRouteForService(pc, extra: 'fallback=pc'));
     try {
       await for (final String piece in pc.generateResponseStream(
         prompt,
@@ -365,8 +476,12 @@ class FallbackAiService
     } on OllamaException {
       rethrow;
     } on Object catch (error) {
-      debugPrint('AI: PC failed ($error)');
-      throw const OllamaException(kNexusOllamaUnreachableText);
+      debugPrint('AI: PC failed (${error.runtimeType})');
+      throw const OllamaException(
+        kNexusOllamaUnreachableText,
+        kind: ChatFailureKind.no_endpoint,
+        detail: 'paired PC did not answer',
+      );
     }
   }
 }
@@ -763,7 +878,11 @@ class HiveRouter
       }
       final String answer = buffer.toString();
       if (answer.trim().isEmpty) {
-        throw const OllamaException(kNexusOllamaUnreachableText);
+        throw const OllamaException(
+          kNexusOllamaUnreachableText,
+          kind: ChatFailureKind.empty_reply,
+          detail: 'empty answer',
+        );
       }
       return answer;
     }
@@ -774,11 +893,36 @@ class HiveRouter
         if (answer.trim().isNotEmpty) return answer;
         debugPrint('AI: PC answered with nothing; using the device');
       } on Object catch (error) {
-        debugPrint('AI: PC failed ($error); switching to the device');
+        debugPrint(
+          'AI: PC failed (${error.runtimeType}); switching to the device',
+        );
         _lostPc();
       }
     }
     return onDevice.generateResponse(prompt);
+  }
+
+  /// The route the next request is likely to take, without generating. Used
+  /// only for the request log line; the reply line uses the real route.
+  Future<ChatRoute> describeRoute() async {
+    if (await _hasLocalModel(onDevice)) return phoneChatRoute();
+    if (mesh != null) {
+      final List<String> peers = _meshBrainPeers();
+      if (peers.isNotEmpty) {
+        final String model = pc is OllamaService
+            ? (pc as OllamaService).model
+            : 'llama3.2';
+        return ChatRoute(
+          endpoint: 'pc',
+          model: model,
+          note: 'peer=mesh',
+        );
+      }
+      return const ChatRoute(endpoint: 'local', model: 'local');
+    }
+    final LocalAiService? target = await _pcForThisAnswer();
+    if (target != null) return chatRouteForService(target);
+    return const ChatRoute(endpoint: 'local', model: 'local');
   }
 
   /// The PC's answer, whole, then the device's if the PC did not finish.
@@ -799,6 +943,7 @@ class HiveRouter
     String prompt, {
     List<AiTurn> history = const <AiTurn>[],
     void Function(String? source)? onSource,
+    void Function(ChatRoute route)? onRoute,
   }) async* {
     final mesh_service.MeshService? m = mesh;
     if (m != null) {
@@ -806,6 +951,7 @@ class HiveRouter
       // when this phone has no model at all: the paired PC is not allowed to
       // delay or replace an answer the phone can already give locally.
       _setOnline(false);
+      onRoute?.call(chatRouteForService(onDevice));
       try {
         await for (final String piece in onDevice.generateResponseStream(
           prompt,
@@ -827,6 +973,15 @@ class HiveRouter
       for (final String peerId in peers) {
         sawPeer = true;
         final String name = _meshPeerName(peerId);
+        onRoute?.call(
+          ChatRoute(
+            endpoint: 'pc',
+            model: pc is OllamaService
+                ? (pc as OllamaService).model
+                : 'llama3.2',
+            note: 'peer=mesh',
+          ),
+        );
         final Stopwatch askClock = Stopwatch()..start();
         debugPrint('AI: mesh ask -> $peerId (${prompt.length} chars)');
         final BrainReply? reply = await m.requestBrainAnswer(
@@ -837,9 +992,7 @@ class HiveRouter
           // sentence the user just typed. Qwen3 gets `/no_think` in the user
           // turn, its own soft switch to skip hidden reasoning; other models
           // simply ignore the suffix.
-          history: <ChatTurn>[
-            (role: 'user', content: '$prompt\n\n/no_think'),
-          ],
+          history: <ChatTurn>[(role: 'user', content: '$prompt\n\n/no_think')],
           timeout: meshTimeout,
         );
         debugPrint(
@@ -860,13 +1013,18 @@ class HiveRouter
       // No paired brain answered and this phone has no model: one plain line.
       _setOnline(false);
       throw OllamaException(
-        sawPeer
-            ? kNexusPairedDeviceNoAnswerText
-            : kNexusNoPairedDeviceText,
+        sawPeer ? kNexusPairedDeviceNoAnswerText : kNexusNoPairedDeviceText,
+        kind: ChatFailureKind.no_endpoint,
+        detail: sawPeer
+            ? 'paired device did not answer'
+            : 'no paired model endpoint',
       );
     }
     final LocalAiService? target = await _pcForThisAnswer();
+    bool triedPc = false;
     if (target != null) {
+      triedPc = true;
+      onRoute?.call(chatRouteForService(target));
       try {
         final StringBuffer buffer = StringBuffer();
         await target
@@ -879,10 +1037,15 @@ class HiveRouter
         }
         debugPrint('AI: PC answered with nothing; using the device');
       } on Object catch (error) {
-        debugPrint('AI: PC failed ($error); switching to the device');
+        debugPrint(
+          'AI: PC failed (${error.runtimeType}); switching to the device',
+        );
         _lostPc();
       }
     }
+    onRoute?.call(
+      chatRouteForService(onDevice, extra: triedPc ? 'fallback=phone' : null),
+    );
     yield* onDevice.generateResponseStream(prompt, history: history);
   }
 

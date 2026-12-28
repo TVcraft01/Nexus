@@ -24,7 +24,11 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart'
     show debugPrint, immutable, visibleForTesting;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:image_picker/image_picker.dart';
+import 'package:image_picker_android/image_picker_android.dart';
+import 'package:image_picker_platform_interface/image_picker_platform_interface.dart';
 
 /// One thing the user picked: where it is, and what it is called.
 @immutable
@@ -90,14 +94,37 @@ class DeviceAttachmentPickers implements AttachmentPickers {
       if (picked == null) return null;
       return PickedAttachment(path: picked.path, name: picked.name);
     } catch (error) {
-      debugPrint('ATTACH: the camera could not be opened ($error)');
+      debugPrint('ATTACH: the camera could not be opened (${error.runtimeType})');
       return null;
+    }
+  }
+
+  /// Makes Android open the system Photo Picker on its Photos/Recent view
+  /// instead of the legacy document picker's Collections tab.
+  @visibleForTesting
+  static void preferPhotosViewFor(ImagePickerAndroid picker) {
+    picker.useAndroidPhotoPicker = true;
+  }
+
+  /// Sets the real registered picker when it supports the Photo Picker flag.
+  static void preferPhotosView() {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    final ImagePickerPlatform platform = ImagePickerPlatform.instance;
+    if (platform is ImagePickerAndroid) {
+      preferPhotosViewFor(platform);
+    } else {
+      // The plugin registers on launch; if it has not yet, swap in the Android
+      // implementation configured for the system Photos view.
+      final ImagePickerAndroid android = ImagePickerAndroid();
+      preferPhotosViewFor(android);
+      ImagePickerPlatform.instance = android;
     }
   }
 
   @override
   Future<PickedAttachment?> pickImage() async {
     try {
+      preferPhotosView();
       final XFile? picked = await ImagePicker().pickImage(
         source: ImageSource.gallery,
         // A phone photo is several megabytes and the bubble is 150px tall;
@@ -113,7 +140,7 @@ class DeviceAttachmentPickers implements AttachmentPickers {
     } catch (error) {
       // A missing plugin, a picker that refused to open: the caller shows the
       // short sentence, and the log says which one it was.
-      debugPrint('ATTACH: the gallery could not be opened ($error)');
+      debugPrint('ATTACH: the gallery could not be opened (${error.runtimeType})');
       return null;
     }
   }
@@ -130,7 +157,7 @@ class DeviceAttachmentPickers implements AttachmentPickers {
       }
       return PickedAttachment(path: path, name: picked.name);
     } catch (error) {
-      debugPrint('ATTACH: the file browser could not be opened ($error)');
+      debugPrint('ATTACH: the file browser could not be opened (${error.runtimeType})');
       return null;
     }
   }

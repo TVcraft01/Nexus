@@ -127,6 +127,37 @@ Future<String> deriveControlKeyString({
   ),
 ).replaceAll('=', '');
 
+/// The per-pair key that signs a file link upload. Domain-separated from the
+/// channel, split and control keys so a file signature can never be replayed
+/// as a control request, and a control signature can never authorise a file.
+Future<Uint8List> deriveFileKey({
+  required String pairingSecret,
+  required String myId,
+  required String peerId,
+}) async {
+  final ids = [myId, peerId]..sort();
+  final hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
+  final key = await hkdf.deriveKey(
+    secretKey: SecretKey(_bytes(pairingSecret)),
+    nonce: _bytes(ids.join('|')),
+    info: _bytes('nexus/file/v1'),
+  );
+  return Uint8List.fromList(await key.extractBytes());
+}
+
+/// [deriveFileKey] as the string the HMAC signer takes.
+Future<String> deriveFileKeyString({
+  required String pairingSecret,
+  required String myId,
+  required String peerId,
+}) async => base64UrlEncode(
+  await deriveFileKey(
+    pairingSecret: pairingSecret,
+    myId: myId,
+    peerId: peerId,
+  ),
+).replaceAll('=', '');
+
 /// Proof that a presence frame really came from the device that holds the
 /// session key.
 ///
@@ -170,7 +201,11 @@ bool constantTimeEquals(String a, String b) {
 /// base64(iv || ciphertext || mac) — one self-contained blob.
 Future<String> encryptToB64(List<int> plaintext, List<int> key) async {
   final nonce = _randomBytes(12);
-  final box = await _aesGcm.encrypt(plaintext, secretKey: SecretKey(key), nonce: nonce);
+  final box = await _aesGcm.encrypt(
+    plaintext,
+    secretKey: SecretKey(key),
+    nonce: nonce,
+  );
   final out = BytesBuilder()
     ..add(nonce)
     ..add(box.cipherText)

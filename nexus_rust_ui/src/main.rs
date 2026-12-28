@@ -10,23 +10,42 @@
 
 mod agent_runner;
 mod app;
+mod backup;
 mod command_router;
+mod typed_command;
 mod desktop;
 mod desktop_action;
 mod dot_halo;
+mod ducking;
 mod file_service;
+mod i18n;
+mod key_activity;
 mod icons;
+mod language;
+mod link_tls;
 mod mesh;
 mod nexus;
+mod pc_voice;
+mod proactive;
+mod recognizer;
+mod routines;
+mod scope;
 mod screens;
 mod server_agent;
+mod speech;
 mod splitlab;
 mod theme;
 mod updater;
+mod wav_input;
 
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--pc-voice-headless") {
+        pc_voice::run_headless(&args);
+        return Ok(());
+    }
     let bench = std::env::args().any(|arg| arg == "--bench");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

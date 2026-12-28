@@ -39,6 +39,8 @@ class PairedDevice {
     this.platform = '',
     this.ollama = false,
     this.irohTicket = '',
+    this.linkCertFingerprint = '',
+    this.updatePublicKey = '',
   });
 
   /// The mesh id from the pairing code — the key the list is unique on, so the
@@ -114,6 +116,14 @@ class PairedDevice {
   /// older build has no field, and false simply means "not learned".
   final bool ollama;
 
+  /// SHA-256 fingerprint (lowercase hex) of the PC's TLS certificate, pinned
+  /// when this device paired. Empty means no pinned link: TLS will refuse.
+  final String linkCertFingerprint;
+
+  /// Base64 Ed25519 public key (32 raw bytes) that signs PC update manifests,
+  /// pinned when this device paired. Empty means update manifests are refused.
+  final String updatePublicKey;
+
   PairedDevice copyWith({
     String? name,
     bool? online,
@@ -126,6 +136,8 @@ class PairedDevice {
     String? platform,
     bool? ollama,
     String? irohTicket,
+    String? linkCertFingerprint,
+    String? updatePublicKey,
   }) => PairedDevice(
     id: id,
     name: name ?? this.name,
@@ -140,6 +152,8 @@ class PairedDevice {
     platform: platform ?? this.platform,
     ollama: ollama ?? this.ollama,
     irohTicket: irohTicket ?? this.irohTicket,
+    linkCertFingerprint: linkCertFingerprint ?? this.linkCertFingerprint,
+    updatePublicKey: updatePublicKey ?? this.updatePublicKey,
   );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -156,6 +170,8 @@ class PairedDevice {
     if (platform.isNotEmpty) 'platform': platform,
     if (ollama) 'ollama': true,
     if (irohTicket.isNotEmpty) 'iroh': irohTicket,
+    if (linkCertFingerprint.isNotEmpty) 'link_cert': linkCertFingerprint,
+    if (updatePublicKey.isNotEmpty) 'update_public_key': updatePublicKey,
   };
 
   /// Reads one address list back, dropping anything that is not a string.
@@ -195,6 +211,12 @@ class PairedDevice {
       platform: raw['platform'] is String ? raw['platform'] as String : '',
       ollama: raw['ollama'] == true,
       irohTicket: raw['iroh'] is String ? raw['iroh'] as String : '',
+      linkCertFingerprint: raw['link_cert'] is String
+          ? raw['link_cert'] as String
+          : '',
+      updatePublicKey: raw['update_public_key'] is String
+          ? raw['update_public_key'] as String
+          : '',
     );
   }
 
@@ -261,7 +283,7 @@ class SharedPrefsPairedDevicesStore implements PairedDevicesStore {
     } catch (error) {
       // No plugin (a desktop run, a widget test): the list lives for the
       // session, and nothing about the screen breaks.
-      debugPrint('PAIR: no preferences store ($error)');
+      debugPrint('PAIR: no preferences store (${error.runtimeType})');
       return null;
     }
   }
@@ -474,7 +496,7 @@ class PairedDevices extends ChangeNotifier {
   void _persist() {
     final List<PairedDevice> snapshot = List<PairedDevice>.of(_devices);
     _store.write(snapshot).catchError((Object error) {
-      debugPrint('PAIR: could not store the paired list ($error)');
+      debugPrint('PAIR: could not store the paired list (${error.runtimeType})');
     });
   }
 }

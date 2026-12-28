@@ -2,22 +2,45 @@
 ///
 /// `flutter run`, `flutter run -d <device>` and `flutter build apk --release`
 /// all start the app the way `flutter run -t lib/main_ui.dart` does, because
-/// they all run this file, and this file does nothing but hand off to the
-/// shell's own `main`.
-///
-/// It hands off rather than pulling the shell's widget in and calling `runApp`
-/// itself so that there is exactly one definition of "start the shell": two
-/// entry points that render the same widget tree but configure it separately
-/// would drift, and the `-t` shortcut would quietly stop being the truth about
-/// the real app.
-///
-/// The previous entry point — store, identity, mesh, gateway, provisioning
-/// intents, the desktop tray, the on-device model and the launcher-icon settle
-/// that all of it owns — is intact in `main_old.dart`. Nothing here starts it:
-/// the shell is the front end, and wiring it back to those services is the next
-/// step rather than something this file should decide by accident.
+/// they all run this file, and this file only guards the shell and hands off.
 library;
 
+import 'dart:async';
+import 'dart:ui' show PlatformDispatcher;
+
+import 'package:flutter/foundation.dart'
+    show FlutterError, FlutterErrorDetails, debugPrint;
+
+import 'core/log_service.dart';
+import 'core/nexus_log.dart';
 import 'main_ui.dart' as shell;
 
-void main() => shell.main();
+void main() {
+  // Install the debugPrint wrapper before the first frame so an early fault
+  // cannot reach the platform log or the ring before redaction is active.
+  LogService.install();
+  // Framework and root-zone errors can arrive outside the guarded zone (for
+  // example from a platform callback or early startup). Report only the type:
+  // messages and stacks can carry private text or a file path.
+  FlutterError.onError = (FlutterErrorDetails details) {
+    debugPrint('NEXUS error: ${details.exception.runtimeType}');
+  };
+  PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
+    debugPrint('NEXUS error: ${error.runtimeType}');
+    return true;
+  };
+  runZonedGuarded(
+    () => shell.main(),
+    (Object error, StackTrace stackTrace) {
+      // Never print the message or stack: both can carry private text or a
+      // file path. The type is enough to line up with a crash report.
+      debugPrint('NEXUS error: ${error.runtimeType}');
+    },
+    zoneSpecification: ZoneSpecification(
+      print: (Zone self, ZoneDelegate parent, Zone zone, String line) {
+        LogService.instance.log(line);
+        parent.print(zone, NexusLog.sanitizeForDisplay(line));
+      },
+    ),
+  );
+}

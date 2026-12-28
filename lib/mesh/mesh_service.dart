@@ -1,3 +1,4 @@
+import '../core/private_file.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -11,7 +12,9 @@ import 'package:flutter/foundation.dart'
         debugPrint,
         defaultTargetPlatform,
         visibleForTesting;
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'package:flutter/services.dart' show Clipboard;
+
+import '../core/nexus_clipboard.dart';
 
 import '../core/agent_contract.dart';
 import '../core/brain.dart';
@@ -22,14 +25,30 @@ import '../core/command_interpreter.dart';
 import '../core/relay_client.dart';
 import '../core/crypto.dart';
 import '../core/file_fetch.dart';
+import '../core/file_path_limits.dart';
 import '../core/identity.dart';
+import '../core/link_tls.dart';
 import '../core/memory.dart';
 import '../core/network_info.dart';
 import '../core/pair_payload.dart';
+import '../core/pair_token.dart';
+import '../core/paired_devices.dart';
+import '../core/pair_scope.dart';
 import '../core/qr_pairing.dart';
+import '../core/proactive_help.dart';
 import '../core/protocol.dart';
 import '../core/query_log.dart';
+import '../core/routines.dart'
+    show
+        Routine,
+        kSyncedRoutineMaxSteps,
+        kSyncedRoutineMaxCount,
+        syncSafeRoutineFromJson;
+import '../core/reminders.dart' show Reminder, Reminders;
+import '../core/secret_store.dart';
 import '../core/serial_transport.dart';
+import '../core/sync_offer.dart';
+import '../core/text_safety.dart';
 import '../core/storage_roots.dart' as storage;
 import '../core/store.dart';
 import '../core/version.dart';
@@ -53,6 +72,7 @@ part 'mesh_sync.dart';
 part 'mesh_files.dart';
 part 'mesh_permissions.dart';
 part 'mesh_chat_sync.dart';
+part 'mesh_proactive.dart';
 
 /// A device that has been paired with us. "Paired" means we share a secret
 /// (the pairing code) and can talk to each other encrypted.
@@ -73,6 +93,10 @@ class PairedDevice {
   List<String> addresses;
   int port;
   final String pairingSecret;
+
+  /// The PC transfer token learned from a `pair-accept` frame, when the other
+  /// device sent one. Used by the PC update link to sign requests to that PC.
+  final String transferToken;
 
   /// Which scheme produced [pairingSecret]: 0 is the one-time code this app
   /// has always used, 1 is the offline identity handshake
@@ -95,6 +119,14 @@ class PairedDevice {
   /// LAN path is then the only one, which is exactly what that row knows.
   String irohTicket;
 
+  /// SHA-256 fingerprint of the peer's TLS certificate, learned during pairing
+  /// and pinned for every later file/control/update connection.
+  String linkCertFingerprint;
+
+  /// Base64 Ed25519 public key that signs the PC's update manifests, learned
+  /// at pairing. Empty on a phone or a legacy peer.
+  String updatePublicKey;
+
   PairedDevice({
     required this.id,
     required this.name,
@@ -103,6 +135,7 @@ class PairedDevice {
     required this.address,
     required this.port,
     required this.pairingSecret,
+    this.transferToken = '',
     this.pairingProtocol = 0,
     List<String>? addresses,
     this.lastVerified,
@@ -110,6 +143,8 @@ class PairedDevice {
     this.capabilitiesAnnounced = false,
     this.announcedCapsVerified = false,
     this.irohTicket = '',
+    this.linkCertFingerprint = '',
+    this.updatePublicKey = '',
   }) : addresses = addresses ?? [address],
        announcedCaps = announcedCaps ?? <String>{};
 
@@ -121,23 +156,37 @@ class PairedDevice {
     'address': address,
     'addresses': addresses,
     'port': port,
-    'pairingSecret': pairingSecret,
+    // Per-peer pairing secrets and transfer tokens live in the Keystore-backed
+    // secret store, never in plain state.json.
     'pairingProtocol': pairingProtocol,
     'lastVerified': lastVerified?.toIso8601String(),
     'announcedCaps': announcedCaps.toList()..sort(),
     'capabilitiesAnnounced': capabilitiesAnnounced,
     'announcedCapsVerified': announcedCapsVerified,
     if (irohTicket.isNotEmpty) 'irohTicket': irohTicket,
+    if (linkCertFingerprint.isNotEmpty) 'linkCert': linkCertFingerprint,
+    if (updatePublicKey.isNotEmpty) 'updatePublicKey': updatePublicKey,
   };
 
-  factory PairedDevice.fromJson(Map<String, dynamic> json) => PairedDevice(
+  factory PairedDevice.fromJson(
+    Map<String, dynamic> json, {
+    String? transferToken,
+    String? pairingSecret,
+  }) => PairedDevice(
     id: json['id'] as String,
     name: json['name'] as String,
     platform: json['platform'] as String? ?? 'other',
     localName: json['localName'] == true,
     address: json['address'] as String,
     port: (json['port'] as num).toInt(),
-    pairingSecret: json['pairingSecret'] as String,
+    // Production passes both secure-store values explicitly. There is no
+    // plain JSON fallback for either secret.
+    pairingSecret: pairingSecret ?? '',
+    transferToken:
+        transferToken ??
+        (json['transferToken'] is String
+            ? json['transferToken'] as String
+            : ''),
     pairingProtocol: (json['pairingProtocol'] as num?)?.toInt() ?? 0,
     addresses: (json['addresses'] as List?)
         ?.whereType<String>()
@@ -156,6 +205,12 @@ class PairedDevice {
     announcedCapsVerified: json['announcedCapsVerified'] == true,
     irohTicket: json['irohTicket'] is String
         ? json['irohTicket'] as String
+        : '',
+    linkCertFingerprint: json['linkCert'] is String
+        ? json['linkCert'] as String
+        : '',
+    updatePublicKey: json['updatePublicKey'] is String
+        ? json['updatePublicKey'] as String
         : '',
   );
 }
@@ -261,8 +316,9 @@ class _RealClipboard implements ClipboardBackend {
   }
 
   @override
-  Future<void> writeText(String text) =>
-      Clipboard.setData(ClipboardData(text: text));
+  Future<void> writeText(String text) async {
+    await NexusClipboard.setSensitiveText(text);
+  }
 }
 
 /// One action a paired peer asked this device to run, as it arrived.
@@ -377,6 +433,13 @@ class IncomingPermissionRequest {
   final String reason;
 }
 
+/// Test seam: called on each side right after a pairing has created its empty
+/// scope record. Production leaves this null (a fresh pairing starts with no
+/// tick boxes). Legacy tests that predate the scope model set it to tick the
+/// boxes they used to grant ahead of pairing.
+@visibleForTesting
+Future<void> Function(MeshService mesh, String peerId)? debugAfterPairHook;
+
 /// The mesh: one service per device that owns the TCP server, discovery,
 /// presence, pairing, and encrypted messaging.
 ///
@@ -440,24 +503,42 @@ abstract class _MeshBase extends ChangeNotifier
   /// Chat sync hooks, installed by the app's [ChatSyncBridge]. Null on a mesh
   /// with no chat log attached (tests and background-only starts); the mesh
   /// still answers presence, it just has nothing to share.
-  Map<String, dynamic> Function()? chatSyncSnapshot;
+  Map<String, dynamic> Function(String sessionId)? chatSyncSnapshot;
+  String? Function()? chatSyncActiveConversation;
+  List<String> Function()? chatSyncPendingConversations;
   FutureOr<void> Function(String from, Map<String, dynamic> state)?
   onChatSyncReceived;
   final Map<String, DiscoveredDevice> _nearby = {};
+  /// Devices the user forgot this session. Their announcements are ignored
+  /// until they pair again, matching the PC's forgotten-id guard.
+  final Set<String> _forgotten = <String>{};
+  static const int _maxNearbyDiscovery = 256;
+  static const int _maxNearbyDiscoveryPerAddress = 32;
+  static const int _maxKnownDiscoveryAddresses = 64;
   final Map<String, DateTime> _verified = {}; // TCP-verified, by device id
   final Map<String, DateTime> _lastSeen = {}; // any hello/ping, by device id
+  final Map<String, DateTime> _lastNonLoopbackProof = {}; // proven LAN route
 
   final Map<String, Socket> _outbound = {}; // peerId -> send socket
   final Map<Socket, String> _inboundPeer = {}; // socket -> peerId
+  // One write chain per socket: Dart's Socket sink throws "StreamSink is bound
+  // to a stream" when two async senders add/flush at the same time, dropping
+  // a frame (seen with two chat snapshots sent at once).
+  final Map<Socket, Future<void>> _writeChain = {};
+  final Map<String, Map<String, List<Socket>>> _requestSockets = {}; // peer -> requestId -> reply sockets
   final Map<String, Uint8List> _sessionKeys = {}; // peerId -> cached key
   final Map<String, String> _controlKeys = {}; // peerId -> cached control key
-  final Set<String> _recentMessageIds = {}; // dedupe across multi-hop relays
+  final Map<String, String> _fileKeys = {}; // peerId -> cached file-link key
+  // Frame id -> expiry (ms). Never evict a live id to make room: a flood of
+  // fresh frames fails closed instead of letting an old captured frame back in.
+  final Map<String, int> _recentMessageIds = {}; // dedupe across relays/replay
+  static const int _recentMessageIdLimit = 4096;
+  static const int _recentMessageTtlMs = 300000;
 
   /// The one pending clipboard slot: a peer's push waiting for the user's
   /// tap, or an auto-accepted OTP/URL the UI toasts about. Null when
   /// nothing is waiting.
   ClipEntry? lastIncomingClip;
-
 
   List<String>? _ipsCache;
   DateTime? _ipsCacheAt;
@@ -467,7 +548,6 @@ abstract class _MeshBase extends ChangeNotifier
   // server is deployed. Kept as a field so wiring it up has one owner.
   // ignore: unused_field
   late final RelayClient _relay;
-
 
   String? lastNotice; // honest operational notices ("port was busy, using X")
 
@@ -525,10 +605,6 @@ abstract class _MeshBase extends ChangeNotifier
   /// The last `up` payload relayed from a remote (or local) cable node:
   /// `{from, name, data}`. Read by the UI to show what a node reported.
   Map<String, dynamic>? lastSerialUp;
-
-
-
-
 
   List<SerialDevice> get remoteSerialDevices {
     final now = DateTime.now();
@@ -631,7 +707,6 @@ abstract class _MeshBase extends ChangeNotifier
     store.setKnownSerialDevices(devices.map((d) => d.toJson()).toList());
     _queueSave();
   }
-
 
   /// Confirms a serial node as paired (persists its state on the node).
   Future<void> pairSerialDevice(String id) async {
@@ -738,16 +813,6 @@ abstract class _MeshBase extends ChangeNotifier
     notifyListeners();
   }
 
-
-
-
-
-
-
-
-
-
-
   /// Records a session key for [id] without a handshake, for the tests that ask
   /// about [agentFrameProven] one condition at a time.
   @visibleForTesting
@@ -769,11 +834,6 @@ abstract class _MeshBase extends ChangeNotifier
       pairingSecret: 'debug-pair-ABCD-2345',
     );
   }
-
-
-
-
-
 
   int get port => store.port;
 
@@ -820,6 +880,24 @@ abstract class _MeshBase extends ChangeNotifier
     return key;
   }
 
+  /// The key that signs file-link uploads between this device and [peerId], or
+  /// null when the mesh has no pairing to derive one from. Domain-separated
+  /// from [controlKeyFor] so a file signature and a control signature never
+  /// stand in for each other.
+  Future<String?> fileKeyFor(String peerId) async {
+    final peer = _paired[peerId];
+    if (peer == null || peer.pairingSecret.isEmpty) return null;
+    final cached = _fileKeys[peerId];
+    if (cached != null) return cached;
+    final key = await deriveFileKeyString(
+      pairingSecret: peer.pairingSecret,
+      myId: identity.id,
+      peerId: peerId,
+    );
+    _fileKeys[peerId] = key;
+    return key;
+  }
+
   List<PairedDevice> get pairedDevices => _paired.values.toList();
 
   /// Re-reads the paired rows from the store. Used after a caller writes a
@@ -848,6 +926,13 @@ abstract class _MeshBase extends ChangeNotifier
   bool isPaired(String id) => _paired.containsKey(id);
 
   bool isOnline(String id) {
+    // The supervisor is the live verdict: a link it marked down on a network
+    // loss is offline at once, even while the old presence window would still
+    // count it. It comes back only when a real frame/handshake is heard again.
+    final PeerLink? link = _supervisor?.links
+        .where((PeerLink l) => l.id == id)
+        .firstOrNull;
+    if (link != null && !link.up) return false;
     final v = _verified[id];
     return v != null && DateTime.now().difference(v) <= onlineWindow;
   }
@@ -933,6 +1018,9 @@ abstract class _MeshBase extends ChangeNotifier
     _started = true;
     await store.load();
     store.pruneStaleNeighbors(); // ghosts from an earlier session must not come back
+    // Move any legacy plain pairingSecret out of state.json before loading
+    // paired rows; the secure map is the only source after that.
+    await SecureSecrets.migratePeerPairingSecrets(store);
     _loadPaired();
     await _bindServer();
     // Keep the mesh usable with the window closed: Android runs it inside a
@@ -962,6 +1050,7 @@ abstract class _MeshBase extends ChangeNotifier
       supervisor = ConnectionSupervisor(
         transport: this,
         networkChanges: ConnectivityMonitor.changes,
+        onNetworkChange: _dropAllOutbound,
       );
       supervisor.addListener(notifyListeners);
       _supervisor = supervisor;
@@ -994,7 +1083,13 @@ abstract class _MeshBase extends ChangeNotifier
   void _loadPaired() {
     for (final raw in store.pairedDevices) {
       try {
-        final device = PairedDevice.fromJson(raw);
+        final String id = raw['id'] is String ? raw['id'] as String : '';
+        final device = PairedDevice.fromJson(
+          raw,
+          // Always use the secure vault, even when empty: no plain fallback.
+          transferToken: SecureSecrets.peerTransferToken(id),
+          pairingSecret: SecureSecrets.peerPairingSecret(id),
+        );
         _paired[device.id] = device;
       } catch (_) {}
     }
@@ -1067,6 +1162,14 @@ abstract class _MeshBase extends ChangeNotifier
     for (final n in store.neighbors) {
       final address = n['address'];
       final port = n['port'];
+      final id = n['id'];
+      if (id is String &&
+          address is String &&
+          isValidDeviceId(id) &&
+          address.trim().isNotEmpty &&
+          _nearbyAnchors.length < _maxNearbyAnchors) {
+        _nearbyAnchors.putIfAbsent(id, () => address);
+      }
       if (address is String && port is int && port > 0) {
         known.add((address: address, port: port));
       }
@@ -1076,7 +1179,9 @@ abstract class _MeshBase extends ChangeNotifier
       onDiscovered: _onDiscovered,
       canBroadcast: identity.platform == 'android',
     )..tcpPort = store.port;
-    discovery.knownAddresses.addAll(known);
+    discovery.knownAddresses.addAll(
+      known.take(_maxKnownDiscoveryAddresses),
+    );
     _discovery = discovery;
     // Discovery is best-effort, but a failure here is exactly what an empty
     // Nearby list looks like — say so out loud instead of leaving the user to
@@ -1089,11 +1194,17 @@ abstract class _MeshBase extends ChangeNotifier
             if (notice != null) debugPrint('NEXUS mesh: $notice');
           })
           .catchError((Object e) {
-            debugPrint('NEXUS mesh: discovery could not start ($e)');
+            debugPrint(
+              'NEXUS mesh: discovery could not start (${e.runtimeType})',
+            );
           }),
     );
     _startTcpFallback();
   }
+
+  /// The bound UDP discovery port, or null when discovery is not listening.
+  @visibleForTesting
+  int? get discoveryBoundPort => _discovery?.status.boundPort;
 
   /// A human-readable warning when discovery cannot do its job, or null when
   /// it is healthy. An empty Nearby list should never be unexplained: a
@@ -1139,7 +1250,8 @@ abstract class _MeshBase extends ChangeNotifier
     if (peer == null) return null;
     if (link != null &&
         link.enabled &&
-        (link.status == IrohStatus.starting || link.status == IrohStatus.ready)) {
+        (link.status == IrohStatus.starting ||
+            link.status == IrohStatus.ready)) {
       if (link.status == IrohStatus.starting) return null;
       if (peer.irohTicket.isNotEmpty) return null;
       return '${peer.name} is not on this network. This device can reach it '
@@ -1337,8 +1449,91 @@ abstract class _MeshBase extends ChangeNotifier
   // Discovery
   // ---------------------------------------------------------------------
 
+  static const Duration _sameIdConflictWindow = Duration(seconds: 10);
+  static const int _maxNearbyAnchors = 512;
+
+  // The first address that claimed each nearby id, kept while the conflict
+  // window is open and across a restart through the saved neighbour list.
+  final Map<String, String> _nearbyAnchors = <String, String>{};
+
   void _onDiscovered(DiscoveredDevice device) {
+    // Defence in depth for callers other than the UDP/TCP parsers: an unsafe
+    // id must never enter the nearby table or the saved neighbour list.
+    if (!isValidDeviceId(device.id) ||
+        device.id == identity.id ||
+        device.address.trim().isEmpty ||
+        device.port <= 0 ||
+        device.port > 65535) {
+      return;
+    }
+    if (_forgotten.contains(device.id) && !_paired.containsKey(device.id)) {
+      return;
+    }
+    // A peer announces a display name and platform with no proof. Keep both
+    // bounded and plain so a stranger cannot paint hidden/bidi text in the
+    // nearby list, and never let an announcement with a paired peer's id from
+    // another address into the nearby table.
+    device = DiscoveredDevice(
+      id: device.id,
+      name: sanitizeDeviceName(device.name),
+      platform: sanitizePlatformToken(device.platform),
+      address: device.address,
+      port: device.port,
+      lastSeen: device.lastSeen,
+      ramBytes: device.ramBytes,
+    );
+    final PairedDevice? peer = _paired[device.id];
+    if (peer != null &&
+        peer.address != device.address &&
+        !peer.addresses.contains(device.address) &&
+        !_isLoopback(device.address)) {
+      return;
+    }
     final existing = _nearby[device.id];
+    final bool isAnchor = _nearbyAnchors[device.id] == device.address;
+    if (existing != null && existing.address != device.address) {
+      final bool fresh =
+          device.lastSeen.difference(existing.lastSeen).abs() <=
+              _sameIdConflictWindow;
+      // Two devices claiming one id: the source already seen keeps the row
+      // while fresh. A source that waited out the window may take the row, but
+      // the first owner is remembered as the anchor and can take it back at
+      // once when it returns, so a spoof cannot lock the real device out by
+      // refreshing every few seconds.
+      if (fresh && !isAnchor) return;
+    }
+    if (!_nearbyAnchors.containsKey(device.id)) {
+      if (_nearbyAnchors.length >= _maxNearbyAnchors) {
+        _nearbyAnchors.remove(_nearbyAnchors.keys.first);
+      }
+      _nearbyAnchors[device.id] = device.address;
+    }
+    if (existing == null) {
+      // One source address (one spoofing peer) may not fill the nearby table
+      // and crowd out the real devices. Existing ids still update, so a real
+      // peer that changes its port is never blocked by this quota.
+      int fromSameAddress = 0;
+      for (final DiscoveredDevice d in _nearby.values) {
+        if (d.address == device.address) fromSameAddress++;
+      }
+      if (fromSameAddress >= _maxNearbyDiscoveryPerAddress) return;
+    }
+    if (existing == null && _nearby.length >= _maxNearbyDiscovery) {
+      // Keep discovery memory bounded under a storm of spoofed ids: drop the
+      // least recently heard peer to make room for the new one.
+      String? oldestId;
+      DateTime? oldestAt;
+      _nearby.forEach((String id, DiscoveredDevice d) {
+        if (oldestAt == null || d.lastSeen.isBefore(oldestAt!)) {
+          oldestAt = d.lastSeen;
+          oldestId = id;
+        }
+      });
+      if (oldestId != null) {
+        _nearby.remove(oldestId);
+        _lastSeen.remove(oldestId);
+      }
+    }
     if (existing == null ||
         device.port != existing.port ||
         device.name != existing.name) {
@@ -1366,6 +1561,9 @@ abstract class _MeshBase extends ChangeNotifier
         !known.any(
           (k) => k.address == device.address && k.port == device.port,
         )) {
+      // A peer that changes its announced port on every packet must not grow
+      // the direct-greeting list without limit.
+      if (known.length >= _maxKnownDiscoveryAddresses) known.removeAt(0);
       known.add((address: device.address, port: device.port));
     }
   }
@@ -1373,11 +1571,36 @@ abstract class _MeshBase extends ChangeNotifier
   bool _neighborsDirty = false;
   Timer? _neighborSaveTimer;
   Future<void>? _saveChain;
+  Timer? _saveDebounce;
+  bool _saveDirty = false;
 
   /// Serialized persistence: every queued save completes before [stop]
-  /// returns, so tests never race a pending write against teardown.
+  /// returns, so tests never race a pending write against teardown. Bursts
+  /// (a flood of shares, many small frames) coalesce into one write instead
+  /// of rewriting a growing state file for every single frame.
   void _queueSave() {
+    _saveDirty = true;
+    if (_saveDebounce != null) return;
+    _saveDebounce = Timer(const Duration(milliseconds: 150), () {
+      _saveDebounce = null;
+      if (!_saveDirty) return;
+      _saveDirty = false;
+      _queueSaveNow();
+    });
+  }
+
+  void _queueSaveNow() {
+    _saveDirty = false;
     _saveChain = (_saveChain ?? Future.value()).then((_) => store.save());
+  }
+
+  /// Writes the current state through the serialized chain now, dropping any
+  /// pending debounce timer so two writes never race on the same file.
+  Future<void> _flushSave() async {
+    _saveDebounce?.cancel();
+    _saveDebounce = null;
+    _queueSaveNow();
+    await _saveChain;
   }
 
   // ---------------------------------------------------------------------
@@ -1399,6 +1622,12 @@ abstract class _MeshBase extends ChangeNotifier
       (chunk) {
         decoder.add(chunk);
         final frames = decoder.takeFrames();
+        if (decoder.failed) {
+          // Oversized or flooded frame: refuse the connection, not just the
+          // bytes, so a peer cannot keep a desynchronised stream open.
+          _dropSocket(socket);
+          return;
+        }
         if (frames == null) return;
         for (final frame in frames) {
           unawaited(
@@ -1465,6 +1694,7 @@ abstract class _MeshBase extends ChangeNotifier
       }
     }
     final peer = _paired[peerId]!;
+    if (peer.pairingSecret.isEmpty) return;
     final key = await _sessionKeyFor(peer);
     Uint8List clear;
     try {
@@ -1474,8 +1704,16 @@ abstract class _MeshBase extends ChangeNotifier
     }
     NexusMessage msg;
     try {
+      final String clearText = utf8.decode(clear);
+      // A duplicated JSON key in a scope frame must never be silently folded
+      // by the decoder into its last value.
+      if (clearText.contains('"scope.state"') &&
+          jsonHasDuplicateKeys(clearText)) {
+        debugPrint('NEXUS mesh: dropped duplicate-key scope frame');
+        return;
+      }
       msg = NexusMessage.fromJson(
-        jsonDecode(utf8.decode(clear)) as Map<String, dynamic>,
+        jsonDecode(clearText) as Map<String, dynamic>,
       );
     } catch (_) {
       return;
@@ -1483,6 +1721,25 @@ abstract class _MeshBase extends ChangeNotifier
     // The identity is the one the channel proved: the key this frame actually
     // decrypted against, or the peer this socket already belongs to. It is
     // passed down so no later code has to believe what the payload says.
+    // Refuse a frame whose timestamp is missing or outside the freshness
+    // window; the ID replay guard below handles the second delivery.
+    if (msg.id.isEmpty || msg.ts <= 0) return;
+    final int nowMs = DateTime.now().millisecondsSinceEpoch;
+    if ((nowMs - msg.ts).abs() > 120000) return;
+    final replyId = _requestIdOf(msg);
+    if (replyId != null) {
+      final perPeer = _requestSockets.putIfAbsent(
+        peerId,
+        () => <String, List<Socket>>{},
+      );
+      final sockets = perPeer.putIfAbsent(replyId, () => <Socket>[]);
+      sockets.removeWhere((s) => identical(s, socket));
+      if (sockets.length >= _maxSocketsPerRequest) sockets.removeAt(0);
+      sockets.add(socket);
+      if (perPeer.length > _maxRequestSocketsPerPeer) {
+        perPeer.remove(perPeer.keys.first);
+      }
+    }
     await _handleMessage(
       msg,
       socket,
@@ -1494,6 +1751,9 @@ abstract class _MeshBase extends ChangeNotifier
 
   Future<String?> _identifySender(Socket socket, String enc) async {
     for (final peer in _paired.values.toList()) {
+      // A row with no pairing secret has no shared key; deriving from an
+      // empty string would let anyone who knows the id encrypt as that peer.
+      if (peer.pairingSecret.isEmpty) continue;
       try {
         final key = await _sessionKeyFor(peer);
         final clear = await decryptFromB64(enc, key);
@@ -1518,11 +1778,53 @@ abstract class _MeshBase extends ChangeNotifier
 
   void _dropSocket(Socket socket) {
     _inboundPeer.remove(socket);
+    _forgetRequestSockets(socket);
     for (final entry in _outbound.entries.toList()) {
       if (identical(entry.value, socket)) {
         _outbound.remove(entry.key);
       }
     }
+    try {
+      socket.destroy();
+    } catch (_) {}
+  }
+
+  static const int _maxRequestSocketsPerPeer = 64;
+  static const int _maxSocketsPerRequest = 8;
+
+  void _forgetRequestSockets(Socket socket) {
+    final emptyPeers = <String>[];
+    _requestSockets.forEach((peerId, map) {
+      final emptyIds = <String>[];
+      map.forEach((id, sockets) {
+        sockets.removeWhere((s) => identical(s, socket));
+        if (sockets.isEmpty) emptyIds.add(id);
+      });
+      for (final id in emptyIds) {
+        map.remove(id);
+      }
+      if (map.isEmpty) emptyPeers.add(peerId);
+    });
+    for (final peerId in emptyPeers) {
+      _requestSockets.remove(peerId);
+    }
+  }
+
+  void _dropAllOutbound() {
+    for (final peerId in _paired.keys.toList()) {
+      _dropOutbound(peerId);
+    }
+  }
+
+  /// Closes a cached outbound socket so the next dial opens a fresh one. A
+  /// half-open TCP socket can still accept local writes after the peer
+  /// restarts; without this, every retry wrote into the stale socket and the
+  /// phone stayed Offline even though the PC was back.
+  void _dropOutbound(String peerId) {
+    final socket = _outbound.remove(peerId);
+    if (socket == null) return;
+    _inboundPeer.remove(socket);
+    _forgetRequestSockets(socket);
     try {
       socket.destroy();
     } catch (_) {}
@@ -1638,6 +1940,7 @@ abstract class _MeshBase extends ChangeNotifier
     // would be the "old QR still signs after a re-pair" hole the derivation is
     // meant to close.
     _controlKeys.remove(peerId);
+    _fileKeys.remove(peerId);
   }
 
   Future<Uint8List> _sessionKeyFor(PairedDevice peer) async {
@@ -1655,8 +1958,6 @@ abstract class _MeshBase extends ChangeNotifier
   // ---------------------------------------------------------------------
   // Messaging
   // ---------------------------------------------------------------------
-
-
 
   void _notePeerVersion(String peerId, Object? rawVersion) {
     if (!_paired.containsKey(peerId) ||
@@ -1712,9 +2013,12 @@ abstract class _MeshBase extends ChangeNotifier
     NexusMessage msg, {
     required bool encrypted,
   }) async {
-    if (encrypted) return true;
+    if (encrypted) {
+      final peer = _paired[msg.from];
+      return peer != null && peer.pairingSecret.isNotEmpty;
+    }
     final peer = _paired[msg.from];
-    if (peer == null) return false; // nothing shared, nothing to trust
+    if (peer == null || peer.pairingSecret.isEmpty) return false;
     final claimed = msg.payload['auth']?.toString() ?? '';
     if (claimed.isEmpty) return false;
     final expected = await presenceTag(
@@ -1759,6 +2063,11 @@ abstract class _MeshBase extends ChangeNotifier
     required bool trusted,
   }) async {
     final peer = _paired[id];
+    if (!isValidDeviceId(id) || port <= 0 || port > 65535) return;
+    final safeName = sanitizeDeviceName(name);
+    final safePlatform = sanitizePlatformToken(platform);
+    name = safeName;
+    platform = safePlatform;
     // Where we reach a paired device is trusted state. Only a proven claim may
     // move it: otherwise anyone on the network can announce itself as that
     // device and quietly take over every later connection to it. An unknown
@@ -1767,16 +2076,28 @@ abstract class _MeshBase extends ChangeNotifier
     if (peer != null && !trusted) return;
     if (peer != null) {
       var changed = false;
-      if (peer.address != address) {
+      final bool incomingLocal = _isLocalProofAddress(address);
+      final bool storedLocal = _isLocalProofAddress(peer.address);
+      final bool knownFallback = peer.addresses.contains(address);
+      // A loopback/link-local source (a local tunnel, adb reverse, a spoofed
+      // same-host frame) can never replace a stored LAN, Tailscale or public
+      // route unless that exact local address is already a stored fallback
+      // (e.g. a peer paired over loopback self-healing back to it).
+      final bool keepRecentLan =
+          incomingLocal && !storedLocal && !knownFallback;
+      if (!keepRecentLan && peer.address != address) {
         peer.address = address;
         changed = true;
+      }
+      if (!incomingLocal) {
+        _lastNonLoopbackProof[id] = DateTime.now();
       }
       // A loopback source means the frame arrived through a local tunnel
       // (adb reverse): the announced port is the peer's real listening
       // port, which is NOT reachable from here — the route that works is
       // the tunnel endpoint pairWith stored. Keep that port; on a same-host
       // connection the announced port equals the stored one anyway.
-      if (!_isLoopback(address) && peer.port != port) {
+      if (!incomingLocal && peer.port != port) {
         peer.port = port;
         changed = true;
       }
@@ -1787,10 +2108,17 @@ abstract class _MeshBase extends ChangeNotifier
       // Merge the announced address list: the connecting address first (it
       // just worked), then the announced ones, then anything we already had
       // — so a device that gained a Tailscale IP keeps all routes to it.
-      final merged = <String>[address, ...?ips];
+      final merged = <String>[
+        if (!_isLocalProofAddress(address)) address,
+        ...?ips,
+      ];
       final next = <String>[];
       for (final a in merged) {
-        if (a.isNotEmpty && !next.contains(a)) next.add(a);
+        if (a.isNotEmpty &&
+            !_isLocalProofAddress(a) &&
+            !next.contains(a)) {
+          next.add(a);
+        }
       }
       for (final a in peer.addresses) {
         if (!next.contains(a)) next.add(a);
@@ -1804,6 +2132,7 @@ abstract class _MeshBase extends ChangeNotifier
         await store.save();
       }
     } else {
+      if (_forgotten.contains(id)) return;
       final existing = _nearby[id];
       if (existing == null || existing.port != port || existing.name != name) {
         _nearby[id] = DiscoveredDevice(
@@ -1819,8 +2148,91 @@ abstract class _MeshBase extends ChangeNotifier
     notifyListeners();
   }
 
-  bool _isLoopback(String address) =>
-      address == '127.0.0.1' || address == '::1' || address == 'localhost';
+  bool _isLoopback(String address) {
+    final String a = address.trim().toLowerCase();
+    if (a == 'localhost' || a.endsWith('.localhost')) return true;
+    final String bare =
+        a.contains('%') ? a.substring(0, a.indexOf('%')) : a;
+    final InternetAddress? ip = InternetAddress.tryParse(bare);
+    if (ip == null) return false;
+    final List<int> b = ip.rawAddress;
+    bool zeros(int from, int to) {
+      for (int i = from; i < to; i++) {
+        if (b[i] != 0) return false;
+      }
+      return true;
+    }
+
+    if (ip.type == InternetAddressType.IPv4) {
+      return b.isNotEmpty && b[0] == 127;
+    }
+    if (b.length == 16) {
+      if (zeros(0, 15) && b[15] == 1) return true; // ::1
+      final bool mapped =
+          zeros(0, 10) && b[10] == 0xff && b[11] == 0xff;
+      final bool compatible = zeros(0, 12);
+      if ((mapped || compatible) && b[12] == 127) return true;
+    }
+    return false;
+  }
+
+  /// True for addresses that are not a valid LAN route proof: loopback in
+  /// every spelling, unspecified, multicast/broadcast and link-local (including
+  /// IPv4-mapped forms). Such an address must never move a paired route or
+  /// refresh the non-loopback proof timestamp.
+  bool _isLocalProofAddress(String address) {
+    if (_isLoopback(address)) return true;
+    final String a = address.trim().toLowerCase();
+    if (a == 'localhost' || a.endsWith('.localhost')) return true;
+    final String bare =
+        a.contains('%') ? a.substring(0, a.indexOf('%')) : a;
+    final InternetAddress? ip = InternetAddress.tryParse(bare);
+    if (ip == null) return false;
+    final List<int> b = ip.rawAddress;
+    bool v4Local(List<int> v) =>
+        v[0] == 127 ||
+        v[0] == 0 ||
+        (v[0] == 169 && v[1] == 254) ||
+        v[0] >= 224;
+    if (ip.type == InternetAddressType.IPv4) {
+      return b.length == 4 && v4Local(b);
+    }
+    if (b.length == 16) {
+      bool zeros(int from, int to) {
+        for (int i = from; i < to; i++) {
+          if (b[i] != 0) return false;
+        }
+        return true;
+      }
+
+      if (zeros(0, 15) && (b[15] == 0 || b[15] == 1)) return true; // :: / ::1
+      if (zeros(0, 10) && b[10] == 0xff && b[11] == 0xff) {
+        return v4Local(<int>[b[12], b[13], b[14], b[15]]);
+      }
+      if (zeros(0, 12)) {
+        return v4Local(<int>[b[12], b[13], b[14], b[15]]);
+      }
+      if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) return true; // fe80::/10
+      if (b[0] == 0xff) return true; // ff00::/8
+    }
+    return false;
+  }
+
+  @visibleForTesting
+  bool isLoopbackAddressForTesting(String address) => _isLoopback(address);
+
+  @visibleForTesting
+  bool isLocalProofAddressForTesting(String address) =>
+      _isLocalProofAddress(address);
+
+  @visibleForTesting
+  Future<void> learnAddressForTesting(
+    String id,
+    String address,
+    int port, {
+    required bool trusted,
+  }) =>
+      _learnAddress(id, address, port, 'Peer', 'android', trusted: trusted);
 
   bool _sameList(List<String> a, List<String> b) {
     if (a.length != b.length) return false;
@@ -1831,15 +2243,20 @@ abstract class _MeshBase extends ChangeNotifier
   }
 
   Future<void> _sendPlain(Socket socket, NexusMessage msg) async {
-    try {
-      socket.add(FrameDecoder.encodeFrame(encodeJson(msg.toJson())));
-      await socket.flush();
-    } catch (_) {
-      _dropSocket(socket);
-    }
+    await _writeFrame(socket, FrameDecoder.encodeFrame(encodeJson(msg.toJson())));
   }
 
-  Future<bool> _sendEnc(PairedDevice peer, NexusMessage msg) async {
+  static String? _requestIdOf(NexusMessage msg) {
+    final value = msg.payload['requestId'] ?? msg.payload['req'];
+    if (value is String && value.isNotEmpty && value.length <= 128) return value;
+    return null;
+  }
+
+  Future<bool> _sendEnc(
+    PairedDevice peer,
+    NexusMessage msg, {
+    bool fresh = false,
+  }) async {
     final key = await _sessionKeyFor(peer);
     final String enc;
     try {
@@ -1848,9 +2265,10 @@ abstract class _MeshBase extends ChangeNotifier
       return false;
     }
     final frame = FrameDecoder.encodeFrame(encodeJson({'enc': enc}));
-    final cached = _outbound[peer.id];
-    if (cached != null) return _writeFrame(cached, frame);
-
+    // Prefer a socket the peer opened to us. Request/response traffic (file
+    // list/pull, push ack, brain answer) arrives on that socket and the peer
+    // reads the reply from the same connection. Sending on a separate cached
+    // heartbeat socket loses the reply from the requester's point of view.
     // Tunnel fallback: when the peer reached us through a one-way link
     // (adb reverse over a cable), only the peer holds an outbound socket —
     // our own dial to its announced address fails (loopback here, or no
@@ -1859,28 +2277,56 @@ abstract class _MeshBase extends ChangeNotifier
     // BOTH directions with no adb forward.
     // Snapshot: a failed write drops the socket (mutating the map) while we
     // are looking for another live one.
-    for (final entry in _inboundPeer.entries.toList()) {
-      if (entry.value == peer.id && await _writeFrame(entry.key, frame)) {
-        return true;
+    if (!fresh) {
+      // Reply on the exact connection the request arrived on. Concurrent
+      // requests from the same peer can use different sockets, so the match
+      // is by request id, not just by peer.
+      final requestId = _requestIdOf(msg);
+      final exact =
+          requestId == null ? null : _requestSockets[peer.id]?[requestId];
+      if (exact != null && exact.isNotEmpty) {
+        var sent = false;
+        for (final socket in exact.toList()) {
+          if (await _writeFrame(socket, frame)) sent = true;
+        }
+        if (sent) return true;
+      }
+      final cached = _outbound[peer.id];
+      if (cached != null && await _writeFrame(cached, frame)) return true;
+      for (final entry in _inboundPeer.entries.toList().reversed) {
+        if (entry.value == peer.id && await _writeFrame(entry.key, frame)) {
+          return true;
+        }
       }
     }
     // No live socket from the peer (or it died mid-write) — dial it.
-    final socket = await _outboundSocket(peer);
+    final socket = await _outboundSocket(peer, cache: !fresh);
     if (socket == null) return false;
-    return _writeFrame(socket, frame);
+    final bool ok = await _writeFrame(socket, frame);
+    if (ok && fresh) _outbound[peer.id] = socket;
+    return ok;
   }
 
   /// Adds [frame] to [socket]. On failure the socket is dropped and cleaned
   /// from both maps, so the next send picks a fresh route.
-  Future<bool> _writeFrame(Socket socket, List<int> frame) async {
-    try {
-      socket.add(frame);
-      await socket.flush();
-      return true;
-    } catch (_) {
-      _dropSocket(socket);
-      return false;
-    }
+  Future<bool> _writeFrame(Socket socket, List<int> frame) {
+    final previous = _writeChain[socket] ?? Future<void>.value();
+    final completer = Completer<bool>();
+    late final Future<void> next;
+    next = previous.catchError((_) {}).then((_) async {
+      try {
+        socket.add(frame);
+        await socket.flush();
+        completer.complete(true);
+      } catch (_) {
+        _dropSocket(socket);
+        completer.complete(false);
+      }
+    }).whenComplete(() {
+      if (identical(_writeChain[socket], next)) _writeChain.remove(socket);
+    });
+    _writeChain[socket] = next;
+    return completer.future;
   }
 
   // ---------------------------------------------------------------------
@@ -1892,6 +2338,7 @@ abstract class _MeshBase extends ChangeNotifier
   /// [_presenceSweep]). [beat] passes true — that call *is* the supervisor
   /// dialling, and it is the only thing that reaches a paired peer.
   Future<void> _heartbeat({bool includeSupervised = true}) async {
+    if (!_started) return;
     if (!_heartbeatLatch.acquire()) return;
     try {
       // Drop devices that stopped announcing, so we never keep pinging ghosts.
@@ -1915,6 +2362,7 @@ abstract class _MeshBase extends ChangeNotifier
         );
       }
       for (final peer in targets.values) {
+        if (!_started) break;
         // Not ours to dial: a paired peer's retries are the supervisor's, and
         // it asks for one through [beat]. Skipping here is what keeps one
         // schedule on the wire instead of two (see [_presenceSweep]).
@@ -1947,9 +2395,25 @@ abstract class _MeshBase extends ChangeNotifier
           id: _newId(),
           ts: DateTime.now().millisecondsSinceEpoch,
         );
+        // A retry for a link the supervisor has marked down must open a new
+        // connection; a cached half-open socket accepts writes locally and
+        // never reaches the restarted peer.
+        if (_supervisor?.running == true) {
+          final link = _supervisor!.links
+              .where((l) => l.id == peer.id)
+              .firstOrNull;
+          if (link != null && !link.up) _dropOutbound(peer.id);
+        }
         final socket = await _outboundSocket(peer);
+        if (!_started) {
+          try {
+            socket?.destroy();
+          } catch (_) {}
+          break;
+        }
         if (socket != null) {
           await _sendPlain(socket, await _signedPresence(msg));
+          if (!_started) break;
           _noteSeen(peer.id, verified: false);
         }
       }
@@ -1958,7 +2422,6 @@ abstract class _MeshBase extends ChangeNotifier
       _heartbeatLatch.release();
     }
   }
-
 
   // ---------------------------------------------------------------------
   // Clipboard — smart delayed sync
@@ -2176,11 +2639,12 @@ abstract class _MeshBase extends ChangeNotifier
   // ---------------------------------------------------------------------
 
   bool _remember(String id) {
-    if (_recentMessageIds.contains(id)) return false;
-    _recentMessageIds.add(id);
-    if (_recentMessageIds.length > 300) {
-      _recentMessageIds.remove(_recentMessageIds.first);
-    }
+    if (id.isEmpty || id.length > 128) return false;
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    _recentMessageIds.removeWhere((_, int expiry) => expiry <= now);
+    if (_recentMessageIds.containsKey(id)) return false;
+    if (_recentMessageIds.length >= _recentMessageIdLimit) return false;
+    _recentMessageIds[id] = now + _recentMessageTtlMs;
     return true;
   }
 
@@ -2203,7 +2667,7 @@ abstract class _MeshBase extends ChangeNotifier
     // is fire-and-forget, as before — it just happens before the awaits.)
     final server = _server;
     _server = null;
-    server?.close();
+    await server?.close();
     // Nothing may be redialled after the mesh has gone.
     await _supervisor?.stop();
     _heartbeatTimer?.cancel();
@@ -2212,6 +2676,8 @@ abstract class _MeshBase extends ChangeNotifier
     _clipboardDelayTimer?.cancel();
     _neighborSaveTimer?.cancel();
     _neighborSaveTimer = null;
+    _saveDebounce?.cancel();
+    _saveDebounce = null;
     _tcpFallbackTimer?.cancel();
     _tcpFallbackTimer = null;
     _tcpDiscovery?.cancel();
@@ -2226,6 +2692,7 @@ abstract class _MeshBase extends ChangeNotifier
       } catch (_) {}
     }
     _outbound.clear();
+    _writeChain.clear();
     // Accepted connections too. A mesh that has stopped must not keep
     // answering presence on a socket the other device opened: the peer would
     // go on seeing a healthy link to a device that is gone, and its connection
@@ -2238,8 +2705,9 @@ abstract class _MeshBase extends ChangeNotifier
     _inboundPeer.clear();
     if (_neighborsDirty) {
       _neighborsDirty = false;
-      _queueSave();
+      _saveDirty = true;
     }
+    if (_saveDirty) _queueSaveNow();
     await _serial?.dispose();
     _serial = null;
     await _saveChain; // flush any pending write before we return
@@ -2266,19 +2734,29 @@ abstract class _MeshBase extends ChangeNotifier
   Future<void> _handlePermissionRequest(NexusMessage msg);
   Future<void> _handlePermissionAnswer(NexusMessage msg);
   Future<void> _handlePermissionState(NexusMessage msg);
+  Future<void> _handleScopeState(NexusMessage msg);
+  Future<void> _handleDeviceRename(NexusMessage msg);
   Future<void> _queuePermissionRequest(
     String peerId,
     NexusPermission permission, {
     String reason = '',
   });
   void _maybeSyncPermissionState(String peerId);
+  void _maybeSyncPendingRenames(String peerId);
   void _clearPermissionState(String peerId);
   String _notAllowedYet(NexusPermission permission);
+  bool deviceAllowsPermission(String deviceId, NexusPermission permission);
+  bool deviceHasScope(String deviceId, PairScope scope);
+  String scopeRefusalFor(NexusPermission permission, String deviceId);
 
   /// Chat sync. Implemented by [_MeshChatSync]; the relay hands it an
   /// encrypted frame and presence tells it whether the peer allows sync.
   Future<void> _handleChatSync(NexusMessage msg);
   void _notePeerChatSync(String peerId, bool enabled);
+
+  /// Proactive help settings and log, owned by the paired PC and read/updated
+  /// over the mesh. Implemented by [_MeshProactive].
+  Future<void> _handleProactiveState(NexusMessage msg);
   void _maybeSyncChats(String peerId);
   void _clearChatSyncState(String peerId);
   void _forgetChatSyncPeer(String peerId);
@@ -2292,6 +2770,7 @@ abstract class _MeshBase extends ChangeNotifier
   Future<void> _handleSyncedReminder(NexusMessage msg);
   Future<void> _handleSyncedDefault(NexusMessage msg);
   Future<void> _handleSyncedProfile(NexusMessage msg);
+  Future<void> _handleSyncedRoutine(NexusMessage msg);
 
   /// Dispatches one authenticated frame. Implemented by [_MeshRelay]: the
   /// transport decides who proved themselves, the relay decides what it means.
@@ -2328,6 +2807,7 @@ class MeshService extends _MeshBase
         _MeshFiles,
         _MeshPermissions,
         _MeshChatSync,
+        _MeshProactive,
         _MeshOffline {
   /// The canonical mesh port.
   static const int defaultPort = 51820;
@@ -2341,6 +2821,14 @@ class MeshService extends _MeshBase
   void attachIroh(IrohLink link) {
     irohLink = link;
     link.onInbound = _onClientSocket;
+  }
+
+  @override
+  Future<void> forgetDevice(String id) async {
+    // Keep the id out of discovery for this session, like the PC's forgotten
+    // set; a fresh pairing removes the block in _onDiscovered.
+    _forgotten.add(id);
+    await super.forgetDevice(id);
   }
 
   /// The ports to try, in order, when dialling one address of a peer: the
@@ -2404,6 +2892,22 @@ class MeshService extends _MeshBase
     // is harmless and picks up anything saved meanwhile.
     _loadPaired();
   }
+
+  /// Feeds one discovery result without opening a socket. Used by the Round
+  /// 23 storm tests to check the nearby/known-address caps directly.
+  @visibleForTesting
+  void debugDiscoveryHeard(DiscoveredDevice device) => _onDiscovered(device);
+
+  @visibleForTesting
+  int debugNearbyCount() => _nearby.length;
+
+  /// Lets an attack test feed one discovery result through the same path the
+  /// UDP/TCP parser uses.
+  @visibleForTesting
+  void debugOnDiscovered(DiscoveredDevice device) => _onDiscovered(device);
+
+  @visibleForTesting
+  int debugKnownAddressCount() => _discovery?.knownAddresses.length ?? 0;
 }
 
 /// How a paired device was last found, in the words Settings uses.

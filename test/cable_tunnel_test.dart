@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus/core/identity.dart';
+import 'package:nexus/core/pair_scope.dart';
 import 'package:nexus/core/store.dart';
 import 'package:nexus/mesh/mesh_service.dart';
 
@@ -20,8 +22,9 @@ void main() {
 
   setUp(() async {
     tmp = await Directory.systemTemp.createTemp('nexus_cable');
-    storePc = NexusStore(explicitPath: '${tmp.path}/pc.json')..port = 53310
-        ..pairingEnabled = true;
+    storePc = NexusStore(explicitPath: '${tmp.path}/pc.json')
+      ..port = 53310
+      ..pairingEnabled = true;
     storePhone = NexusStore(explicitPath: '${tmp.path}/phone.json')
       ..port = 53311
       ..pairingEnabled = true;
@@ -75,13 +78,21 @@ void main() {
       code: session.code,
     );
     expect(result.ok, isTrue, reason: result.error);
+    // Round 59: memory and routines must be ticked with a fresh yes before a
+    // learned phrase is offered.
+    expect(await phone.setDeviceScopes('cable-pc',
+        {PairScope.memoryRoutines}, freshYes: true), isTrue);
 
-    final learned = Completer<void>();
-    phone.onLearnedPhraseReceived = (phrase, meaning, [from = '']) {
-      if (phrase == 'cable-hi' && meaning == 'cable-hello') {
-        if (!learned.isCompleted) learned.complete();
+    bool learnedOffered() => phone.pendingSyncOffers.any((offer) {
+      if (offer.kind.name != 'learned') return false;
+      try {
+        final Map<String, dynamic> raw =
+            jsonDecode(offer.payload) as Map<String, dynamic>;
+        return raw['phrase'] == 'cable-hi' && raw['meaning'] == 'cable-hello';
+      } catch (_) {
+        return false;
       }
-    };
+    });
 
     // Sever every address the PC could dial to the phone: it is only
     // reachable through the socket it opened toward the PC. TEST-NET-1
@@ -99,11 +110,13 @@ void main() {
       peer.address = '192.0.2.1';
       peer.addresses = ['192.0.2.1'];
       await pc.broadcastLearnedPhrase('cable-hi', 'cable-hello');
-      try {
-        await learned.future.timeout(const Duration(seconds: 1));
-        delivered = true;
-      } on TimeoutException {
-        // Heartbeat not there yet — re-sever the route and send again.
+      final deadline = DateTime.now().add(const Duration(seconds: 1));
+      while (DateTime.now().isBefore(deadline)) {
+        if (learnedOffered()) {
+          delivered = true;
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
       }
     }
     expect(

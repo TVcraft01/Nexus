@@ -164,7 +164,8 @@ class OnDeviceAiService
     TextGenerationBackend? backend,
   }) : _deviceModel = model,
        _fixedEngine = llm,
-       _backend = backend ??
+       _backend =
+           backend ??
            (defaultBackendFactory?.call(
                  model: model,
                  llm: llm,
@@ -201,7 +202,8 @@ class OnDeviceAiService
     DateTime Function()? clock,
     bool includeClock,
     bool includeMemory,
-  })? defaultBackendFactory;
+  })?
+  defaultBackendFactory;
 
   /// The underlying text generation engine.
   TextGenerationBackend get backend => _backend;
@@ -273,7 +275,7 @@ class OnDeviceAiService
       if (match == null) return null;
       return int.parse(match.group(1)!) * 1024;
     } on Object catch (error) {
-      debugPrint('AI: could not read available memory ($error)');
+      debugPrint('AI: could not read available memory (${error.runtimeType})');
       return null;
     }
   }
@@ -344,13 +346,9 @@ class OnDeviceAiService
   Stream<String> generateResponseStream(
     String prompt, {
     List<AiTurn> history = const <AiTurn>[],
-  }) =>
-      _backend.generateStream(prompt, history: history);
+  }) => _backend.generateStream(prompt, history: history);
 
   @override
-  Stream<String> generateStream(
-    String prompt, {
-    List<AiTurn>? history,
-  }) =>
+  Stream<String> generateStream(String prompt, {List<AiTurn>? history}) =>
       _backend.generateStream(prompt, history: history);
 }

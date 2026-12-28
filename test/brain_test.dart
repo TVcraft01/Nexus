@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:nexus/core/agent_tools.dart' show kUntrustedDataRule;
 import 'package:nexus/core/brain.dart';
 
 void main() {
@@ -79,7 +80,11 @@ void main() {
       [for (final m in messages) m['role']],
       ['system', 'user', 'assistant', 'user'],
     );
-    expect((messages.first as Map)['content'], 'You are Nexus.');
+    // The system turn keeps its persona and adds the untrusted-data rule.
+    expect(
+      (messages.first as Map)['content'],
+      'You are Nexus.\n\n$kUntrustedDataRule',
+    );
     expect((messages[3] as Map)['content'], 'how are you?');
     expect(chat.json!['stream'], false);
   });

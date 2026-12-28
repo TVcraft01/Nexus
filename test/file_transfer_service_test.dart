@@ -14,6 +14,7 @@ import 'package:nexus/core/file_link.dart' show FileSendResult;
 import 'package:nexus/core/pair_invite.dart' show PairIdentity;
 import 'package:nexus/core/paired_devices.dart';
 import 'package:nexus/mesh/file_transfer_service.dart';
+import 'package:nexus/core/link_tls.dart';
 
 /// One service, its folder, and the paired row that points at it.
 class _Peer {
@@ -118,6 +119,9 @@ Future<int> _post(
 }
 
 void main() {
+  // Legacy round-trip fixtures use plain HTTP + raw HttpClient helpers.
+  // Production TLS/pinning is tested in round6_attack_test.dart.
+  LinkTls.debugUsePlainHttp = true;
   late Directory root;
   late _Peer receiver;
   late _Peer sender;
@@ -126,6 +130,8 @@ void main() {
     root = Directory.systemTemp.createTempSync('nexus-tx-');
     receiver = await _peer('receiver-token-0123456789');
     sender = await _peer('sender-token-0123456789');
+    receiver.service.peerNameLookup = (String id) =>
+        id == PairIdentity.current.id ? 'Study laptop' : null;
   });
 
   tearDown(() async {
@@ -243,6 +249,10 @@ void main() {
   });
 
   test('a nonce is worth one request, not two', () async {
+    receiver.service.peerNameLookup = (String id) =>
+        (id == PairIdentity.current.id || id == 'sender-device-0001')
+            ? 'Sender'
+            : null;
     final File source = _source(root, 4096);
     final int size = source.lengthSync();
     final FileTransferHello hello = (await sender.service.hello(

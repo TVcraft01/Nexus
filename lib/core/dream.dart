@@ -134,12 +134,14 @@ class DreamPass {
       if (interpreter.interpret(meaning).outcome != InterpretOutcome.matched) {
         continue;
       }
-      out.add(DreamLearn(
-        phrase: phrase,
-        meaning: meaning,
-        source: bestSource,
-        count: e.value,
-      ));
+      out.add(
+        DreamLearn(
+          phrase: phrase,
+          meaning: meaning,
+          source: bestSource,
+          count: e.value,
+        ),
+      );
     }
     out.sort((a, b) {
       final byCount = b.count.compareTo(a.count);

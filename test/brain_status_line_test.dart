@@ -83,7 +83,12 @@ Widget _harness(MeshService mesh, LocalBrain brain) => MaterialApp(
 Directory _modelsDir({required bool withModel}) {
   final dir = Directory.systemTemp.createTempSync('nexus_status_line');
   if (withModel) {
-    File('${dir.path}/${kPhoneModel.name}.gguf').writeAsBytesSync([1, 2, 3]);
+    // A sparse file at the pinned size: presence checks the exact length.
+    final RandomAccessFile raf = File(
+      '${dir.path}/${kPhoneModel.name}.gguf',
+    ).openSync(mode: FileMode.write);
+    raf.truncateSync(kPhoneModel.bytes);
+    raf.closeSync();
   }
   return dir;
 }

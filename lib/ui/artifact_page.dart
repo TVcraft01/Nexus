@@ -14,7 +14,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import '../core/nexus_clipboard.dart';
 
 import '../core/artifacts.dart' show NexusArtifact;
 import 'local_files.dart' show saveLocalFileAs;
@@ -124,9 +124,7 @@ class _NexusArtifactPageState extends State<NexusArtifactPage> {
             tooltip: 'Copy',
             icon: const Icon(Icons.copy_rounded, size: 20),
             onPressed: () async {
-              await Clipboard.setData(
-                ClipboardData(text: widget.artifact.code),
-              );
+              await NexusClipboard.setSensitiveText(widget.artifact.code);
             },
           ),
         ],

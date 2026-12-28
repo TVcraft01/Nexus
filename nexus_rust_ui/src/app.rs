@@ -18,6 +18,7 @@ use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layou
 use crate::nexus::{self, ChatMessage, ChatSessionInfo, SplitBridge};
 
 use crate::command_router::{self, Command, Verdict};
+use crate::desktop::{approval_prompt_text, monotonic_ms, ApprovalInput};
 use crate::desktop_action::{self, DesktopEvent, Handle};
 use crate::icons::{draw_icon, Icon};
 use crate::screens::{compact_button, Screens, Tab};
@@ -34,8 +35,87 @@ enum BackendMsg {
 }
 
 #[derive(Clone)]
-struct DesktopCard {
+enum VoiceConfirmAction {
+    Command(Command),
+    Routine(crate::routines::Routine),
+    SpeakLine(String),
+}
+
+#[derive(Clone)]
+struct VoiceConfirm {
+    action: VoiceConfirmAction,
+    prompt: String,
+    handle: Arc<Handle>,
+    request_id: String,
+    action_label: String,
     target: String,
+    app: String,
+    reason: String,
+}
+
+/// The exact line the confirmation dialog shows. Every untrusted title or
+/// spoken phrase passes through one sanitizer so the card and any follow-up
+/// line always name the same target.
+fn voice_confirm_question(prompt: &str) -> String {
+    format!(
+        "Voice is not confirmed as TV. Allow \"{}\"?",
+        crate::desktop::display_text(prompt, 200)
+    )
+}
+
+/// Gate prompt for the voice confirmation card: names the request id, action,
+/// sanitized target, app and reason, using the same sanitizer as every Allow.
+fn voice_confirm_prompt_text(
+    request_id: &str,
+    action: &str,
+    target: &str,
+    app: &str,
+    reason: &str,
+) -> String {
+    format!(
+        "Voice is not confirmed as TV. {}",
+        approval_prompt_text(request_id, action, target, app, reason)
+    )
+}
+
+/// Spoken phrases that attempt to approve a pending voice confirmation. They
+/// still go through the request-id gate as a Voice input, which always refuses.
+fn is_spoken_approval_phrase(heard: &str) -> bool {
+    let n = heard
+        .trim()
+        .to_ascii_lowercase()
+        .replace(|c: char| !c.is_ascii_alphanumeric() && !c.is_whitespace(), " ");
+    let words: Vec<&str> = n.split_whitespace().collect();
+    if words.is_empty() || words.len() > 6 {
+        return false;
+    }
+    words.iter().any(|w| {
+        matches!(
+            *w,
+            "yes" | "yeah" | "yep" | "yup" | "ok" | "okay" | "allow" | "confirm"
+                | "confirmed" | "proceed" | "sure" | "accept"
+        )
+    })
+}
+
+fn is_spoken_deny_phrase(heard: &str) -> bool {
+    let n = heard
+        .trim()
+        .to_ascii_lowercase()
+        .replace(|c: char| !c.is_ascii_alphanumeric() && !c.is_whitespace(), " ");
+    let words: Vec<&str> = n.split_whitespace().collect();
+    words.len() <= 4
+        && words.iter().any(|w| {
+            matches!(*w, "no" | "nope" | "deny" | "cancel" | "stop" | "reject" | "refuse")
+        })
+}
+
+#[derive(Clone)]
+struct DesktopCard {
+    request_id: String,
+    action: String,
+    target: String,
+    app: String,
     path: String,
     image_size: (u32, u32),
     hit: [f32; 4],
@@ -72,6 +152,20 @@ pub struct NexusApp {
     composer_web: bool,
     composer_memory: bool,
 
+    // PC voice: open window, sound-alike dictionary, ducking and speech.
+    voice: crate::pc_voice::PcVoice,
+    clarify_mic: crate::pc_voice::ClarifyListen,
+    voice_dict: Option<crate::pc_voice::PcDictionary>,
+    duck: crate::ducking::VoiceDuck,
+    speech: crate::speech::Speech,
+    listener: crate::recognizer::PcListener,
+    routine_pending: Option<String>,
+    routine_queue: std::collections::VecDeque<String>,
+    routine_parts: Vec<String>,
+    routine_ok: bool,
+    routine_active: bool,
+    last_routine_check: Instant,
+
     // Local desktop actions: typed commands that act on this PC.
     desktop_tx: Sender<DesktopEvent>,
     desktop_rx: Receiver<DesktopEvent>,
@@ -80,6 +174,11 @@ pub struct NexusApp {
     desktop_texture: Option<(String, egui::TextureHandle)>,
     desktop_prompt: Option<String>,
     desktop_stopping: bool,
+    last_pointer_press: Option<(Pos2, u64)>,
+    local_command_owner: bool,
+    voice_confirm: Option<VoiceConfirm>,
+    typed_command: crate::typed_command::TypedCommandGate,
+    proactive: crate::proactive::ProactiveEngine,
 
     // Bench-only state.
     bench: bool,
@@ -101,6 +200,9 @@ pub struct NexusApp {
 
 impl NexusApp {
     pub fn new(cc: &eframe::CreationContext<'_>, bench: bool) -> Self {
+        crate::key_activity::start_watcher();
+        nexus::cleanup_stale_temp_files();
+        nexus::harden_documents_storage();
         load_saved_theme();
         let fonts = install_fonts(&cc.egui_ctx);
         apply_style(&cc.egui_ctx);
@@ -147,9 +249,25 @@ impl NexusApp {
         });
 
         let (desktop_tx, desktop_rx) = mpsc::channel::<DesktopEvent>();
+        let audio = crate::ducking::default_backend();
+        let screens = Screens::new();
+        let mic_on = screens.pc_microphone();
+        let mic_source = screens
+            .pc_microphone_source()
+            .unwrap_or_else(|| "auto".to_string());
+        crate::i18n::set_current(&screens.app_language());
+        let voice_language = screens.voice_language();
+        let mic_model = crate::recognizer::model_label_for(&voice_language);
+        let speech = crate::speech::Speech::new_with_audio(audio.clone());
+        speech.set_language(&voice_language);
+        crate::language::ensure_assets_async(&voice_language);
+        println!(
+            "NEXUS voice: microphone row \"Voice microphone on this PC\" state={} source={mic_source} language={voice_language} model={mic_model}",
+            if mic_on { "on" } else { "off" }
+        );
 
         Self {
-            screens: Screens::new(),
+            screens,
             chats,
             active_chat: active,
             thread,
@@ -175,6 +293,18 @@ impl NexusApp {
             image_cache: HashMap::new(),
             composer_web: nexus::read_pref_bool("composer_web_search_enabled").unwrap_or(false),
             composer_memory: nexus::read_pref_bool("composer_memory_enabled").unwrap_or(true),
+            voice: crate::pc_voice::PcVoice::new(),
+            clarify_mic: crate::pc_voice::ClarifyListen::new(),
+            voice_dict: None,
+            duck: crate::ducking::VoiceDuck::new(audio),
+            speech,
+            listener: crate::recognizer::PcListener::new(),
+            routine_pending: None,
+            routine_queue: std::collections::VecDeque::new(),
+            routine_parts: Vec::new(),
+            routine_ok: true,
+            routine_active: false,
+            last_routine_check: Instant::now(),
             desktop_tx,
             desktop_rx,
             desktop_handle: None,
@@ -182,6 +312,13 @@ impl NexusApp {
             desktop_texture: None,
             desktop_prompt: None,
             desktop_stopping: false,
+            last_pointer_press: None,
+            local_command_owner: false,
+            voice_confirm: None,
+            typed_command: crate::typed_command::TypedCommandGate::default(),
+            proactive: crate::proactive::ProactiveEngine::new(
+                crate::proactive::ProactiveEngine::default_log_path(),
+            ),
             bench,
             first_frame: None,
             first_frame_epoch_ms: None,
@@ -242,6 +379,13 @@ impl NexusApp {
                     if let Some(id) = self.active_chat.clone() {
                         nexus::append_reply_to_session(&id, &text, failed);
                     }
+                    let spoke_at = Instant::now();
+                    self.voice.note_spoke(spoke_at);
+                    let may_speak = nexus::read_pref_bool("nexus.voice.speakReplies").unwrap_or(true);
+                    if may_speak && !failed && self.speech.speak(&text) {
+                        self.duck.begin(spoke_at);
+                        self.listener.speech_started(spoke_at);
+                    }
                     let _ = prompt;
                     ctx.request_repaint();
                 }
@@ -250,7 +394,9 @@ impl NexusApp {
     }
 
     fn status(&mut self, text: impl Into<String>) {
-        self.home_status = Some((text.into(), Instant::now()));
+        let text = text.into();
+        let text = crate::i18n::tr(&text).into_owned();
+        self.home_status = Some((text, Instant::now()));
     }
 
     fn open_attach_sheet(&mut self) {
@@ -300,19 +446,406 @@ impl NexusApp {
         self.pending_attach = Some((stored, name, media.to_string()));
     }
 
-    fn poll_home_files(&mut self, ctx: &egui::Context) {
-        // Spoken desktop commands from the phone: the same router typed
-        // commands use, with the same safety and Allow card.
-        for command in self.screens.take_received_actions() {
-            let prompt = command.trim().to_string();
-            if prompt.is_empty() {
-                continue;
+    fn speak_line(&mut self, text: &str) -> bool {
+        self.speak_line_opens_window(text, true)
+    }
+
+    fn speak_line_opens_window(&mut self, text: &str, opens_window: bool) -> bool {
+        let now = Instant::now();
+        if opens_window {
+            self.voice.note_spoke(now);
+        }
+        let spoke = self.speech.speak(text);
+        if spoke {
+            self.duck.begin(now);
+            self.listener.speech_started(now);
+        }
+        spoke
+    }
+
+    /// Handles one spoken phrase (from the PC voice path or a paired phone).
+    fn handle_voice_phrase(&mut self, ctx: &egui::Context, heard: &str, authorized: bool) {
+        self.handle_voice_phrase_with_speaker(ctx, heard, authorized, None);
+    }
+
+    /// Handles one spoken phrase, with the speaker check for a local PC
+    /// microphone chunk (None for phone-forwarded commands).
+    fn handle_voice_phrase_with_speaker(
+        &mut self,
+        ctx: &egui::Context,
+        heard: &str,
+        authorized: bool,
+        speaker: Option<crate::proactive::VoiceMatch>,
+    ) {
+        let heard = heard.trim();
+        if heard.is_empty() {
+            return;
+        }
+        if self.handle_voice_while_confirming(ctx, heard) {
+            return;
+        }
+        // A wake word or command heard while the person is typing in another
+        // app is ignored, so Nexus never steals focus or types over them.
+        let typing = crate::key_activity::recently_typed(
+            crate::key_activity::now_ms(),
+            crate::key_activity::TYPING_WINDOW_MS,
+        );
+        if crate::key_activity::should_ignore_voice(authorized, typing) {
+            self.status("Ignored voice command while typing.".to_string());
+            ctx.request_repaint();
+            return;
+        }
+        // An enrolled voiceprint that says this is another speaker (or cannot
+        // check at all) refuses every local spoken command. A paired phone
+        // command arrives already authorized and has speaker None.
+        if !authorized {
+            if let Some(sp) = speaker.as_ref() {
+                if matches!(
+                    sp,
+                    crate::proactive::VoiceMatch::Other { .. }
+                        | crate::proactive::VoiceMatch::ModelUnavailable
+                ) {
+                    let line = "Voice not recognised. Not done.".to_string();
+                    self.push_local_line(line.clone(), true);
+                    self.status(line);
+                    ctx.request_repaint();
+                    return;
+                }
             }
-            let Some(parsed) = command_router::route(&prompt) else {
-                self.status(format!("Ignored voice command: {prompt}"));
+        }
+        let local_now = chrono::Local::now();
+        if let Some(sp) = speaker.as_ref() {
+            match self.proactive.handle_reply(heard, sp, local_now) {
+                crate::proactive::ReplyResult::NotPending
+                | crate::proactive::ReplyResult::Ignored => {}
+                crate::proactive::ReplyResult::Yes { action } => {
+                    self.run_proactive_action(ctx, action, heard);
+                    return;
+                }
+                crate::proactive::ReplyResult::Declined { .. }
+                | crate::proactive::ReplyResult::Dropped { .. } => {
+                    println!("NEXUS proactive: offer dropped, staying quiet");
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+        }
+        if let Some(sp) = speaker.as_ref() {
+            let (pre_wake, pre_core) = crate::pc_voice::split_wake_word(heard);
+            if !authorized
+                && !pre_wake
+                && self.proactive.settings().enabled
+                && crate::pc_voice::classify_open_question(&pre_core).is_none()
+                && crate::proactive::looks_like_loud_question(heard)
+            {
+                // A question said out loud for no one: offer once and stop
+                // before the normal command router can answer or refuse it.
+                let result = self.proactive.trigger_question(heard, sp, local_now);
+                self.handle_proactive_trigger(ctx, result);
+                return;
+            }
+        }
+        let now = Instant::now();
+        let (has_wake, core) = crate::pc_voice::split_wake_word(heard);
+        let open = self.voice.open_for_questions(now);
+        if authorized || has_wake || open || self.routine_pending.is_some() {
+            let mut pending = self.routine_pending.take();
+            let handling = crate::routines::handle_utterance(
+                &mut pending,
+                &core,
+                chrono::Local::now(),
+            );
+            self.routine_pending = pending;
+            if let Some(handling) = handling {
+                match handling {
+                    crate::routines::RoutineHandling::Reply(text) => {
+                        self.push_local_line(text.clone(), false);
+                        self.status(text.clone());
+                        self.speak_line(&text);
+                        ctx.request_repaint();
+                    }
+                    crate::routines::RoutineHandling::Run(routine) => {
+                        let gate = if authorized {
+                            crate::proactive::PcVoiceGate::Allow
+                        } else {
+                            crate::proactive::pc_voice_gate(speaker.as_ref(), true)
+                        };
+                        match gate {
+                            crate::proactive::PcVoiceGate::Allow => {
+                                self.start_routine(ctx, routine);
+                            }
+                            crate::proactive::PcVoiceGate::ConfirmOnScreen => {
+                                self.ask_voice_confirm(
+                                    ctx,
+                                    VoiceConfirmAction::Routine(routine),
+                                    "run that routine".to_string(),
+                                );
+                            }
+                            crate::proactive::PcVoiceGate::Refuse => {
+                                let line = "Voice not recognised. Not done.".to_string();
+                                self.push_local_line(line.clone(), true);
+                                self.status(line);
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        if self.voice_dict.is_none() {
+            self.voice_dict = Some(crate::pc_voice::PcDictionary::load());
+        }
+        let reply = {
+            let dict = self.voice_dict.as_ref().unwrap();
+            self.voice.handle(heard, now, dict, authorized)
+        };
+        for line in &reply.log_lines {
+            println!("{}", crate::pc_voice::redact_spoken_text(line));
+        }
+        match reply.kind {
+            crate::pc_voice::ReplyKind::Answer => {
+                self.clarify_mic.close();
+                let line = reply.spoken.unwrap_or_default();
+                self.push_local_line(line.clone(), false);
+                self.status(line.clone());
+                self.speak_line(&line);
+                ctx.request_repaint();
+            }
+            crate::pc_voice::ReplyKind::Blocked => {
+                self.clarify_mic.close();
+                let line = reply.spoken.unwrap_or_else(|| crate::pc_voice::BLOCKED_LINE.to_string());
+                self.push_local_line(line.clone(), true);
+                self.status(line.clone());
+                // A refusal is not an answer: do not reopen the follow-up window
+                // on every noisy sound the microphone hears.
+                self.speak_line_opens_window(&line, false);
+                ctx.request_repaint();
+            }
+            crate::pc_voice::ReplyKind::Ask => {
+                if let Some(question) = reply.spoken.or(reply.question) {
+                    self.push_local_line(question.clone(), false);
+                    self.status(question.clone());
+                    if self.voice.is_pending() {
+                        // Listen only after Nexus finishes reading the question,
+                        // or at once when there is no speech engine to wait for.
+                        let spoke = self.speak_line(&question);
+                        if spoke {
+                            self.clarify_mic.wait_for_speech_end();
+                        } else {
+                            self.clarify_mic.start_now(Instant::now());
+                        }
+                        println!(
+                            "NEXUS clarify: question \"[redacted]\" listening={}",
+                            if spoke { "after-speech" } else { "now" }
+                        );
+                    } else {
+                        self.clarify_mic.close();
+                        self.speak_line(&question);
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            crate::pc_voice::ReplyKind::Action => {
+                self.clarify_mic.close();
+                if let (Some(command), Some(line)) = (reply.command, reply.command_line) {
+                    let gate = if authorized {
+                        crate::proactive::PcVoiceGate::Allow
+                    } else {
+                        crate::proactive::pc_voice_gate(speaker.as_ref(), true)
+                    };
+                    match gate {
+                        crate::proactive::PcVoiceGate::Allow => {
+                            let owner = speaker.as_ref().map(|s| s.is_owner()).unwrap_or(false);
+                            self.run_local_command(ctx, command, line, owner);
+                        }
+                        crate::proactive::PcVoiceGate::ConfirmOnScreen => {
+                            self.ask_voice_confirm(
+                                ctx,
+                                VoiceConfirmAction::Command(command),
+                                line,
+                            );
+                        }
+                        crate::proactive::PcVoiceGate::Refuse => {
+                            let msg = "Voice not recognised. Not done.".to_string();
+                            self.push_local_line(msg.clone(), true);
+                            self.status(msg);
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+            crate::pc_voice::ReplyKind::VoiceAction => {
+                self.clarify_mic.close();
+                if let Some(line) = reply.spoken {
+                    let gate = if authorized {
+                        crate::proactive::PcVoiceGate::Allow
+                    } else {
+                        crate::proactive::pc_voice_gate(speaker.as_ref(), true)
+                    };
+                    match gate {
+                        crate::proactive::PcVoiceGate::Allow => {
+                            self.push_local_line(line.clone(), false);
+                            self.status(line.clone());
+                            self.speak_line(&line);
+                            ctx.request_repaint();
+                        }
+                        crate::proactive::PcVoiceGate::ConfirmOnScreen => {
+                            self.ask_voice_confirm(
+                                ctx,
+                                VoiceConfirmAction::SpeakLine(line.clone()),
+                                line,
+                            );
+                        }
+                        crate::proactive::PcVoiceGate::Refuse => {
+                            let msg = "Voice not recognised. Not done.".to_string();
+                            self.push_local_line(msg.clone(), true);
+                            self.status(msg);
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+            crate::pc_voice::ReplyKind::Chat => {
+                self.clarify_mic.close();
+                if has_wake {
+                    self.push_user_line(&core);
+                    self.send_to_model(ctx, core.clone());
+                } else {
+                    self.status(format!("Ignored voice command: {heard}"));
+                }
+            }
+            crate::pc_voice::ReplyKind::Routine | crate::pc_voice::ReplyKind::Ignored => {
+                // A dropped answer keeps the pending buttons and closes the mic;
+                // a plain ignored phrase has no clarification either way.
+                self.clarify_mic.close();
+                self.status(format!("Ignored voice command: {heard}"));
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn handle_proactive_trigger(
+        &mut self,
+        ctx: &egui::Context,
+        result: crate::proactive::TriggerResult,
+    ) {
+        if let crate::proactive::TriggerResult::Offer { line, .. } = result {
+            println!("NEXUS proactive: offer \"[redacted]\"");
+            let spoke = self.speak_line_opens_window(&line, false);
+            if spoke {
+                self.proactive.hold_silence_until_spoken();
+            } else {
+                self.proactive
+                    .on_speech_finished(chrono::Local::now());
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn run_proactive_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: crate::proactive::ProactiveAction,
+        heard: &str,
+    ) {
+        println!(
+            "NEXUS proactive: yes heard {} chars -> {action:?}",
+            heard.chars().count()
+        );
+        match action {
+            crate::proactive::ProactiveAction::AnswerQuestion { question } => {
+                self.push_user_line(&question);
+                self.send_to_model(ctx, question);
+            }
+            crate::proactive::ProactiveAction::TryAnotherWay { command } => {
+                let prompt = format!(
+                    "My command \"{command}\" failed twice. Help me do it another way."
+                );
+                self.push_user_line(&prompt);
+                self.send_to_model(ctx, prompt);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn note_proactive_command_result(
+        &mut self,
+        ctx: &egui::Context,
+        command: &str,
+        ok: bool,
+        owner: bool,
+    ) {
+        let speaker = if owner {
+            crate::proactive::VoiceMatch::Owner { score: 1.0 }
+        } else {
+            crate::proactive::VoiceMatch::NotChecked
+        };
+        let result = self
+            .proactive
+            .note_command_result(command, ok, &speaker, chrono::Local::now());
+        self.handle_proactive_trigger(ctx, result);
+    }
+
+    fn start_routine(&mut self, ctx: &egui::Context, routine: crate::routines::Routine) {
+        if self.routine_active || self.desktop_handle.is_some() {
+            return;
+        }
+        println!(
+            "NEXUS routine: run \"[redacted]\" steps={}",
+            routine.steps.len()
+        );
+        self.routine_queue.clear();
+        for step in &routine.steps {
+            if let Some(command) = step.params.get("command").and_then(|v| v.as_str()) {
+                let command = command.trim();
+                if !command.is_empty() {
+                    self.routine_queue.push_back(command.to_string());
+                }
+            }
+        }
+        self.routine_parts.clear();
+        self.routine_ok = true;
+        self.routine_active = true;
+        self.advance_routine(ctx);
+    }
+
+    fn advance_routine(&mut self, ctx: &egui::Context) {
+        if self.desktop_handle.is_some() {
+            return;
+        }
+        loop {
+            let Some(command) = self.routine_queue.pop_front() else {
+                if self.routine_active {
+                    self.routine_active = false;
+                    let summary = if self.routine_ok {
+                        format!("Done: {}.", self.routine_parts.join(", "))
+                    } else {
+                        format!("Partly done: {}.", self.routine_parts.join(", "))
+                    };
+                    self.push_local_line(summary.clone(), !self.routine_ok);
+                    self.status(summary.clone());
+                    self.speak_line(&summary);
+                    ctx.request_repaint();
+                }
+                return;
+            };
+            let Some(parsed) = command_router::route(&command) else {
+                self.routine_ok = false;
                 continue;
             };
-            self.run_local_command(ctx, parsed, prompt);
+            self.run_local_command(ctx, parsed, command, false);
+            return;
+        }
+    }
+
+    fn poll_home_files(&mut self, ctx: &egui::Context) {
+        // Spoken commands from the phone: the phone already required its wake
+        // word, so these are authorized, but they still use the same PC voice
+        // router, safety checks and Allow card.
+        let actions = self.screens.take_received_actions();
+        for action in actions {
+            self.handle_voice_phrase(ctx, &action.command, true);
         }
         for message in self.screens.take_home_toasts() {
             self.status(message);
@@ -350,11 +883,30 @@ impl NexusApp {
 
     fn send(&mut self, ctx: &egui::Context) {
         let prompt = self.input.trim().to_string();
-        // Local commands act on the desktop before any model is asked.
+        // Local commands act on the desktop before any model is asked. A
+        // near-match asks the same "Did you mean" question as the phone, and
+        // runs only after a typed yes.
         if self.pending_attach.is_none() && !prompt.is_empty() {
-            if let Some(command) = command_router::route(&prompt) {
-                self.run_local_command(ctx, command, prompt);
-                return;
+            match self.typed_command.handle(&prompt) {
+                crate::typed_command::TypedAction::Run { command, line } => {
+                    self.run_local_command(ctx, command, line, false);
+                    return;
+                }
+                crate::typed_command::TypedAction::Ask { question } => {
+                    self.input.clear();
+                    self.push_user_line(&prompt);
+                    self.push_local_line(question, false);
+                    ctx.request_repaint();
+                    return;
+                }
+                crate::typed_command::TypedAction::Cancel { reply } => {
+                    self.input.clear();
+                    self.push_user_line(&prompt);
+                    self.push_local_line(reply, false);
+                    ctx.request_repaint();
+                    return;
+                }
+                crate::typed_command::TypedAction::None => {}
             }
         }
         if self.thinking {
@@ -461,8 +1013,10 @@ impl NexusApp {
         self.thinking = true;
         self.pending_prompt = Some(prompt.clone());
         let tx = self.backend_tx.clone();
+        let voice_language = self.screens.voice_language();
         std::thread::spawn(move || {
-            let result = nexus::chat(&model, &prompt, &all_history);
+            let result =
+                nexus::chat_with_language(&model, &prompt, &all_history, &voice_language);
             let _ = tx.send(BackendMsg::Reply(result));
         });
         ctx.request_repaint();
@@ -487,17 +1041,252 @@ impl NexusApp {
         self.desktop_texture = None;
     }
 
-    fn run_local_command(&mut self, ctx: &egui::Context, command: Command, prompt: String) {
+    /// Handles any spoken phrase while a voice Allow prompt is open. A spoken
+    /// yes/allow is sent to the same request-id gate as ApprovalInput::Voice,
+    /// which always refuses; no spoken phrase can run the action or start a
+    /// desktop click that could press the on-screen Allow for the person.
+    fn handle_voice_while_confirming(&mut self, ctx: &egui::Context, heard: &str) -> bool {
+        let Some(pending) = self.voice_confirm.clone() else {
+            return false;
+        };
+        let now = monotonic_ms();
+        let session = crate::key_activity::approval_session_state(now);
+        if is_spoken_approval_phrase(heard) {
+            let message = match crate::desktop::voice_allow_attempt(
+                &pending.handle,
+                &pending.request_id,
+                now,
+                session,
+            ) {
+                Ok(()) => {
+                    // Defensive: if anything ever set Allow from speech, clear it
+                    // and do not run the action.
+                    pending.handle.expire_prompt();
+                    "A spoken answer cannot approve. Press Allow on screen.".to_string()
+                }
+                Err(rejection) => rejection.message().to_string(),
+            };
+            self.push_local_line(message.clone(), true);
+            self.status(message);
+            ctx.request_repaint();
+            return true;
+        }
+        if is_spoken_deny_phrase(heard) {
+            pending.handle.deny();
+            self.voice_confirm = None;
+            self.push_local_line("Not done.".to_string(), true);
+            self.status("Not done.".to_string());
+            ctx.request_repaint();
+            return true;
+        }
+        let message = "Answer the Allow prompt on screen first.".to_string();
+        self.status(message.clone());
+        self.push_local_line(message, true);
+        ctx.request_repaint();
+        true
+    }
+
+    fn ask_voice_confirm(
+        &mut self,
+        ctx: &egui::Context,
+        action: VoiceConfirmAction,
+        prompt: String,
+    ) {
+        // One confirmation at a time. A second request is refused instead of
+        // overwriting or merging with the prompt the person is reading.
+        if self.voice_confirm.is_some() {
+            self.status("Another confirmation is already open.".to_string());
+            ctx.request_repaint();
+            return;
+        }
+        let handle = Handle::new();
+        let request_id = handle.request_id();
+        let now = monotonic_ms();
+        handle.mark_prompt_shown(now);
+        let action_label = match &action {
+            VoiceConfirmAction::Command(_) => "perform a PC action",
+            VoiceConfirmAction::Routine(_) => "run a saved routine",
+            VoiceConfirmAction::SpeakLine(_) => "speak a line",
+        };
+        let target = prompt.clone();
+        let app = "Nexus PC voice";
+        let reason = "confirm this spoken request";
+        let gate_prompt = voice_confirm_prompt_text(
+            &request_id,
+            action_label,
+            &target,
+            app,
+            reason,
+        );
+        self.voice_confirm = Some(VoiceConfirm {
+            action,
+            prompt,
+            handle,
+            request_id,
+            action_label: action_label.to_string(),
+            target,
+            app: app.to_string(),
+            reason: reason.to_string(),
+        });
+        self.push_local_line(gate_prompt.clone(), false);
+        self.status(gate_prompt);
+        ctx.request_repaint();
+    }
+
+    fn show_voice_confirm(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.voice_confirm.clone() else {
+            return;
+        };
+        let now = monotonic_ms();
+        let session = crate::key_activity::approval_session_state(now);
+        match pending.handle.poll_decision(now, session) {
+            crate::desktop::PromptOutcome::Pending => {}
+            crate::desktop::PromptOutcome::Expired => {
+                self.voice_confirm = None;
+                let message = "The Allow prompt expired. Nothing was done.".to_string();
+                self.push_local_line(message.clone(), true);
+                self.status(message);
+                ctx.request_repaint();
+                return;
+            }
+            crate::desktop::PromptOutcome::Blocked(state) => {
+                self.voice_confirm = None;
+                let message = if state.locked {
+                    "The screen is locked. Allow was refused and the prompt expired."
+                } else {
+                    "The session is idle. Allow was refused and the prompt expired."
+                }
+                .to_string();
+                self.push_local_line(message.clone(), true);
+                self.status(message);
+                ctx.request_repaint();
+                return;
+            }
+            crate::desktop::PromptOutcome::Deny => {
+                self.voice_confirm = None;
+                return;
+            }
+            crate::desktop::PromptOutcome::Allow => {
+                // Only the fresh on-screen click below may approve and run.
+                pending.handle.expire_prompt();
+                self.voice_confirm = None;
+                let message = "Press Allow on screen to approve.".to_string();
+                self.push_local_line(message.clone(), true);
+                self.status(message);
+                ctx.request_repaint();
+                return;
+            }
+        }
+        let mut allow = false;
+        let mut allow_rect: Option<Rect> = None;
+        let mut deny = false;
+        egui::Window::new("Confirm voice action")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(voice_confirm_prompt_text(
+                    &pending.request_id,
+                    &pending.action_label,
+                    &pending.target,
+                    &pending.app,
+                    &pending.reason,
+                ));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let response = ui.button("Allow");
+                    if response.clicked() {
+                        allow = true;
+                        allow_rect = Some(response.rect);
+                    }
+                    if ui.button("Deny").clicked() {
+                        deny = true;
+                    }
+                });
+            });
+        if allow {
+            let now = monotonic_ms();
+            let pointer_released = ctx.input(|i| i.pointer.primary_released());
+            let input = match (pointer_released, allow_rect, self.last_pointer_press) {
+                (true, Some(rect), Some((pos, down_ms))) => ApprovalInput::Pointer {
+                    down_ms,
+                    up_ms: now,
+                    down_inside: rect.contains(pos),
+                    up_inside: true,
+                },
+                _ => ApprovalInput::Programmatic,
+            };
+            let session = crate::key_activity::approval_session_state(now);
+            match pending
+                .handle
+                .request_allow(&pending.request_id, input, now, session)
+            {
+                Ok(()) => {
+                    self.voice_confirm = None;
+                    match pending.action {
+                        VoiceConfirmAction::Command(command) => {
+                            self.run_local_command(ctx, command, pending.prompt, false);
+                        }
+                        VoiceConfirmAction::Routine(routine) => {
+                            self.start_routine(ctx, routine);
+                        }
+                        VoiceConfirmAction::SpeakLine(line) => {
+                            self.push_local_line(line.clone(), false);
+                            self.status(line.clone());
+                            self.speak_line(&line);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Err(rejection) => {
+                    let message = rejection.message().to_string();
+                    self.push_local_line(message.clone(), true);
+                    self.status(message);
+                    if matches!(
+                        rejection,
+                        crate::desktop::ApprovalRejection::Expired
+                            | crate::desktop::ApprovalRejection::Locked
+                            | crate::desktop::ApprovalRejection::Idle
+                            | crate::desktop::ApprovalRejection::WrongRequest
+                            | crate::desktop::ApprovalRejection::AlreadyDecided
+                            | crate::desktop::ApprovalRejection::Stopped
+                    ) {
+                        self.voice_confirm = None;
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        } else if deny {
+            pending.handle.deny();
+            self.voice_confirm = None;
+            self.push_local_line("Not done.".to_string(), true);
+            self.status("Not done.".to_string());
+            ctx.request_repaint();
+        }
+    }
+
+    fn run_local_command(
+        &mut self,
+        ctx: &egui::Context,
+        command: Command,
+        prompt: String,
+        owner: bool,
+    ) {
         if matches!(command, Command::Stop) {
             self.input.clear();
             if let Some(handle) = self.desktop_handle.as_ref() {
                 handle.stop();
-                self.push_local_line("Stopping.".to_string(), false);
+                self.push_local_line(crate::i18n::tr("Stopping.").to_string(), false);
             } else if self.desktop_card.is_some() {
                 self.close_desktop_card();
             } else {
                 self.push_local_line("Nothing is running.".to_string(), false);
             }
+            ctx.request_repaint();
+            return;
+        }
+        if self.voice_confirm.is_some() {
+            self.status("Answer the Allow prompt on screen first.".to_string());
             ctx.request_repaint();
             return;
         }
@@ -508,19 +1297,36 @@ impl NexusApp {
         self.push_user_line(&prompt);
         if let Verdict::Forbidden(reason) = command_router::check(&command) {
             self.push_local_line(format!("Not done: {reason}"), true);
+            self.note_proactive_command_result(ctx, &prompt, false, owner);
             return;
         }
         self.close_desktop_card();
+        self.local_command_owner = owner;
         self.desktop_prompt = Some(prompt);
         self.desktop_stopping = false;
         let handle = Handle::new();
         self.desktop_handle = Some(handle.clone());
         let tx = self.desktop_tx.clone();
         match command {
-            Command::Scroll { ticks } => desktop_action::start_scroll(tx, handle, ticks < 0),
+            Command::Scroll { ticks, target } => {
+                desktop_action::start_scroll(tx, handle, ticks, target)
+            }
+            Command::ScrollTop { target } => {
+                desktop_action::start_scroll_edge(tx, handle, true, target)
+            }
+            Command::ScrollBottom { target } => {
+                desktop_action::start_scroll_edge(tx, handle, false, target)
+            }
             Command::Open { app } => desktop_action::start_open(tx, handle, app),
-            Command::Click { text } => desktop_action::start_find(tx, handle, text, true),
-            Command::Find { text } => desktop_action::start_find(tx, handle, text, false),
+            Command::Click { text, target } => {
+                desktop_action::start_find(tx, handle, text, true, target)
+            }
+            Command::Find { text, target } => {
+                desktop_action::start_find(tx, handle, text, false, target)
+            }
+            Command::Type { text, target } => {
+                desktop_action::start_type(tx, handle, text, target)
+            }
             Command::Stop => {}
         }
         ctx.request_repaint();
@@ -531,7 +1337,10 @@ impl NexusApp {
             match event {
                 DesktopEvent::Preview(card) => {
                     self.desktop_card = Some(DesktopCard {
+                        request_id: card.request_id,
+                        action: card.action,
                         target: card.target,
+                        app: card.app,
                         path: card.path,
                         image_size: card.image_size,
                         hit: card.hit,
@@ -549,6 +1358,23 @@ impl NexusApp {
                 DesktopEvent::Done { text, ok, keep_card } => {
                     self.desktop_handle = None;
                     self.desktop_stopping = false;
+                    let proactive_prompt = self.desktop_prompt.clone().unwrap_or_default();
+                    let proactive_owner = self.local_command_owner;
+                    self.local_command_owner = false;
+                    if ok {
+                        if let Some(prompt) = self.desktop_prompt.as_deref() {
+                            crate::routines::record_action(prompt);
+                        }
+                    }
+                    if self.routine_active {
+                        if ok {
+                            self.routine_parts.push(
+                                text.trim().trim_end_matches('.').to_string(),
+                            );
+                        } else {
+                            self.routine_ok = false;
+                        }
+                    }
                     if keep_card {
                         if let Some(card) = self.desktop_card.as_mut() {
                             card.status = text.clone();
@@ -559,16 +1385,30 @@ impl NexusApp {
                         self.close_desktop_card();
                     }
                     self.push_local_line(text, !ok);
+                    if !proactive_prompt.is_empty() {
+                        self.note_proactive_command_result(
+                            ctx,
+                            &proactive_prompt,
+                            ok,
+                            proactive_owner,
+                        );
+                    }
+                    self.advance_routine(ctx);
                 }
                 DesktopEvent::NoMatch { query, window } => {
                     self.desktop_handle = None;
                     self.desktop_stopping = false;
                     self.close_desktop_card();
                     let prompt = self.desktop_prompt.take().unwrap_or_default();
+                    let proactive_owner = self.local_command_owner;
+                    self.local_command_owner = false;
                     self.push_local_line(
                         format!("No control with '{query}' in {window}. Asking the model."),
                         false,
                     );
+                    if !prompt.is_empty() {
+                        self.note_proactive_command_result(ctx, &prompt, false, proactive_owner);
+                    }
                     if !self.thinking && !prompt.is_empty() {
                         self.send_to_model(ctx, prompt);
                     }
@@ -594,6 +1434,7 @@ impl NexusApp {
         let texture = self.desktop_texture.as_ref().map(|(_, tex)| tex.clone());
         let busy = self.desktop_handle.is_some();
         let mut do_allow = false;
+        let mut allow_click_rect: Option<Rect> = None;
         let mut do_deny = false;
         let mut do_stop = false;
         let mut do_close = false;
@@ -612,7 +1453,7 @@ impl NexusApp {
                         ui.set_width(card_w);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!("Desktop: {}", card.target))
+                                RichText::new(format!("Desktop: {}", crate::desktop::display_text(&card.target, 80)))
                                     .font(FontId::new(
                                         13.5,
                                         FontFamily::Name(self.fonts.semibold.clone().into()),
@@ -676,19 +1517,38 @@ impl NexusApp {
                         ui.add_space(6.0);
                         if busy && !card.close_only {
                             if let Some(reason) = card.needs_allow.as_ref() {
+                                let prompt = approval_prompt_text(
+                                    &card.request_id,
+                                    &card.action,
+                                    &card.target,
+                                    &card.app,
+                                    reason,
+                                );
                                 ui.label(
-                                    RichText::new(format!("This will {reason}. Allow?"))
+                                    RichText::new(prompt)
                                         .font(FontId::new(
-                                            13.5,
+                                            13.0,
                                             FontFamily::Name(self.fonts.regular.clone().into()),
                                         ))
                                         .color(p_text_strong()),
                                 );
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
-                                    if compact_button(ui, &self.fonts, "Allow", true, 96.0, true)
-                                    {
+                                    let response = ui.add(
+                                        egui::Button::new(
+                                            RichText::new(crate::i18n::tr("Allow"))
+                                                .font(FontId::new(
+                                                    14.0,
+                                                    FontFamily::Name(self.fonts.semibold.clone().into()),
+                                                ))
+                                                .color(p_on_accent()),
+                                        )
+                                        .fill(p_accent())
+                                        .min_size(egui::vec2(96.0, 36.0)),
+                                    );
+                                    if response.clicked() {
                                         do_allow = true;
+                                        allow_click_rect = Some(response.rect);
                                     }
                                     ui.add_space(6.0);
                                     if compact_button(ui, &self.fonts, "Deny", false, 96.0, true) {
@@ -711,7 +1571,23 @@ impl NexusApp {
             });
         if do_allow {
             if let Some(handle) = self.desktop_handle.as_ref() {
-                handle.allow();
+                let now = monotonic_ms();
+                let pointer_released = ctx.input(|i| i.pointer.primary_released());
+                let input = match (pointer_released, allow_click_rect, self.last_pointer_press) {
+                    (true, Some(rect), Some((pos, down_ms))) => ApprovalInput::Pointer {
+                        down_ms,
+                        up_ms: now,
+                        down_inside: rect.contains(pos),
+                        up_inside: true,
+                    },
+                    _ => ApprovalInput::Programmatic,
+                };
+                let session = crate::key_activity::approval_session_state(now);
+                if let Err(rejection) =
+                    handle.request_allow(&handle.request_id(), input, now, session)
+                {
+                    self.status(rejection.message().to_string());
+                }
             }
         }
         if do_deny {
@@ -866,7 +1742,7 @@ impl NexusApp {
                             );
                             ui.add_space(10.0);
                             ui.label(
-                                RichText::new("Nexus")
+                                RichText::new(crate::i18n::tr("Nexus"))
                                     .font(FontId::new(
                                         16.0,
                                         FontFamily::Name(self.fonts.semibold.clone().into()),
@@ -924,7 +1800,7 @@ impl NexusApp {
                             ui.painter().text(
                                 egui::pos2(row_rect.left() + 43.0, row_rect.center().y),
                                 egui::Align2::LEFT_CENTER,
-                                label,
+                                crate::i18n::tr(label),
                                 FontId::new(
                                     14.5,
                                     FontFamily::Name(if selected {
@@ -949,7 +1825,7 @@ impl NexusApp {
                         ui.horizontal(|ui| {
                             ui.add_space(20.0);
                             ui.label(
-                                RichText::new("CHATS")
+                                RichText::new(crate::i18n::tr("CHATS"))
                                     .font(FontId::new(
                                         12.0,
                                         FontFamily::Name(self.fonts.semibold.clone().into()),
@@ -1029,19 +1905,25 @@ impl NexusApp {
                             ui.add_space(14.0);
                             ui.horizontal(|ui| {
                                 ui.add_space(20.0);
-                                ui.label(
-                                    RichText::new("Chats stay here unless synced.")
-                                        .font(FontId::new(11.5, FontFamily::Name(self.fonts.regular.clone().into())))
-                                        .color(p_text_muted()),
-                                );
+                                ui.scope(|ui| {
+                                    ui.set_max_width((SIDEBAR_WIDTH - 40.0).max(80.0));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(crate::i18n::tr("Chats stay here unless synced."))
+                                                .font(FontId::new(11.5, FontFamily::Name(self.fonts.regular.clone().into())))
+                                                .color(p_text_muted()),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
                             });
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.add_space(20.0);
                                 let core_label = if self.bridge_ok {
-                                    "Split core: connected"
+                                    crate::i18n::tr("Split core: connected")
                                 } else {
-                                    "Split core: off"
+                                    crate::i18n::tr("Split core: off")
                                 };
                                 ui.label(
                                     RichText::new(core_label)
@@ -1083,7 +1965,7 @@ impl NexusApp {
                                 .find(|s| Some(&s.id) == self.active_chat.as_ref())
                                 .map(|s| s.title.trim().to_string())
                                 .filter(|t| !t.is_empty())
-                                .unwrap_or_else(|| "New chat".to_string());
+                                .unwrap_or_else(|| crate::i18n::tr("New chat").into_owned());
                             ui.label(
                                 RichText::new(truncate_for_row(&title, 36))
                                     .font(FontId::new(
@@ -1098,7 +1980,7 @@ impl NexusApp {
                                 } else if let Some(model) = &self.selected_model {
                                     format!("This PC · {model}")
                                 } else {
-                                    "No model installed".to_string()
+                                    crate::i18n::tr("No model installed").into_owned()
                                 };
                                 let has_model = self.selected_model.is_some();
                                 let chip = egui::Frame::new()
@@ -1147,7 +2029,7 @@ impl NexusApp {
                                                             RichText::new(
                                                                 self.list_error
                                                                     .as_deref()
-                                                                    .unwrap_or("No models from Ollama"),
+                                                                    .unwrap_or(&crate::i18n::tr("No models from Ollama")),
                                                             )
                                                             .size(12.5)
                                                             .color(p_text_muted()),
@@ -1196,6 +2078,36 @@ impl NexusApp {
                 let width = ui.available_width();
                 let column = width.min(CONTENT_WIDTH);
                 let gap = ((width - column) / 2.0).max(0.0);
+                if self.voice.is_pending() {
+                    let options = self.voice.pending_options();
+                    let listening = self.clarify_mic.is_listening(Instant::now());
+                    let mut picked: Option<String> = None;
+                    ui.horizontal(|ui| {
+                        ui.add_space(gap);
+                        if listening {
+                            ui.label(
+                                RichText::new("Listening…")
+                                    .font(FontId::new(12.0, FontFamily::Name(self.fonts.semibold.clone().into())))
+                                    .color(p_accent()),
+                            );
+                            ui.add_space(8.0);
+                        }
+                        for option in &options {
+                            let w = ((option.chars().count() as f32) * 8.0 + 32.0).max(84.0);
+                            if compact_button(ui, &self.fonts, option, false, w, true) {
+                                picked = Some(option.clone());
+                            }
+                            ui.add_space(6.0);
+                        }
+                        if compact_button(ui, &self.fonts, "Cancel", false, 84.0, true) {
+                            picked = Some("cancel".to_string());
+                        }
+                    });
+                    if let Some(answer) = picked {
+                        self.handle_voice_phrase(ui.ctx(), &answer, false);
+                    }
+                    ui.add_space(4.0);
+                }
                 if let Some((_, name, media)) = &self.pending_attach {
                     let label = if media == "image" {
                         format!("Photo: {name}")
@@ -1251,7 +2163,7 @@ impl NexusApp {
                             let field = ui.add_sized(
                                 egui::vec2(field_width, 44.0),
                                 egui::TextEdit::singleline(&mut self.input)
-                                    .hint_text("Message Nexus")
+                                    .hint_text(crate::i18n::tr("Message Nexus"))
                                     .frame(egui::Frame::NONE)
                                     .font(FontId::new(
                                         15.0,
@@ -1340,7 +2252,7 @@ impl NexusApp {
                                 if thinking {
                                     draw_assistant(
                                         ui,
-                                        "Nexus is thinking…",
+                                        &crate::i18n::tr("Nexus is thinking…"),
                                         fonts,
                                         p_highlight(),
                                         true,
@@ -1352,7 +2264,7 @@ impl NexusApp {
                                     ui.add_space(40.0);
                                     ui.vertical_centered(|ui| {
                                         ui.label(
-                                            RichText::new("Hey, what do you need?")
+                                            RichText::new(crate::i18n::tr("Hey, what do you need?"))
                                                 .font(FontId::new(
                                                     27.0,
                                                     FontFamily::Name(fonts.semibold.clone().into()),
@@ -1362,9 +2274,9 @@ impl NexusApp {
                                         ui.add_space(8.0);
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(
+                                                RichText::new(crate::i18n::tr(
                                                     "Ask me anything. Your devices answer directly — no account, no cloud.",
-                                                )
+                                                ))
                                                 .font(FontId::new(
                                                     15.0,
                                                     FontFamily::Name(fonts.regular.clone().into()),
@@ -1413,7 +2325,7 @@ impl NexusApp {
                             ui.set_width(sheet_w);
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("Add to chat")
+                                    RichText::new(crate::i18n::tr("Add to chat"))
                                         .font(FontId::new(16.0, FontFamily::Name(self.fonts.semibold.clone().into())))
                                         .color(p_text_strong()),
                                 );
@@ -1472,7 +2384,11 @@ impl NexusApp {
         }
 
         if let Some(kind) = self.attach_picker {
-            let title = if kind == "gallery" { "Choose a photo" } else { "Choose a file" };
+            let title = if kind == "gallery" {
+                crate::i18n::tr("Choose a photo")
+            } else {
+                crate::i18n::tr("Choose a file")
+            };
             let mut picked: Option<PathBuf> = None;
             let mut cancel = false;
             let entries = &self.attach_entries;
@@ -1498,7 +2414,7 @@ impl NexusApp {
                     if entries.is_empty() {
                         ui.add(
                             egui::Label::new(
-                                RichText::new("No matching files in Documents, Downloads, Pictures or Desktop.")
+                                RichText::new(crate::i18n::tr("No matching files in Documents, Downloads, Pictures or Desktop."))
                                     .font(FontId::new(13.0, FontFamily::Name(self.fonts.regular.clone().into())))
                                     .color(p_text_muted()),
                             )
@@ -1583,7 +2499,7 @@ impl NexusApp {
                     ui.set_width(panel_w);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Send to another device")
+                            RichText::new(crate::i18n::tr("Send to another device"))
                                 .font(FontId::new(18.0, FontFamily::Name(self.fonts.semibold.clone().into())))
                                 .color(p_text_strong()),
                         );
@@ -1595,7 +2511,7 @@ impl NexusApp {
                     });
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Pick a device to send this file to.")
+                        RichText::new(crate::i18n::tr("Pick a device to send this file to."))
                             .font(FontId::new(13.0, FontFamily::Name(self.fonts.regular.clone().into())))
                             .color(p_text_muted()),
                     );
@@ -1603,7 +2519,7 @@ impl NexusApp {
                     if peers.is_empty() {
                         ui.add(
                             egui::Label::new(
-                                RichText::new("No paired device yet. Pair a device in Devices first.")
+                                RichText::new(crate::i18n::tr("No paired device yet. Pair a device in Devices first."))
                                     .font(FontId::new(13.0, FontFamily::Name(self.fonts.regular.clone().into())))
                                     .color(p_text_muted()),
                             )
@@ -1713,6 +2629,7 @@ fn sheet_close_button(ui: &mut egui::Ui) -> bool {
 }
 
 fn attach_tile(ui: &mut egui::Ui, fonts: &Fonts, label: &str, icon: Icon, width: f32) -> bool {
+    let label = crate::i18n::tr(label);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 68.0), egui::Sense::click());
     let painter = ui.painter().clone();
     let hovered = response.hovered();
@@ -1744,6 +2661,8 @@ fn attach_tile(ui: &mut egui::Ui, fonts: &Fonts, label: &str, icon: Icon, width:
 }
 
 fn attach_toggle_row(ui: &mut egui::Ui, fonts: &Fonts, title: &str, subtitle: &str, on: &mut bool) {
+    let title = crate::i18n::tr(title);
+    let subtitle = crate::i18n::tr(subtitle);
     let width = ui.available_width().max(80.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 52.0), egui::Sense::click());
     let painter = ui.painter().clone();
@@ -1779,10 +2698,86 @@ impl eframe::App for NexusApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         apply_egui_visuals(&ctx);
+        crate::i18n::set_current(&self.screens.app_language());
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            let pos = ctx.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos()));
+            self.last_pointer_press = pos.map(|p| (p, monotonic_ms()));
+        }
         let now = Instant::now();
+        if self.speech.poll_finished() {
+            let now = Instant::now();
+            self.duck.end(now);
+            self.listener.speech_ended(now);
+            self.voice.note_speech_ended(now);
+            self.proactive.on_speech_finished(chrono::Local::now());
+            if self.clarify_mic.on_speech_end(now) {
+                if self.voice.is_pending() {
+                    println!("NEXUS clarify: speech ended — listening");
+                } else {
+                    self.clarify_mic.close();
+                }
+                ctx.request_repaint();
+            }
+        }
+        if self.clarify_mic.tick(now) {
+            println!("NEXUS clarify: silence — buttons stay");
+            ctx.request_repaint();
+        }
+        if self.duck.tick(Instant::now()) {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        if self.speech.is_speaking() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        self.voice.listening = self.screens.pc_listening();
+        let voice_language = self.screens.voice_language();
+        self.voice.language = voice_language.clone();
+        self.speech.set_language(&voice_language);
+        self.listener.set_language(&voice_language);
+        let clarify_listening =
+            self.voice.is_pending() && self.clarify_mic.is_listening(now);
+        let mic_on = self.screens.pc_microphone() || clarify_listening;
+        self.listener.set_source(self.screens.pc_microphone_source());
+        self.listener.set_enabled(mic_on);
+        let proactive_settings = self.screens.proactive_settings();
+        self.proactive.set_settings(proactive_settings);
+        // Speaker check is always on for local mic input: no voiceprint is a
+        // cheap NoVoiceprint result, and an enrolled voiceprint must guard the
+        // command path even when proactive help is off.
+        self.listener.set_speaker_check(true);
+        if self.proactive.tick(chrono::Local::now()).is_some() {
+            println!("NEXUS proactive: offer dropped after 6s silence");
+            ctx.request_repaint();
+        }
+        if mic_on || self.voice.is_pending() || self.proactive.has_pending() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        for heard in self.listener.poll_heard() {
+            if self.listener.can_listen_at(Instant::now()) && !self.speech.is_speaking() {
+                self.handle_voice_phrase_with_speaker(
+                    &ctx,
+                    &heard.text,
+                    false,
+                    Some(heard.speaker),
+                );
+            }
+        }
         self.poll_backend(&ctx);
         self.bench_frame(&ctx, now);
         self.screens.poll_mesh(&ctx);
+        if self.routine_pending.is_none()
+            && !self.routine_active
+            && self.last_routine_check.elapsed() > Duration::from_secs(15)
+        {
+            self.last_routine_check = Instant::now();
+            if let Some(offer) = crate::routines::offer_due(chrono::Local::now()) {
+                println!("NEXUS routine: offer \"[redacted]\"");
+                self.routine_pending = Some(offer.id);
+                self.push_local_line(offer.line.clone(), false);
+                self.status(offer.line.clone());
+                self.speak_line(&offer.line);
+            }
+        }
         self.poll_home_files(&ctx);
         // Typing on the keyboard cancels a running action, like Stop.
         // Moving the mouse never does.
@@ -1800,7 +2795,7 @@ impl eframe::App for NexusApp {
                 }
                 if !self.desktop_stopping {
                     self.desktop_stopping = true;
-                    self.push_local_line("Stopping.".to_string(), false);
+                    self.push_local_line(crate::i18n::tr("Stopping.").to_string(), false);
                 }
             }
         }
@@ -1835,8 +2830,10 @@ impl eframe::App for NexusApp {
             );
         }
         self.screens.show_clipboard_overlay(&ctx, &self.fonts);
+        self.screens.show_sync_notice_overlay(&ctx, &self.fonts);
         self.show_home_overlays(&ctx);
         self.show_desktop_card(&ctx);
+        self.show_voice_confirm(&ctx);
         if self.desktop_handle.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -2280,10 +3277,24 @@ fn install_fonts(ctx: &egui::Context) -> Fonts {
             );
         }
     }
-    let fallbacks: Vec<String> = ["Ubuntu-Light", "egui-icons"]
-    .iter()
-    .map(|name| (*name).to_string())
-    .collect();
+    // Script fallbacks for language names and translated UI text. Loaded from
+    // the system font folders when present; other systems keep the built-ins.
+    let mut fallbacks: Vec<String> = vec!["Ubuntu-Light".to_string()];
+    for (name, path, index) in [
+        ("NotoDevanagari", "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf", 0),
+        ("NotoArabic", "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf", 0),
+        ("NotoCJKJP", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0),
+        ("NotoCJKSC", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
+    ] {
+        if let Ok(bytes) = fs::read(path) {
+            fonts.font_data.insert(
+                name.to_string(),
+                std::sync::Arc::new(egui::FontData::from_blob(std::sync::Arc::new(bytes), index)),
+            );
+            fallbacks.push(name.to_string());
+        }
+    }
+    fallbacks.push("egui-icons".to_string());
     let mut regular_family = Vec::new();
     if fonts.font_data.contains_key(&regular_name) {
         regular_family.push(regular_name.clone());
@@ -2340,4 +3351,174 @@ fn apply_style(ctx: &egui::Context) {
         );
         style.animation_time = 0.0;
     });
+}
+
+#[cfg(test)]
+mod r56_confirmation_tests {
+    use super::voice_confirm_question;
+    use crate::desktop::display_text;
+
+    #[test]
+    fn r56_voice_confirmation_shows_same_sanitized_target_name() {
+        let long = format!("Very long window title {}", "x".repeat(300));
+        let shown = voice_confirm_question(&long);
+        assert!(shown.starts_with("Voice is not confirmed as TV. Allow \""));
+        assert!(shown.ends_with("\"?"));
+        assert!(shown.contains('…'));
+        assert!(!shown.contains('\n'));
+        assert_eq!(shown, voice_confirm_question(&long));
+        let look = "Pay\u{202e}Pal\u{200b} Settings";
+        assert_eq!(
+            voice_confirm_question(look),
+            "Voice is not confirmed as TV. Allow \"PayPal Settings\"?"
+        );
+        let target = display_text(look, 80);
+        assert_eq!(voice_confirm_question(&target), voice_confirm_question(look));
+        let a = voice_confirm_question("click Save in Files");
+        let b = voice_confirm_question("click Delete in Files");
+        assert_ne!(a, b);
+        assert!(!a.contains("Delete"));
+        assert!(!b.contains("Save"));
+    }
+    #[test]
+    #[ignore = "takes a real screenshot of the active desktop window"]
+    fn r56_live_desktop_screenshot_is_private_and_deleted_after_stop() {
+        use crate::desktop::WindowTarget;
+        use crate::desktop_action::{self, DesktopEvent};
+        use std::sync::mpsc;
+        use std::time::Duration;
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let (tx, rx) = mpsc::channel();
+        let handle = crate::desktop::Handle::new();
+        desktop_action::start_find(
+            tx,
+            handle.clone(),
+            "Files".to_string(),
+            true,
+            WindowTarget::Active,
+        );
+        let mut preview_path = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for the real preview");
+            match rx.recv_timeout(left).expect("desktop action event") {
+                DesktopEvent::Preview(card) => {
+                    let path = std::path::PathBuf::from(&card.path);
+                    let meta = std::fs::metadata(&path).expect("preview file exists");
+                    #[cfg(unix)]
+                    {
+                        assert_eq!(meta.permissions().mode() & 0o777, 0o600, "file mode");
+                        let dir = std::fs::metadata(path.parent().unwrap()).expect("dir");
+                        assert_eq!(dir.permissions().mode() & 0o777, 0o700, "folder mode");
+                    }
+                    assert!(meta.len() > 1000, "real PNG has bytes");
+                    preview_path = Some(path);
+                    handle.stop();
+                }
+                DesktopEvent::Done { .. } => break,
+                DesktopEvent::Status { .. } | DesktopEvent::NoMatch { .. } => {}
+            }
+        }
+        let path = preview_path.expect("a real preview was created through the action path");
+        assert!(!path.exists(), "preview must be removed after Stop/use: {}", path.display());
+    }
+
+    #[test]
+    fn r57_desktop_prompt_tells_person_request_action_window_app_and_reason() {
+        let shown = crate::desktop::approval_prompt_text(
+            "req-9",
+            "click 'Save'",
+            "Invoice - Editor",
+            "code",
+            "change a security setting",
+        );
+        assert!(shown.contains("Request #req-9"), "{shown}");
+        assert!(shown.contains("click 'Save'"), "{shown}");
+        assert!(shown.contains("Invoice - Editor"), "{shown}");
+        assert!(shown.contains("(code)"), "{shown}");
+        assert!(shown.contains("change a security setting"), "{shown}");
+        assert!(shown.ends_with("Allow?"), "{shown}");
+    }
+
+    #[test]
+    fn r58_voice_confirm_prompt_names_request_action_window_app_and_reason() {
+        use super::voice_confirm_prompt_text;
+        let shown = voice_confirm_prompt_text(
+            "req-58",
+            "click 'Save'",
+            "Pay\u{202e}Pal\u{200b} Invoice",
+            "browser",
+            "confirm a payment",
+        );
+        assert!(shown.starts_with("Voice is not confirmed as TV. "), "{shown}");
+        assert!(shown.contains("Request #req-58"), "{shown}");
+        assert!(shown.contains("click 'Save'"), "{shown}");
+        assert!(shown.contains("PayPal Invoice"), "{shown}");
+        assert!(!shown.contains('\u{202e}') && !shown.contains('\u{200b}'), "{shown}");
+        assert!(shown.contains("(browser)"), "{shown}");
+        assert!(shown.contains("confirm a payment"), "{shown}");
+        assert!(shown.ends_with("Allow?"), "{shown}");
+    }
+
+    #[test]
+    fn r58_spoken_yes_and_allow_go_to_voice_gate_and_never_set_allow() {
+        use super::{is_spoken_approval_phrase, is_spoken_deny_phrase};
+        use crate::desktop::{
+            voice_allow_attempt, ApprovalInput, ApprovalRejection, Handle, PromptOutcome,
+            SessionState,
+        };
+        for phrase in [
+            "yes",
+            "Yes!",
+            "allow",
+            "Nexus allow",
+            "click Allow",
+            "press yes",
+            "confirm",
+            "okay do it",
+        ] {
+            assert!(is_spoken_approval_phrase(phrase), "{phrase:?}");
+            let handle = Handle::with_approval_window(5_000, 100);
+            handle.mark_prompt_shown(1_000);
+            let id = handle.request_id();
+            assert_eq!(
+                voice_allow_attempt(&handle, &id, 1_200, SessionState::awake()),
+                Err(ApprovalRejection::Voice),
+                "{phrase:?} must not approve"
+            );
+            assert_eq!(handle.answer(), None, "{phrase:?} must not set Allow");
+            assert_eq!(
+                handle.poll_decision(1_210, SessionState::awake()),
+                PromptOutcome::Pending
+            );
+        }
+        assert!(is_spoken_deny_phrase("no"));
+        assert!(is_spoken_deny_phrase("stop"));
+        assert!(!is_spoken_approval_phrase("open calculator"));
+        // The only approval input is a fresh on-screen pointer gesture.
+        let handle = Handle::with_approval_window(5_000, 100);
+        handle.mark_prompt_shown(1_000);
+        let id = handle.request_id();
+        assert!(handle
+            .request_allow(
+                &id,
+                ApprovalInput::Pointer {
+                    down_ms: 1_200,
+                    up_ms: 1_210,
+                    down_inside: true,
+                    up_inside: true,
+                },
+                1_220,
+                SessionState::awake(),
+            )
+            .is_ok());
+        assert_eq!(
+            handle.poll_decision(1_230, SessionState::awake()),
+            PromptOutcome::Allow
+        );
+    }
+
 }

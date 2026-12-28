@@ -30,7 +30,9 @@ Map<String, Object?> planJsonSchema(ToolRegistry registry) {
       'goal': <String, Object?>{'type': 'string'},
       'steps': <String, Object?>{
         'type': 'array',
-        'items': <String, Object?>{'anyOf': <Object?>[for (final tool in tools) _stepSchema(tool)]},
+        'items': <String, Object?>{
+          'anyOf': <Object?>[for (final tool in tools) _stepSchema(tool)],
+        },
       },
       'questions': <String, Object?>{
         'type': 'array',

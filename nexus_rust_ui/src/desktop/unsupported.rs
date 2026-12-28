@@ -1,5 +1,5 @@
-//! Placeholder backend for platforms that do not have a native backend yet.
-//! It keeps the shared action layer compiling cleanly on Windows and macOS.
+//! Placeholder backend for Windows and macOS.
+//! It keeps the shared action layer compiling cleanly on those systems.
 
 use std::path::Path;
 use std::sync::mpsc::Receiver;
@@ -20,15 +20,23 @@ impl DesktopBackend for Unsupported {
         self
     }
 
-    fn target_window(&self) -> Result<WindowInfo, String> {
+    fn windows(&self) -> Result<Vec<WindowInfo>, String> {
         Err(NO_BACKEND.to_string())
     }
 
-    fn ensure_on_screen(&self, _win: &WindowInfo) -> Result<(), String> {
+    fn active_workspace(&self) -> Result<String, String> {
         Err(NO_BACKEND.to_string())
     }
 
-    fn covered_by_nexus(&self, _x: i32, _y: i32) -> bool {
+    fn focus_window(&self, _win: &WindowInfo) -> Result<(), String> {
+        Err(NO_BACKEND.to_string())
+    }
+
+    fn focus_workspace(&self, _workspace: &str) -> Result<(), String> {
+        Err(NO_BACKEND.to_string())
+    }
+
+    fn covered_by_nexus(&self, _win: &WindowInfo, _x: i32, _y: i32) -> bool {
         false
     }
 

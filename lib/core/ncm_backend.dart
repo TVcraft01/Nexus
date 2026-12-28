@@ -11,10 +11,9 @@ class NcmBackend implements TextGenerationBackend {
   const NcmBackend();
 
   @override
-  Stream<String> generateStream(
-    String prompt, {
-    List<AiTurn>? history,
-  }) {
-    throw UnimplementedError('NCM backend is not yet available on this device.');
+  Stream<String> generateStream(String prompt, {List<AiTurn>? history}) {
+    throw UnimplementedError(
+      'NCM backend is not yet available on this device.',
+    );
   }
 }

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Gesture-only service: no event types are requested, no window content can
+     be read, and the empty onAccessibilityEvent handler discards anything the
+     system still sends. This is the narrowest scope Android allows for swipe,
+     Back and Home dispatch. -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="false"
+    android:description="@string/accessibility_service_description" />

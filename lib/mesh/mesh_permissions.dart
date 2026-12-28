@@ -22,9 +22,167 @@ mixin _MeshPermissions on _MeshBase {
   Set<NexusPermission> grantedPermissions(String deviceId) =>
       store.grantedPermissions(deviceId);
 
-  /// Whether [deviceId] may use [permission] on this device.
+  /// Whether [deviceId] may use [permission] on this device. A device with
+  /// an explicit scope record is judged by its six tick boxes.
   bool hasPermission(String deviceId, NexusPermission permission) =>
-      store.hasPermission(deviceId, permission);
+      store.hasScopedPermission(deviceId, permission);
+
+  /// The tick boxes in force for [deviceId] on this device. A legacy device
+  /// with no scope record derives them from its old permissions.
+  List<PairScope> deviceScopes(String deviceId) => store.scopesFor(deviceId);
+
+  /// Whether [deviceId] is still paired and its scope has [scope] ticked.
+  bool deviceHasScope(String deviceId, PairScope scope) {
+    if (!_paired.containsKey(deviceId)) return false;
+    return store.hasScope(deviceId, scope);
+  }
+
+  /// Serving-side guard helper: paired AND allowed by the tick boxes.
+  bool deviceAllowsPermission(String deviceId, NexusPermission permission) {
+    if (!_paired.containsKey(deviceId)) return false;
+    return store.hasScopedPermission(deviceId, permission);
+  }
+
+  /// What [deviceId] last told us its tick boxes are. Display only; this
+  /// device's own enforcement always reads its local scope.
+  List<PairScope> peerScopes(String deviceId) =>
+      store.peerScopesFor(deviceId);
+
+  String scopeRefusalFor(NexusPermission permission, String deviceId) {
+    final PairScope? scope = pairScopeForPermission(permission);
+    if (scope != null && store.hasExplicitScope(deviceId)) {
+      return '${_notAllowedYet(permission)} ${scope.refusalMessage}';
+    }
+    return _notAllowedYet(permission);
+  }
+
+  /// Changes what [deviceId] may do here. Only a fresh on-screen yes changes
+  /// local scopes: without [freshYes] this returns false and changes nothing.
+  /// A remote frame can never call this path.
+  Future<bool> setDeviceScopes(
+    String deviceId,
+    Set<PairScope> scopes, {
+    required bool freshYes,
+  }) async {
+    if (!freshYes) {
+      store.logPairingEvent('scope-denied', 'id=$deviceId no fresh yes');
+      unawaited(store.save());
+      return false;
+    }
+    final PairedDevice? peer = _paired[deviceId];
+    if (peer == null) {
+      store.logPairingEvent('scope-denied', 'id=$deviceId not paired');
+      unawaited(store.save());
+      return false;
+    }
+    if (store.pairingIdFor(deviceId).isEmpty) {
+      // Legacy paired without a pairing id: mint one before the first change.
+      await store.initDeviceScope(deviceId, source: 'legacy-upgrade');
+    }
+    final List<PairScope> clean = PairScope.values
+        .where(scopes.contains)
+        .toList();
+    await store.applyScopeChange(deviceId, clean, source: 'on-screen-yes');
+    // Keep the old permission list in step so existing chat-sync and
+    // permission-state paths see the same answer.
+    store.setGrantedPermissions(
+      deviceId,
+      clean.map((s) => s.permission),
+    );
+    await store.save();
+    // Tell the peer about the new tick boxes without holding the screen open
+    // on a slow or unreachable network path; local enforcement already uses
+    // the new scope at the next action.
+    unawaited(_sendScopeStateTo(deviceId));
+    unawaited(_sendPermissionStateTo(deviceId));
+    _clearChatSyncState(deviceId);
+    _maybeSyncChats(deviceId);
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> _sendScopeStateTo(String deviceId) async {
+    final PairedDevice? peer = _paired[deviceId];
+    if (peer == null) return;
+    await _sendEnc(
+      peer,
+      NexusMessage(
+        type: NexusMessage.scopeState,
+        from: identity.id,
+        to: deviceId,
+        payload: <String, dynamic>{
+          'subject': deviceId,
+          'pairingId': store.pairingIdFor(deviceId),
+          'revision': store.revisionFor(deviceId),
+          'scopes': store.scopesFor(deviceId).map((s) => s.wire).toList(),
+        },
+        id: _newId(),
+        ts: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+  }
+
+  /// Validates a scope frame strictly and applies it to the display-only peer
+  /// scope. Never changes this device's local scope.
+  @visibleForTesting
+  Future<bool> validateAndApplyScopeFrame(
+    String from,
+    Map<String, dynamic> payload,
+  ) async {
+    Future<bool> reject(String reason) async {
+      store.logPairingEvent('scope-rejected', 'from=$from $reason');
+      await store.recordScopeRejection(
+        from,
+        reason,
+        revision: payload['revision'] is num
+            ? (payload['revision'] as num).toInt()
+            : 0,
+      );
+      await store.save();
+      return false;
+    }
+
+    if (!_paired.containsKey(from)) return reject('unpaired');
+    const Set<String> required = <String>{
+      'subject',
+      'pairingId',
+      'revision',
+      'scopes',
+    };
+    for (final String key in required) {
+      if (!payload.containsKey(key)) return reject('missing-$key');
+    }
+    for (final String key in payload.keys) {
+      if (!required.contains(key)) return reject('unknown-field-$key');
+    }
+    final Object? subject = payload['subject'];
+    if (subject is! String || subject != identity.id) {
+      return reject('wrong-device');
+    }
+    final Object? pairingId = payload['pairingId'];
+    final String expected = store.pairingIdFor(from);
+    if (pairingId is! String ||
+        pairingId.isEmpty ||
+        expected.isEmpty ||
+        pairingId != expected) {
+      return reject('pairing-id-mismatch');
+    }
+    final Object? rawRev = payload['revision'];
+    if (rawRev is! int || rawRev <= 0) return reject('bad-revision');
+    final int last = store.peerScopeRevisionFor(from);
+    if (rawRev <= last) return reject('replay-or-stale');
+    final List<PairScope>? scopes = parsePairScopesStrict(payload['scopes']);
+    if (scopes == null) return reject('invalid-scopes');
+    await store.recordScopeFrame(
+      from,
+      event: 'scope.peer',
+      scopes: scopes,
+      revision: rawRev,
+      detail: 'accepted',
+    );
+    await store.save();
+    return true;
+  }
 
   /// What [deviceId] says it has granted to this device.
   Set<NexusPermission> peerGrants(String deviceId) =>
@@ -49,6 +207,7 @@ mixin _MeshPermissions on _MeshBase {
     bool granted,
   ) async {
     if (granted) {
+      if (!_paired.containsKey(deviceId)) return;
       store.grantPermission(deviceId, permission);
     } else {
       store.revokePermission(deviceId, permission);
@@ -110,23 +269,27 @@ mixin _MeshPermissions on _MeshBase {
     bool allow,
   ) async {
     final PairedDevice? peer = _paired[request.from];
+    if (peer == null) {
+      notifyListeners();
+      return;
+    }
     if (allow) {
       for (final NexusPermission permission in request.permissions) {
         store.grantPermission(request.from, permission);
       }
+      // Scope only changes through setDeviceScopes with a fresh on-screen
+      // yes; answering an old permission card never widens it.
       await store.save();
     }
-    if (peer != null) {
-      await _sendPermissionAnswer(
-        peer,
-        request.id,
-        allow ? PermissionAnswer.allowed : PermissionAnswer.notNow,
-      );
-      if (allow) {
-        await _sendPermissionStateTo(peer.id);
-        _clearChatSyncState(peer.id);
-        _maybeSyncChats(peer.id);
-      }
+    await _sendPermissionAnswer(
+      peer,
+      request.id,
+      allow ? PermissionAnswer.allowed : PermissionAnswer.notNow,
+    );
+    if (allow) {
+      await _sendPermissionStateTo(peer.id);
+      _clearChatSyncState(peer.id);
+      _maybeSyncChats(peer.id);
     }
     notifyListeners();
   }
@@ -140,10 +303,15 @@ mixin _MeshPermissions on _MeshBase {
     IncomingAgentAction action,
     Future<AgentDispatchResult> Function() body,
   ) async {
-    final NexusPermission? required = action.requiredPermission;
-    if (required != null && !store.hasPermission(action.from, required)) {
+    if (!_paired.containsKey(action.from)) {
       return action.refuse(
-        _notAllowedYet(required),
+        'This device is no longer paired with that device.',
+      );
+    }
+    final NexusPermission? required = action.requiredPermission;
+    if (required != null && !deviceAllowsPermission(action.from, required)) {
+      return action.refuse(
+        scopeRefusalFor(required, action.from),
         permission: required.name,
       );
     }
@@ -172,6 +340,7 @@ mixin _MeshPermissions on _MeshBase {
         ts: DateTime.now().millisecondsSinceEpoch,
       ),
     );
+    await _sendScopeStateTo(deviceId);
   }
 
   Future<void> _sendPermissionAnswer(
@@ -204,6 +373,7 @@ mixin _MeshPermissions on _MeshBase {
   @override
   void _maybeSyncPermissionState(String peerId) {
     if (!_paired.containsKey(peerId)) return;
+    _maybeSyncPendingRenames(peerId);
     if (!_permissionStateSent.add(peerId)) return;
     unawaited(_sendPermissionStateTo(peerId));
   }
@@ -268,7 +438,7 @@ mixin _MeshPermissions on _MeshBase {
     if (requested.isEmpty) return;
     final List<NexusPermission> missing = <NexusPermission>[
       for (final NexusPermission permission in requested)
-        if (!store.hasPermission(msg.from, permission)) permission,
+        if (!store.hasScopedPermission(msg.from, permission)) permission,
     ];
     // Already allowed: answer at once so the asker's screen stops waiting.
     if (missing.isEmpty) {
@@ -313,6 +483,16 @@ mixin _MeshPermissions on _MeshBase {
       _maybeSyncChats(msg.from);
       notifyListeners();
     }
+  }
+
+  @override
+  Future<void> _handleScopeState(NexusMessage msg) async {
+    final Map<String, dynamic> payload = Map<String, dynamic>.from(msg.payload);
+    final bool ok = await validateAndApplyScopeFrame(msg.from, payload);
+    if (!ok) return;
+    _clearChatSyncState(msg.from);
+    _maybeSyncChats(msg.from);
+    notifyListeners();
   }
 
   void _storePeerGrants(NexusMessage msg) {

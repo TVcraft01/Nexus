@@ -5,12 +5,14 @@ import 'package:flutter/cupertino.dart'
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart'
-    show Clipboard, ClipboardData, HapticFeedback;
+import 'package:flutter/services.dart' show HapticFeedback;
+
+import '../core/nexus_clipboard.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../core/network_info.dart';
 import '../core/pair_payload.dart';
+import '../core/pair_scope.dart';
 import '../core/qr_pairing.dart';
 import '../mesh/discovery.dart';
 import '../mesh/iroh_link.dart' show IrohLink, IrohStatus;
@@ -20,6 +22,154 @@ import 'components/nexus_ui.dart';
 import 'offline_pair_page.dart';
 import 'scan_qr_page.dart';
 import 'theme.dart';
+
+/// Asks what a paired device may do, right after it paired.
+///
+/// The name field starts with the name the device reported (its own model
+/// name on a phone, its hostname on a PC). All boxes start clear: nothing is
+/// allowed until the person ticks it and taps Save.
+Future<void> showPairScopeApproval(
+  BuildContext context, {
+  required MeshService mesh,
+  required String deviceId,
+  required String initialName,
+}) async {
+  final nameController = TextEditingController(text: initialName);
+  final selected = <PairScope>{};
+  final saved = await showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (context, setDialog) => AlertDialog(
+        key: const ValueKey<String>('pair-scope-sheet'),
+        title: Text(
+          'What may ${initialName.isEmpty ? 'this device' : initialName} do?',
+          key: const ValueKey<String>('pair-scope-title'),
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              TextField(
+                key: const ValueKey<String>('pair-scope-name-field'),
+                controller: nameController,
+                maxLength: 24,
+                decoration: const InputDecoration(labelText: 'Device name'),
+              ),
+              const SizedBox(height: 4),
+              const Text('Nothing outside the ticked boxes is allowed.'),
+              const SizedBox(height: 8),
+              for (final scope in PairScope.values)
+                CheckboxListTile(
+                  key: ValueKey<String>(
+                    'pair-scope-checkbox-${scope.name}',
+                  ),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  value: selected.contains(scope),
+                  title: Text(scope.label),
+                  subtitle: Text(scope.description),
+                  onChanged: (value) => setDialog(() {
+                    if (value == true) {
+                      selected.add(scope);
+                    } else {
+                      selected.remove(scope);
+                    }
+                  }),
+                ),
+            ],
+          ),
+        ),
+        actions: <Widget>[
+          TextButton(
+            key: const ValueKey<String>('pair-scope-cancel'),
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const ValueKey<String>('pair-scope-save'),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    ),
+  );
+  final wantedName = nameController.text.trim();
+  nameController.dispose();
+  if (saved != true) return;
+  if (wantedName.isNotEmpty && wantedName != initialName) {
+    // A rejected name leaves the old name in place; the scope still saves.
+    await mesh.renamePairedDevice(deviceId, wantedName);
+  }
+  await mesh.setDeviceScopes(deviceId, selected, freshYes: true);
+}
+
+/// Confirms a scope change for a device that is already paired.
+///
+/// Nothing changes unless this returns a set and the caller applies it with
+/// `freshYes: true` — the tap on Save is that fresh yes.
+Future<Set<PairScope>?> showScopeChangeDialog(
+  BuildContext context, {
+  required String deviceName,
+  required Set<PairScope> initial,
+}) {
+  final selected = <PairScope>{...initial};
+  return showDialog<Set<PairScope>>(
+    context: context,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (context, setDialog) => AlertDialog(
+        key: const ValueKey<String>('scope-change-dialog'),
+        title: Text('Allow $deviceName to do these things?'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              const Text(
+                'Nothing outside the ticked boxes is allowed. This takes effect now.',
+              ),
+              const SizedBox(height: 8),
+              for (final scope in PairScope.values)
+                CheckboxListTile(
+                  key: ValueKey<String>(
+                    'scope-change-checkbox-${scope.name}',
+                  ),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  value: selected.contains(scope),
+                  title: Text(scope.label),
+                  subtitle: Text(scope.description),
+                  onChanged: (value) => setDialog(() {
+                    if (value == true) {
+                      selected.add(scope);
+                    } else {
+                      selected.remove(scope);
+                    }
+                  }),
+                ),
+            ],
+          ),
+        ),
+        actions: <Widget>[
+          TextButton(
+            key: const ValueKey<String>('scope-change-cancel'),
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const ValueKey<String>('scope-change-save'),
+            onPressed: () => Navigator.pop(dialogContext, selected),
+            child: const Text('Yes, save'),
+          ),
+        ],
+      ),
+    ),
+  );
+}
 
 /// One device the sheet found on the network, ready to pair with.
 class _NearbyPick extends StatelessWidget {
@@ -283,6 +433,18 @@ class _PairSheetState extends State<_PairSheet> {
     if (!mounted) return;
     setState(() => _pairing = false);
     if (result.ok) {
+      final paired = widget.mesh.pairedDevices
+          .where((d) => d.name == result.peerName)
+          .lastOrNull;
+      if (paired != null && mounted) {
+        await showPairScopeApproval(
+          context,
+          mesh: widget.mesh,
+          deviceId: paired.id,
+          initialName: paired.name,
+        );
+        if (!mounted) return;
+      }
       HapticFeedback.lightImpact();
       Navigator.pop(context);
       ScaffoldMessenger.of(context).showSnackBar(
@@ -368,6 +530,18 @@ class _PairSheetState extends State<_PairSheet> {
         await widget.mesh.setIrohTicket(ticketFor, ticket);
       }
       if (!mounted) return;
+      final paired = widget.mesh.pairedDevices
+          .where((d) => d.name == result.peerName)
+          .lastOrNull;
+      if (paired != null && mounted) {
+        await showPairScopeApproval(
+          context,
+          mesh: widget.mesh,
+          deviceId: paired.id,
+          initialName: paired.name,
+        );
+        if (!mounted) return;
+      }
       HapticFeedback.lightImpact();
       Navigator.pop(context);
       ScaffoldMessenger.of(context).showSnackBar(
@@ -745,8 +919,7 @@ class _PairSheetState extends State<_PairSheet> {
           const SizedBox(height: 14),
           if (valid)
             OutlinedButton.icon(
-              onPressed: () =>
-                  Clipboard.setData(ClipboardData(text: _session.code)),
+              onPressed: () => NexusClipboard.setSensitiveText(_session.code),
               icon: const Icon(Icons.copy_rounded, size: 16),
               label: const Text('Copy code'),
             )

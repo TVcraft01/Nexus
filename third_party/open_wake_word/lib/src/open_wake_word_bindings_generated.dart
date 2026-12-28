@@ -75,6 +75,19 @@ class OpenWakeWordBindings {
   late final _oww_is_activated =
       _oww_is_activatedPtr.asFunction<bool Function()>();
 
+  void oww_set_threshold(
+    double threshold,
+  ) {
+    return _oww_set_threshold(
+      threshold,
+    );
+  }
+
+  late final _oww_set_thresholdPtr = _lookup<
+      ffi.NativeFunction<ffi.Void Function(ffi.Float)>>('oww_set_threshold');
+  late final _oww_set_threshold =
+      _oww_set_thresholdPtr.asFunction<void Function(double)>();
+
   void oww_destroy() {
     return _oww_destroy();
   }
@@ -82,4 +95,57 @@ class OpenWakeWordBindings {
   late final _oww_destroyPtr =
       _lookup<ffi.NativeFunction<ffi.Void Function()>>('oww_destroy');
   late final _oww_destroy = _oww_destroyPtr.asFunction<void Function()>();
+
+  int oww_spk_init(
+    ffi.Pointer<ffi.Char> model_path,
+  ) {
+    return _oww_spk_init(
+      model_path,
+    );
+  }
+
+  late final _oww_spk_initPtr = _lookup<
+          ffi.NativeFunction<ffi.Int Function(ffi.Pointer<ffi.Char>)>>(
+      'oww_spk_init');
+  late final _oww_spk_init =
+      _oww_spk_initPtr.asFunction<int Function(ffi.Pointer<ffi.Char>)>();
+
+  int oww_spk_dim() {
+    return _oww_spk_dim();
+  }
+
+  late final _oww_spk_dimPtr =
+      _lookup<ffi.NativeFunction<ffi.Int Function()>>('oww_spk_dim');
+  late final _oww_spk_dim = _oww_spk_dimPtr.asFunction<int Function()>();
+
+  int oww_spk_embed(
+    ffi.Pointer<ffi.Float> samples,
+    int length,
+    ffi.Pointer<ffi.Float> out,
+    int out_len,
+  ) {
+    return _oww_spk_embed(
+      samples,
+      length,
+      out,
+      out_len,
+    );
+  }
+
+  late final _oww_spk_embedPtr = _lookup<
+          ffi.NativeFunction<
+              ffi.Int Function(ffi.Pointer<ffi.Float>, ffi.Int,
+                  ffi.Pointer<ffi.Float>, ffi.Int)>>('oww_spk_embed');
+  late final _oww_spk_embed = _oww_spk_embedPtr.asFunction<
+      int Function(ffi.Pointer<ffi.Float>, int, ffi.Pointer<ffi.Float>,
+          int)>();
+
+  int oww_spk_release() {
+    return _oww_spk_release();
+  }
+
+  late final _oww_spk_releasePtr =
+      _lookup<ffi.NativeFunction<ffi.Int Function()>>('oww_spk_release');
+  late final _oww_spk_release =
+      _oww_spk_releasePtr.asFunction<int Function()>();
 }

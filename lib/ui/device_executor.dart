@@ -23,10 +23,13 @@ import '../core/profile.dart';
 import '../core/device_actions.dart';
 import '../core/file_fetch.dart';
 import '../core/live.dart';
+import '../core/open_url_safety.dart';
 import '../core/phone_actions.dart';
+import '../core/routines.dart';
 import '../core/timezones.dart';
 import '../core/weather.dart';
 import '../core/storage_roots.dart';
+import '../core/text_safety.dart' show redactUrlsInText;
 import 'downloads_dir.dart';
 
 /// Executes device-local actions for the assistant on THIS platform.
@@ -109,6 +112,20 @@ class DeviceExecutor {
   /// Dart-side note append). Shared by local typed actions and remote
   /// requests that were approved on this device.
   Future<ActionResult> run(AgentRequest request) async {
+    final ActionResult result = await _runAction(request);
+    if (result.ok) {
+      unawaited(
+        Routines.instance.recordAction(
+          request.action,
+          request.arguments,
+          label: result.message,
+        ),
+      );
+    }
+    return result;
+  }
+
+  Future<ActionResult> _runAction(AgentRequest request) async {
     final prepared = Map<String, dynamic>.of(request.arguments);
     if (request.action == AgentActions.timerSet &&
         prepared['seconds'] is! int) {
@@ -307,6 +324,15 @@ class DeviceExecutor {
         'What app should I open?',
         needsDetail: true,
       );
+    // An app name is a name, never a path or a command line. A peer-supplied
+    // string such as "/bin/sh" or "a\\b" must not become an executable path.
+    if (query.length > 128 ||
+        query.contains(RegExp(r'[/\\\x00-\x1f\x7f]'))) {
+      return const ActionResult(
+        false,
+        "I can't open a file path as an app — give me an app name.",
+      );
+    }
     try {
       if (defaultTargetPlatform == TargetPlatform.android) {
         // Launching an app needs a real Intent — an app process cannot run
@@ -526,10 +552,14 @@ class DeviceExecutor {
   /// Laptop panels support it; external monitors usually don't expose it —
   /// that case answers honestly instead of claiming a change.
   Future<ActionResult> _windowsBrightness(String mode, int? level) async {
+    if (!const <String>{'up', 'down', 'set'}.contains(mode)) {
+      return const ActionResult(false, 'Unknown brightness mode.');
+    }
+    final int safeLevel = (level ?? 50).clamp(0, 100);
     final script =
         "\$m = Get-WmiObject -Namespace root\\WMI -Class WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue; " +
         "if (-not \$m) { 'NONE'; exit 0 }; " +
-        "if ('$mode' -eq 'set') { \$t = ${level ?? 50} } else { " +
+        "if ('$mode' -eq 'set') { \$t = $safeLevel } else { " +
         "\$c = (Get-WmiObject -Namespace root\\WMI -Class WmiMonitorBrightness -ErrorAction SilentlyContinue).CurrentBrightness; " +
         "\$t = if ('$mode' -eq 'up') { [Math]::Min(100, \$c + 10) } else { [Math]::Max(0, \$c - 10) } }; " +
         "\$m.WmiSetBrightness(1, \$t); 'OK'";
@@ -789,6 +819,9 @@ class DeviceExecutor {
       }
       final mode = args['mode'] as String? ?? 'up';
       final level = args['level'] as int?;
+      if (!const <String>{'up', 'down', 'set'}.contains(mode)) {
+        return const ActionResult(false, 'Unknown brightness mode.');
+      }
       if (defaultTargetPlatform == TargetPlatform.linux) {
         return await _linuxBrightness(mode, level);
       }
@@ -1187,7 +1220,7 @@ class DeviceExecutor {
       final dir = await getApplicationDocumentsDirectory();
       final f = File('${dir.path}${Platform.pathSeparator}nexus_notes.txt');
       await f.writeAsString(
-        '${DateTime.now().toIso8601String()}  $text\n',
+        '${DateTime.now().toIso8601String()}  ${redactUrlsInText(text)}\n',
         mode: FileMode.append,
       );
       return const ActionResult(true, 'Noted.');
@@ -1642,7 +1675,10 @@ class DeviceExecutor {
     }
     try {
       final f = await _shoppingFile();
-      await f.writeAsString('$item\n', mode: FileMode.append);
+      await f.writeAsString(
+        '${redactUrlsInText(item)}\n',
+        mode: FileMode.append,
+      );
       return ActionResult(true, 'Added "$item" to your shopping list.');
     } catch (_) {
       return const ActionResult(
@@ -1717,17 +1753,18 @@ class DeviceExecutor {
     if (url.isEmpty) {
       return const ActionResult(false, 'What should I open?', needsDetail: true);
     }
+    final Uri? uri = safeOpenUri(url);
+    if (uri == null) {
+      return const ActionResult(false, kOpenUrlRefused);
+    }
     try {
-      final uri = url.startsWith('http')
-          ? Uri.parse(url)
-          : Uri.parse('https://$url');
       if (await canLaunchUrl(uri)) {
         await launchUrl(uri, mode: LaunchMode.externalApplication);
-        return ActionResult(true, 'Opening $url.');
+        return ActionResult(true, 'Opened the link in the browser.');
       }
-      return ActionResult(false, 'Could not open $url.');
+      return const ActionResult(false, 'Could not open that link.');
     } catch (_) {
-      return ActionResult(false, 'Could not open $url.');
+      return const ActionResult(false, 'Could not open that link.');
     }
   }
 

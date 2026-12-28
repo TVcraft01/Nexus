@@ -1,8 +1,10 @@
 // The Android backup exclusion is part of the security work, not paperwork:
-// the state file holds pairing secrets and the secure-store preference file
-// holds the wrapped identity key. If the manifest stops pointing at the rule
-// files, or a rule loses a path, the key is back in Google's cloud backup
-// without a single test turning red. This checks the three files agree.
+// the state file holds pairing secrets, the secure-store preference file
+// holds the wrapped identity key, native reminder stores hold private text,
+// and the diagnostic log must not travel either. If the manifest stops
+// pointing at the rule files, or a rule loses a path, private data is back in
+// Google's cloud backup without a single test turning red. This checks the
+// two rule files agree.
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -12,11 +14,29 @@ const _rules = 'android/app/src/main/res/xml/backup_rules.xml';
 const _extraction = 'android/app/src/main/res/xml/data_extraction_rules.xml';
 
 /// Every path that must never be backed up, and the domain it lives in.
-const _excluded = <String, String>{
-  'nexus/state.json': 'file',
-  'nexus.xml': 'sharedpref',
-  'FlutterSecureKeyStorage:nexus.xml': 'sharedpref',
-};
+const List<(String, String)> _excluded = <(String, String)>[
+  ('file', '.'),
+  ('file', 'nexus/state.json'),
+  ('file', 'nexus'),
+  ('root', 'app_flutter'),
+  ('file', 'attachments'),
+  ('file', 'app_flutter/attachments'),
+  ('file', 'nexus.log'),
+  ('file', 'app_flutter/nexus.log'),
+  ('external', 'nexus.log'),
+  ('external', '.'),
+  ('sharedpref', 'nexus.xml'),
+  ('sharedpref', 'FlutterSecureKeyStorage:nexus.xml'),
+  ('sharedpref', 'FlutterSecureStorageConfiguration:nexus.xml'),
+  ('sharedpref', 'FlutterSharedPreferences.xml'),
+  ('sharedpref', 'nexus_reminders.xml'),
+  ('sharedpref', 'nexus_location_reminders.xml'),
+  ('sharedpref', 'nexus_reminders_shown.xml'),
+  ('sharedpref', 'nexus_wake.xml'),
+];
+
+String _excludeTag(String domain, String path) =>
+    '<exclude domain="$domain" path="$path" />';
 
 void main() {
   test('the manifest points at both rule files and keeps backup on', () async {
@@ -40,11 +60,11 @@ void main() {
     expect(await rules.exists(), isTrue);
     final text = await rules.readAsString();
     expect(text, contains('<full-backup-content>'));
-    for (final entry in _excluded.entries) {
+    for (final (String domain, String path) in _excluded) {
       expect(
         text,
-        contains('<exclude domain="${entry.value}" path="${entry.key}" />'),
-        reason: '${entry.key} must be excluded from pre-31 backups',
+        contains(_excludeTag(domain, path)),
+        reason: '$path must be excluded from pre-31 backups',
       );
     }
   });
@@ -56,16 +76,16 @@ void main() {
     final text = await rules.readAsString();
     expect(text, contains('<cloud-backup>'));
     expect(text, contains('<device-transfer>'));
-    for (final section in ['cloud-backup', 'device-transfer']) {
-      final start = text.indexOf('<$section>');
-      final end = text.indexOf('</$section>');
+    for (final String section in ['cloud-backup', 'device-transfer']) {
+      final int start = text.indexOf('<$section>');
+      final int end = text.indexOf('</$section>');
       expect(start, greaterThanOrEqualTo(0), reason: '$section missing');
-      final body = text.substring(start, end);
-      for (final entry in _excluded.entries) {
+      final String body = text.substring(start, end);
+      for (final (String domain, String path) in _excluded) {
         expect(
           body,
-          contains('<exclude domain="${entry.value}" path="${entry.key}" />'),
-          reason: '${entry.key} must be excluded from $section',
+          contains(_excludeTag(domain, path)),
+          reason: '$path must be excluded from $section',
         );
       }
     }

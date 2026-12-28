@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import '../core/nexus_clipboard.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../mesh/mesh_service.dart';
@@ -189,10 +189,16 @@ class _OfflinePairPageState extends State<OfflinePairPage> {
   }
 
   Future<void> _copy(String text, String what) async {
-    await Clipboard.setData(ClipboardData(text: text));
+    final bool ok = await NexusClipboard.setSensitiveText(text);
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('$what copied. Paste it on the other device.')),
+      SnackBar(
+        content: Text(
+          ok
+              ? '$what copied. Paste it on the other device.'
+              : 'Could not copy $what.',
+        ),
+      ),
     );
   }
 

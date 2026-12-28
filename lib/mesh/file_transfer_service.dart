@@ -41,8 +41,10 @@ import 'package:path_provider/path_provider.dart'
 
 import '../core/crypto.dart' show constantTimeEquals;
 import '../core/file_link.dart' show FileSendResult, FileTransport;
+import '../core/link_tls.dart';
 import '../core/pair_invite.dart' show PairIdentity;
 import '../core/pair_token.dart' show PairToken;
+import '../core/private_file.dart';
 import '../core/paired_devices.dart' show PairedDevice, PairedDevices;
 import '../core/store.dart' show ControlPath;
 
@@ -88,6 +90,29 @@ const Duration kActionTimeout = Duration(seconds: 5);
 /// How much a mouse body may be. A movement is two numbers; anything larger is
 /// not one, and a server that read it would be reading an attack.
 const int kMaxMouseBody = 4096;
+
+/// Largest file this device will accept from a paired peer. Same ceiling as
+/// the PC side; a bigger request is refused before a byte reaches disk.
+const int kMaxUploadBytes = 512 * 1024 * 1024;
+
+/// Headroom kept free besides the upload itself so a full disk cannot leave
+/// the received store with a half-written or unreadable file.
+const int kTransferHeadroomBytes = 16 * 1024 * 1024;
+
+/// How many requests the listener handles at once. A flood past this gets
+/// 503 instead of growing the process without bound.
+const int kMaxActiveRequests = 32;
+
+/// Same unauthenticated `/nexus/hello` bounds as the PC side: one address may
+/// mint 30 nonces a minute, the source table stays at 1024, and the nonce table
+/// stays at 256 by evicting the oldest.
+const int kMaxHelloPerIp = 30;
+const int kMaxHelloSources = 1024;
+const Duration kHelloRateWindow = Duration(seconds: 60);
+const int kMaxTransferNonces = 256;
+
+/// Total wall-clock limit for one upload body, matching the PC deadline.
+const Duration kUploadTotalTimeout = Duration(minutes: 15);
 
 /// Header names, spelled once. A test asserts on these rather than on strings
 /// repeated in the client and the server.
@@ -361,8 +386,21 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
       debugOverride?.call() ?? (_instance ??= FileTransferService());
 
   /// Forgets the app-wide service. Tests use it; the app never does.
+  /// Test seams for the free-space check and the receiver clock. The app never
+  /// sets them; tests use them to prove a full disk and a clock change without
+  /// touching the machine's clock or filling its disk.
   @visibleForTesting
-  static void debugReset() => _instance = null;
+  static Future<int?> Function(String directoryPath)? debugFreeSpaceProbe;
+
+  @visibleForTesting
+  static DateTime Function()? debugNow;
+
+  @visibleForTesting
+  static void debugReset() {
+    _instance = null;
+    debugFreeSpaceProbe = null;
+    debugNow = null;
+  }
 
   /// The port asked for — and, when this is the app's own service, the port a
   /// peer that carries no port of its own is expected to answer on.
@@ -402,9 +440,14 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
   bool _starting = false;
   String? _problem;
   String? _token;
+  int _activeRequests = 0;
 
   /// Nonces offered by [start]-time, with the moment they stop being valid.
   final Map<String, DateTime> _nonces = <String, DateTime>{};
+
+  /// Per-IP `/nexus/hello` attempt times inside [kHelloRateWindow].
+  final Map<String, List<DateTime>> _helloAttempts =
+      <String, List<DateTime>>{};
 
   /// Control-request nonces already spent, keyed `sender|nonce` with the
   /// moment the clock window closes. See [_rememberControlNonce].
@@ -439,6 +482,15 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
   /// rule: the transfer token verifies, and an unsigned request is metered.
   Future<String?> Function(String id)? peerControlKeyLookup;
 
+  /// The per-pair key that signs file uploads to/from [id], or null when the
+  /// mesh has no pairing to derive one from. Domain-separated from the control
+  /// key so one signature can never stand in for the other.
+  Future<String?> Function(String id)? peerFileKeyLookup;
+
+  /// Whether [id] may send or receive files under this device's current scope
+  /// for it. Set once by `main()`; null keeps the legacy unit-test behaviour.
+  bool Function(String id)? peerFilesAllowed;
+
   /// The version [id] claimed in its presence frames, for the metering line.
   /// Claimed, not proven — enough to label a log, not to decide anything.
   String? Function(String id)? peerVersionLookup;
@@ -469,6 +521,12 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
   /// Kept alive between movements: a trackpad sends tens of requests a second,
   /// and a fresh TCP connection for each would be felt as lag on the glass.
   HttpClient? _mouseClient;
+  String? _mousePin;
+  LinkIdentity? _identity;
+
+  /// The SHA-256 fingerprint (lowercase hex) of this device's TLS certificate.
+  /// The pairing payload carries it so the peer can pin this listener.
+  String get certFingerprint => _identity?.fingerprint ?? '';
 
   /// Files that arrived here, newest first — what a screen can list without
   /// remembering the stream.
@@ -523,9 +581,13 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
     Object? lastError;
     try {
       _token = _tokenOverride ?? await PairToken.current();
+      if (!LinkTls.debugUsePlainHttp) {
+        _identity = await LinkIdentity.current();
+      }
       for (final int candidate in _bindLadder) {
         try {
-          final HttpServer server = await HttpServer.bind(
+          final HttpServer server = await LinkTls.bindServer(
+            _identity,
             InternetAddress.anyIPv4,
             candidate,
           );
@@ -544,18 +606,23 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
             '${_bindLadder.join(', ')}) — $lastError';
         return;
       }
+      // Idle sockets (including a stalled handshake/open request) do not
+      // hold a worker forever.
+      server.idleTimeout = const Duration(seconds: 10);
+      await _cleanPartials();
       _running = true;
       server.listen(
         (HttpRequest request) => unawaited(_serve(request)),
         onError: (Object error) =>
-            debugPrint('FILE LINK: listener error $error'),
+            debugPrint('FILE LINK: listener error ${error.runtimeType}'),
         cancelOnError: false,
       );
       debugPrint('FILE LINK: listening on ${server.port}');
     } catch (error) {
       _running = false;
-      _problem = 'File transfer could not start on port $port — $error';
-      debugPrint('FILE LINK: $error');
+      _problem =
+          'File transfer could not start on port $port — ${error.runtimeType}';
+      debugPrint('FILE LINK: start failed (${error.runtimeType})');
     } finally {
       _starting = false;
       notifyListeners();
@@ -570,11 +637,13 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
     final bool wasRunning = _running;
     _running = false;
     _nonces.clear();
+    _helloAttempts.clear();
     // A port decided in this session is not a promise for the next one: a peer
     // that updates, or a network that changes under us, should be asked again.
     _dialPorts.clear();
     _mouseClient?.close(force: true);
     _mouseClient = null;
+    _mousePin = null;
     try {
       await server?.close(force: true);
     } catch (_) {
@@ -605,13 +674,12 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
     final String? address = _addressOf(device);
     if (address == null) return null;
     final int port = await _portToDial(device);
-    final HttpClient client = HttpClient()
-      ..connectionTimeout = kTransferProbeTimeout;
+    final HttpClient client = LinkTls.pinnedClient(device.linkCertFingerprint);
     try {
       final HttpClientRequest request = await client
           .getUrl(
             Uri(
-              scheme: 'http',
+              scheme: LinkTls.scheme,
               host: address,
               port: port,
               path: kNexusHelloPath,
@@ -660,13 +728,12 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
     }
     final PairIdentity me = PairIdentity.current;
     final int port = await _portToDial(device);
-    final HttpClient client = HttpClient()
-      ..connectionTimeout = kTransferProbeTimeout;
+    final HttpClient client = LinkTls.pinnedClient(device.linkCertFingerprint);
     try {
       final HttpClientRequest request = await client
           .postUrl(
             Uri(
-              scheme: 'http',
+              scheme: LinkTls.scheme,
               host: address,
               port: port,
               path: kNexusPingPath,
@@ -708,7 +775,7 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
             '${device.name} refused the ping (HTTP ${response.statusCode}).',
       );
     } catch (error) {
-      debugPrint('NEXUS ping: $error');
+      debugPrint('NEXUS ping: ${error.runtimeType}');
       return NexusRequestResult(
         ok: false,
         message:
@@ -736,13 +803,17 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
     if (address == null) return false;
     final PairIdentity me = PairIdentity.current;
     final int port = await _portToDial(device);
-    final HttpClient client = _mouseClient ??= (HttpClient()
-      ..connectionTimeout = kTransferProbeTimeout);
+    if (_mouseClient == null || _mousePin != device.linkCertFingerprint) {
+      _mouseClient?.close(force: true);
+      _mousePin = device.linkCertFingerprint;
+      _mouseClient = LinkTls.pinnedClient(device.linkCertFingerprint);
+    }
+    final HttpClient client = _mouseClient!;
     try {
       final HttpClientRequest request = await client
           .postUrl(
             Uri(
-              scheme: 'http',
+              scheme: LinkTls.scheme,
               host: address,
               port: port,
               path: kNexusMousePath,
@@ -784,11 +855,12 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
       await response.drain<void>();
       if (response.statusCode == HttpStatus.ok) return true;
     } catch (error) {
-      debugPrint('NEXUS mouse: $error');
+      debugPrint('NEXUS mouse: ${error.runtimeType}');
       // A kept-alive connection can be stale after the peer sleeps. Drop it so
       // the next movement opens a fresh one instead of failing forever.
       _mouseClient?.close(force: true);
       _mouseClient = null;
+      _mousePin = null;
       return false;
     }
     return false;
@@ -812,13 +884,12 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
     }
     final PairIdentity me = PairIdentity.current;
     final int port = await _portToDial(device);
-    final HttpClient client = HttpClient()
-      ..connectionTimeout = kTransferProbeTimeout;
+    final HttpClient client = LinkTls.pinnedClient(device.linkCertFingerprint);
     try {
       final HttpClientRequest request = await client
           .postUrl(
             Uri(
-              scheme: 'http',
+              scheme: LinkTls.scheme,
               host: address,
               port: port,
               path: kNexusActionPath,
@@ -879,7 +950,7 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
             '${device.name} refused the command (HTTP ${response.statusCode}).',
       );
     } catch (error) {
-      debugPrint('NEXUS action: $error');
+      debugPrint('NEXUS action: ${error.runtimeType}');
       return NexusRequestResult(
         ok: false,
         message:
@@ -898,7 +969,10 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
     required PairedDevice device,
     void Function(double progress)? onProgress,
   }) async {
-    final String key = device.code.trim();
+    final String derivedFileKey = await _fileKeyForId(device.id) ?? '';
+    final String key = derivedFileKey.isNotEmpty
+        ? derivedFileKey
+        : device.code.trim();
     if (key.isEmpty) {
       return FileSendResult(
         ok: false,
@@ -917,14 +991,30 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
       );
     }
     final File source = File(path);
-    if (!await source.exists()) {
+    final FileSystemEntityType sourceType = FileSystemEntity.typeSync(
+      path,
+      followLinks: false,
+    );
+    if (sourceType == FileSystemEntityType.notFound) {
       return const FileSendResult(
         ok: false,
         message: 'That file is no longer on this device.',
       );
     }
+    if (sourceType != FileSystemEntityType.file) {
+      return const FileSendResult(
+        ok: false,
+        message: 'That file is not a regular file.',
+      );
+    }
     final int size = await source.length();
     final String name = _safeName(path.split(RegExp(r'[/\\]')).last);
+    if (name.isEmpty) {
+      return const FileSendResult(
+        ok: false,
+        message: 'That file name cannot be sent.',
+      );
+    }
     final FileTransferHello? helloAnswer = await hello(device);
     if (helloAnswer == null) {
       return FileSendResult(
@@ -945,13 +1035,12 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
     // [hello] just resolved this — and cached it — so on a legacy record the
     // body goes to the port that answered rather than to a guess.
     final int port = await _portToDial(device);
-    final HttpClient client = HttpClient()
-      ..connectionTimeout = kTransferProbeTimeout;
+    final HttpClient client = LinkTls.pinnedClient(device.linkCertFingerprint);
     try {
       final HttpClientRequest request = await client
           .postUrl(
             Uri(
-              scheme: 'http',
+              scheme: LinkTls.scheme,
               host: address,
               port: port,
               path: kNexusFilePath,
@@ -1009,7 +1098,7 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
             '${device.name} refused the file (HTTP ${response.statusCode})',
       );
     } catch (error) {
-      debugPrint('FILE LINK: send failed ($error)');
+      debugPrint('FILE LINK: send failed (${error.runtimeType})');
       return FileSendResult(
         ok: false,
         message:
@@ -1023,8 +1112,165 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
 
   // --- the listener -----------------------------------------------------
 
-  Future<void> _serve(HttpRequest request) async {
+  /// Removes `.part` files left by a crash during an earlier receive. Called
+  /// at startup before any request is served, so nothing is still writing.
+  Future<void> _cleanPartials() async {
     try {
+      final Directory? folder = await _directory();
+      if (folder == null) return;
+      if (FileSystemEntity.typeSync(folder.path, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        return;
+      }
+      await for (final FileSystemEntity entity in folder.list(
+        followLinks: false,
+      )) {
+        if (entity is! File) continue;
+        if (!entity.path.endsWith('.part')) continue;
+        if (FileSystemEntity.typeSync(entity.path, followLinks: false) !=
+            FileSystemEntityType.file) {
+          continue;
+        }
+        if (_isHardlinked(entity.path)) continue;
+        await _deleteQuietly(entity);
+      }
+    } catch (_) {
+      // A missing folder is not an error; the next save creates it.
+    }
+  }
+
+  /// A folder that is really a directory, never a symlink or special file.
+  /// A new folder is given the private owner-only mode; an existing folder is
+  /// left with its current permissions so a revoked write cannot be undone.
+  Future<Directory?> _checkedReceiveFolder() async {
+    final Directory? folder = await _directory();
+    if (folder == null) return null;
+    FileSystemEntityType type = FileSystemEntity.typeSync(
+      folder.path,
+      followLinks: false,
+    );
+    if (type == FileSystemEntityType.notFound) {
+      try {
+        await folder.create(recursive: true);
+      } catch (_) {
+        return null;
+      }
+      makePrivatePath(folder.path, mode: '700');
+      type = FileSystemEntity.typeSync(folder.path, followLinks: false);
+    }
+    if (type != FileSystemEntityType.directory) return null;
+    return folder;
+  }
+
+  static bool _isHardlinked(String path) {
+    if (!Platform.isLinux && !Platform.isMacOS && !Platform.isAndroid) {
+      return false;
+    }
+    try {
+      final ProcessResult result = Process.runSync('stat', <String>[
+        '-c',
+        '%h',
+        path,
+      ]);
+      if (result.exitCode != 0) return true;
+      final int? links = int.tryParse((result.stdout as String).trim());
+      return links == null || links > 1;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<int?> _freeSpaceBytes(String directory) async {
+    final Future<int?> Function(String)? probe = debugFreeSpaceProbe;
+    if (probe != null) {
+      try {
+        return await probe(directory);
+      } catch (_) {
+        return null;
+      }
+    }
+    if (!Platform.isLinux && !Platform.isAndroid && !Platform.isMacOS) {
+      return null;
+    }
+    try {
+      final ProcessResult result = Process.runSync('df', <String>[
+        '-Pk',
+        directory,
+      ]);
+      if (result.exitCode != 0) return null;
+      final List<String> lines = (result.stdout as String)
+          .split('\n')
+          .where((String l) => l.trim().isNotEmpty)
+          .toList();
+      if (lines.length < 2) return null;
+      final List<String> parts = lines.last.trim().split(RegExp(r'\s+'));
+      if (parts.length < 4) return null;
+      final int? kb = int.tryParse(parts[3]);
+      if (kb == null || kb < 0) return null;
+      return kb * 1024;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> _hasSpaceFor(String directory, int bytes) async {
+    final bool mustKnow =
+        debugFreeSpaceProbe != null ||
+        Platform.isLinux ||
+        Platform.isAndroid ||
+        Platform.isMacOS;
+    if (!mustKnow) return true;
+    final int? free = await _freeSpaceBytes(directory);
+    if (free == null) return false;
+    return free >= bytes + kTransferHeadroomBytes;
+  }
+
+  DateTime _now() => debugNow?.call() ?? DateTime.now();
+
+  Future<void> _serve(HttpRequest request) async {
+    if (_activeRequests >= kMaxActiveRequests) {
+      try {
+        await _json(request, HttpStatus.serviceUnavailable, <String, Object?>{
+          'ok': false,
+          'error': 'busy',
+        });
+      } catch (_) {}
+      return;
+    }
+    _activeRequests++;
+    try {
+      // Reject absolute-form targets, chunked bodies and duplicate/control
+      // headers before any route, matching the PC file-link server.
+      if (request.uri.hasScheme || !request.uri.path.startsWith('/')) {
+        await _json(request, HttpStatus.badRequest, <String, Object?>{
+          'ok': false,
+          'error': 'bad request target',
+        });
+        return;
+      }
+      String? badHeader;
+      final bool needsLength = request.uri.path == kNexusHelloPath ||
+          request.uri.path == kNexusFilePath;
+      request.headers.forEach((String name, List<String> values) {
+        if (values.length != 1) badHeader = name;
+        final String v = values.isEmpty ? '' : values.join(',');
+        if ((name == 'transfer-encoding' && needsLength) ||
+            name == 'content-range' ||
+            name == 'if-range') {
+          badHeader = name;
+        }
+        if (v.length > 8192 ||
+            v.codeUnits.any((int c) => c < 0x20 || c == 0x7f)) {
+          badHeader = name;
+        }
+      });
+      if (badHeader != null) {
+        await _json(request, HttpStatus.badRequest, <String, Object?>{
+          'ok': false,
+          'error': 'bad header',
+        });
+        return;
+      }
       if (request.method == 'GET' && request.uri.path == kNexusHelloPath) {
         await _answerHello(request);
         return;
@@ -1041,12 +1287,25 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
         await _acceptMouse(request);
         return;
       }
+      const Set<String> known = <String>{
+        kNexusHelloPath,
+        kNexusFilePath,
+        kNexusPingPath,
+        kNexusMousePath,
+      };
+      if (known.contains(request.uri.path)) {
+        await _json(request, HttpStatus.methodNotAllowed, <String, Object?>{
+          'ok': false,
+          'error': 'method not allowed',
+        });
+        return;
+      }
       await _json(request, HttpStatus.notFound, <String, Object?>{
         'ok': false,
         'error': 'not found',
       });
     } catch (error) {
-      debugPrint('FILE LINK: request failed ($error)');
+      debugPrint('FILE LINK: request failed (${error.runtimeType})');
       try {
         await _json(request, HttpStatus.internalServerError, <String, Object?>{
           'ok': false,
@@ -1055,6 +1314,8 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
       } catch (_) {
         // The connection may already be gone; the client will time out.
       }
+    } finally {
+      _activeRequests--;
     }
   }
 
@@ -1067,8 +1328,12 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
   /// `docs/notes/known-surfaces.md` recorded.
   Future<void> _acceptPing(HttpRequest request) async {
     final String senderId = request.headers.value(kHeaderDevice)?.trim() ?? '';
-    final String senderName = request.headers.value(kHeaderName)?.trim() ?? '';
-    if (senderId.isEmpty) {
+    final String rawSenderName =
+        request.headers.value(kHeaderName)?.trim() ?? '';
+    final String senderName = rawSenderName.length > 120
+        ? rawSenderName.substring(0, 120)
+        : rawSenderName;
+    if (senderId.isEmpty || senderId.length > 128) {
       await _json(request, HttpStatus.badRequest, <String, Object?>{
         'ok': false,
         'error': 'missing device',
@@ -1099,7 +1364,7 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
     );
     _pings.add(ping);
     debugPrint(
-      'NEXUS ping: ${ping.deviceName} <- $senderId'
+      'NEXUS ping: a paired device'
       '${ping.verified ? '' : ' (unverified)'}',
     );
     // Every *accepted* request is counted, on whichever path it arrived: the
@@ -1118,8 +1383,12 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
   /// that predates signing.
   Future<void> _acceptMouse(HttpRequest request) async {
     final String senderId = request.headers.value(kHeaderDevice)?.trim() ?? '';
-    final String senderName = request.headers.value(kHeaderName)?.trim() ?? '';
-    if (senderId.isEmpty) {
+    final String rawSenderName =
+        request.headers.value(kHeaderName)?.trim() ?? '';
+    final String senderName = rawSenderName.length > 120
+        ? rawSenderName.substring(0, 120)
+        : rawSenderName;
+    if (senderId.isEmpty || senderId.length > 128) {
       await _json(request, HttpStatus.badRequest, <String, Object?>{
         'ok': false,
         'error': 'missing device',
@@ -1193,7 +1462,7 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
       click: click,
     );
     _mouse.add(event);
-    debugPrint('NEXUS mouse: $event');
+    debugPrint('NEXUS mouse: movement accepted');
     if (gate.path != null) _noteControl(gate.path!, senderId, gate.name);
     await _json(request, HttpStatus.ok, <String, Object?>{'ok': true});
   }
@@ -1247,8 +1516,10 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
     // work on a shipped build rather than only that control is still working —
     // see `NexusStore.controlPathSeen` and `docs/notes/known-surfaces.md`.
     final List<(ControlPath, String)> accepted = <(ControlPath, String)>[
-      if (derivedKey != null) (ControlPath.derived, derivedKey),
-      if (ownToken.isNotEmpty) (ControlPath.token, ownToken),
+      if (derivedKey != null)
+        (ControlPath.derived, derivedKey)
+      else if (ownToken.isNotEmpty)
+        (ControlPath.token, ownToken),
     ];
     final bool presentedSignature =
         nonce.isNotEmpty || signature.isNotEmpty || rawTs.isNotEmpty;
@@ -1324,20 +1595,25 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
     }
   }
 
-  /// The key [device] is signed with: the transfer token its row carries when
-  /// there is one, else the per-pair control key.
-  ///
-  /// Token first, and that order is the compatibility rule rather than the
-  /// security rule. A receiver older than this pass can only verify its own
-  /// token; a receiver this pass or later verifies either key. So signing with
-  /// the token is the one choice both understand, and it is the choice every
-  /// existing verified pairing already relies on. The derived key covers what
-  /// the token cannot: the direction of a pairing that never got a token, which
-  /// is exactly the ping that used to arrive unverified.
+  /// The per-pair file-link key [id] may sign uploads with, or null when the
+  /// mesh has no pairing for it.
+  Future<String?> _fileKeyForId(String id) async {
+    final Future<String?> Function(String id)? lookup = peerFileKeyLookup;
+    if (lookup == null) return null;
+    try {
+      final String? key = await lookup(id);
+      return (key == null || key.isEmpty) ? null : key;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// The key [device] is signed with: the per-pair control key when the mesh
+  /// has a pairing, else the transfer token its row carries for a legacy pair.
   Future<String> _controlKeyFor(PairedDevice device) async {
-    final String token = device.code.trim();
-    if (token.isNotEmpty) return token;
-    return await _controlKeyForId(device.id) ?? '';
+    final String derived = await _controlKeyForId(device.id) ?? '';
+    if (derived.isNotEmpty) return derived;
+    return device.code.trim();
   }
 
   /// One line per acceptance, plus the per-path counter `main()` wires.
@@ -1349,7 +1625,7 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
   void _noteControl(ControlPath path, String senderId, String name) {
     final String version = peerVersionLookup?.call(senderId)?.trim() ?? '';
     final String shown = version.isEmpty ? 'unknown' : version;
-    debugPrint('control: ${path.name} from $name $shown');
+    debugPrint('control: accepted path=${path.name}');
     onControl?.call(path, senderId, name, shown);
   }
 
@@ -1395,7 +1671,35 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
     return true;
   }
 
+  bool _helloAllowed(String ip) {
+    final DateTime now = DateTime.now();
+    final DateTime cutoff = now.subtract(kHelloRateWindow);
+    _helloAttempts.removeWhere((String _, List<DateTime> times) {
+      times.removeWhere((DateTime at) => at.isBefore(cutoff));
+      return times.isEmpty;
+    });
+    if (!_helloAttempts.containsKey(ip) &&
+        _helloAttempts.length >= kMaxHelloSources) {
+      return false;
+    }
+    final List<DateTime> times = _helloAttempts.putIfAbsent(
+      ip,
+      () => <DateTime>[],
+    );
+    if (times.length >= kMaxHelloPerIp) return false;
+    times.add(now);
+    return true;
+  }
+
   Future<void> _answerHello(HttpRequest request) async {
+    final String ip = request.connectionInfo?.remoteAddress.address ?? '';
+    if (!_helloAllowed(ip)) {
+      await _json(request, HttpStatus.tooManyRequests, <String, Object?>{
+        'ok': false,
+        'error': 'too many hello requests',
+      });
+      return;
+    }
     _pruneNonces();
     final String nonce = _nonce();
     _nonces[nonce] = DateTime.now().add(kTransferNonceValidity);
@@ -1413,24 +1717,57 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
   Future<void> _acceptFile(HttpRequest request) async {
     final HttpHeaders headers = request.headers;
     final String senderId = headers.value(kHeaderDevice)?.trim() ?? '';
-    final String senderName = headers.value(kHeaderName)?.trim() ?? '';
+    final String rawSenderName = headers.value(kHeaderName)?.trim() ?? '';
+    final String senderName = rawSenderName.length > 120
+        ? rawSenderName.substring(0, 120)
+        : rawSenderName;
     final String nonce = headers.value(kHeaderNonce)?.trim() ?? '';
     final String signature = headers.value(kHeaderSignature)?.trim() ?? '';
     final String rawName = headers.value(kHeaderFilename)?.trim() ?? '';
     final int? size = int.tryParse(headers.value(kHeaderSize)?.trim() ?? '');
-    final String expected = _tokenOverride ?? _token ?? '';
+    final String expectedToken = _tokenOverride ?? _token ?? '';
+    if (senderId.isEmpty || senderId.length > 128) {
+      await _json(request, HttpStatus.badRequest, <String, Object?>{
+        'ok': false,
+        'error': 'missing device',
+      });
+      return;
+    }
+    if (_storedNameOf(senderId) == null) {
+      await _json(request, HttpStatus.forbidden, <String, Object?>{
+        'ok': false,
+        'error': 'file is only for a paired device',
+      });
+      return;
+    }
+    final bool Function(String id)? allowedCheck = peerFilesAllowed;
+    if (allowedCheck != null && !allowedCheck(senderId)) {
+      await _json(request, HttpStatus.forbidden, <String, Object?>{
+        'ok': false,
+        'error': 'not allowed yet',
+        'permission': 'readFiles',
+        'message':
+            'Not allowed yet — this device did not tick "send and receive files" (files) for this device. Open Devices, pair again or tap Yes to change its scope.',
+      });
+      return;
+    }
+    final String derivedKey = await _fileKeyForId(senderId) ?? '';
+    final String expected = derivedKey.isNotEmpty ? derivedKey : expectedToken;
 
+    // Sanitize once, before the signature check, so a name with `..`, an
+    // absolute path or a separator is refused instead of reaching a path join.
+    final String name = _safeName(rawName);
     bool authorised = false;
     if (senderId.isNotEmpty &&
         nonce.isNotEmpty &&
         signature.isNotEmpty &&
         rawName.isNotEmpty &&
+        name.isNotEmpty &&
         size != null &&
         size >= 0 &&
         expected.isNotEmpty) {
-      final DateTime? expiry = _nonces.remove(nonce);
+      final DateTime? expiry = _nonces[nonce];
       if (expiry != null && expiry.isAfter(DateTime.now())) {
-        final String name = _safeName(rawName);
         final String wanted = await _sign(
           key: expected,
           senderId: senderId,
@@ -1438,7 +1775,12 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
           filename: name,
           size: size,
         );
-        authorised = constantTimeEquals(wanted, signature);
+        if (constantTimeEquals(wanted, signature)) {
+          // Consume the nonce only after the signature verifies, so a forged
+          // request cannot burn a nonce for the real sender.
+          _nonces.remove(nonce);
+          authorised = true;
+        }
       }
     }
     if (!authorised) {
@@ -1449,8 +1791,16 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
       return;
     }
 
-    final String name = _safeName(rawName);
     final int length = size!;
+    if (length > kMaxUploadBytes ||
+        (request.contentLength >= 0 &&
+            request.contentLength > kMaxUploadBytes)) {
+      await _json(request, HttpStatus.requestEntityTooLarge, <String, Object?>{
+        'ok': false,
+        'error': 'file too large',
+      });
+      return;
+    }
     if (request.contentLength >= 0 && request.contentLength != length) {
       await _json(request, HttpStatus.badRequest, <String, Object?>{
         'ok': false,
@@ -1458,7 +1808,7 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
       });
       return;
     }
-    final Directory? folder = await _directory();
+    final Directory? folder = await _checkedReceiveFolder();
     if (folder == null) {
       await _json(request, HttpStatus.internalServerError, <String, Object?>{
         'ok': false,
@@ -1466,15 +1816,42 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
       });
       return;
     }
-    final File target = File(
-      '${folder.path}${Platform.pathSeparator}${_stamp()}-$name',
-    );
-    final File temp = File('${target.path}.part');
+    if (!await _hasSpaceFor(folder.path, length)) {
+      await _json(request, HttpStatus.insufficientStorage, <String, Object?>{
+        'ok': false,
+        'error': 'not enough free space',
+      });
+      return;
+    }
+
+    final String suffix = Random.secure()
+        .nextInt(1 << 32)
+        .toRadixString(16)
+        .padLeft(8, '0');
+    File? temp;
+    File? claim;
+    File? target;
+    bool promoted = false;
     int written = 0;
+    final DateTime receivedAt = _now();
     try {
+      temp = File(
+        '${folder.path}${Platform.pathSeparator}.nexus-upload-$suffix.part',
+      );
+      // Create the random `.part` exclusively so a pre-existing file, symlink
+      // or FIFO at that path is never followed or blocked on.
+      await temp.create(exclusive: true);
+      if (FileSystemEntity.typeSync(temp.path, followLinks: false) !=
+          FileSystemEntityType.file) {
+        throw FileSystemException('temp path is not a regular file');
+      }
+      final Stopwatch clock = Stopwatch()..start();
       final IOSink sink = temp.openWrite();
       try {
         await for (final List<int> chunk in request) {
+          if (clock.elapsed > kUploadTotalTimeout) {
+            throw TimeoutException('upload deadline exceeded');
+          }
           written += chunk.length;
           if (written > length) break;
           sink.add(chunk);
@@ -1485,16 +1862,54 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
       }
       if (written != length) {
         await _deleteQuietly(temp);
+        temp = null;
         await _json(request, HttpStatus.badRequest, <String, Object?>{
           'ok': false,
           'error': 'truncated',
         });
         return;
       }
+      if (FileSystemEntity.typeSync(temp.path, followLinks: false) !=
+              FileSystemEntityType.file ||
+          await temp.length() != length) {
+        throw FileSystemException('written file is not whole');
+      }
+      // Pick a fresh, unused name and claim it exclusively. An existing file,
+      // symlink, hardlink, FIFO or device at the first name is kept and the
+      // new upload gets the next conflict name instead.
+      final String stamp = _stamp(receivedAt);
+      for (int attempt = 0; attempt < 128; attempt++) {
+        final String candidateName =
+            attempt == 0 ? '$stamp-$name' : '$stamp-$name ($attempt)';
+        final File candidate = File(
+          '${folder.path}${Platform.pathSeparator}$candidateName',
+        );
+        if (FileSystemEntity.typeSync(candidate.path, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+          continue;
+        }
+        try {
+          claim = await candidate.create(exclusive: true);
+          target = candidate;
+          break;
+        } on FileSystemException {
+          continue;
+        }
+      }
+      if (target == null || claim == null) {
+        throw FileSystemException('no free file name');
+      }
       await temp.rename(target.path);
+      promoted = true;
+      temp = null;
+      claim = null;
+      makePrivatePath(target.path);
     } catch (error) {
-      await _deleteQuietly(temp);
-      debugPrint('FILE LINK: could not save ($error)');
+      if (!promoted) {
+        if (temp != null) await _deleteQuietly(temp);
+        if (claim != null) await _deleteQuietly(claim);
+      }
+      debugPrint('FILE LINK: could not save (${error.runtimeType})');
       await _json(request, HttpStatus.internalServerError, <String, Object?>{
         'ok': false,
         'error': 'could not save',
@@ -1503,16 +1918,16 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
     }
 
     final ReceivedFile received = ReceivedFile(
-      path: target.path,
+      path: target!.path,
       name: name,
       fromId: senderId,
       fromName: senderName.isEmpty ? 'a paired device' : senderName,
-      at: DateTime.now(),
+      at: receivedAt,
     );
     _received.insert(0, received);
     notifyListeners();
     _incoming.add(received);
-    debugPrint('FILE LINK: received $name from $senderName ($written bytes)');
+    debugPrint('FILE LINK: received a file from a paired device ($written bytes)');
     await _json(request, HttpStatus.ok, <String, Object?>{
       'ok': true,
       'saved': name,
@@ -1591,6 +2006,18 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
   void _pruneNonces() {
     final DateTime now = DateTime.now();
     _nonces.removeWhere((String _, DateTime expiry) => expiry.isBefore(now));
+    while (_nonces.length >= kMaxTransferNonces) {
+      String? oldestKey;
+      DateTime? oldestExpiry;
+      _nonces.forEach((String key, DateTime expiry) {
+        if (oldestExpiry == null || expiry.isBefore(oldestExpiry!)) {
+          oldestExpiry = expiry;
+          oldestKey = key;
+        }
+      });
+      if (oldestKey == null) break;
+      _nonces.remove(oldestKey);
+    }
   }
 
   String? _addressOf(PairedDevice device) {
@@ -1618,7 +2045,11 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
     final int? known = _dialPorts[key];
     if (known != null) return known;
     for (final int candidate in <int>[stored, port]) {
-      if (await _answersHello(address, candidate)) {
+      if (await _answersHello(
+        address,
+        candidate,
+        device.linkCertFingerprint,
+      )) {
         _dialPorts[key] = candidate;
         return candidate;
       }
@@ -1629,14 +2060,17 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
   }
 
   /// Whether [candidate] on [address] answers the file link's `hello`.
-  Future<bool> _answersHello(String address, int candidate) async {
-    final HttpClient client = HttpClient()
-      ..connectionTimeout = kTransferProbeTimeout;
+  Future<bool> _answersHello(
+    String address,
+    int candidate,
+    String pin,
+  ) async {
+    final HttpClient client = LinkTls.pinnedClient(pin);
     try {
       final HttpClientRequest request = await client
           .getUrl(
             Uri(
-              scheme: 'http',
+              scheme: LinkTls.scheme,
               host: address,
               port: candidate,
               path: kNexusHelloPath,
@@ -1656,10 +2090,20 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
   }
 
   static String _safeName(String raw) {
-    String name = raw.split(RegExp(r'[/\\]')).last.trim();
-    name = name.replaceAll(RegExp(r'[\x00-\x1f<>:"|?*]'), '_');
+    final String trimmed = raw.trim();
+    if (trimmed.isEmpty ||
+        trimmed == '.' ||
+        trimmed == '..' ||
+        trimmed.contains('/') ||
+        trimmed.contains('\\')) {
+      return '';
+    }
+    String name = trimmed.replaceAll(RegExp(r'[\x00-\x1f<>:"|?*]'), '_');
     if (name.startsWith('.')) name = '_$name';
-    if (name.isEmpty) name = 'file';
+    name = name.replaceAll(RegExp(r'[. ]+$'), '');
+    if (name.isEmpty || name == '_' || name == '_..' || name == '_.') {
+      return '';
+    }
     if (name.length > 120) {
       name = name.substring(name.length - 120);
     }
@@ -1668,14 +2112,19 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
 
   static Future<void> _deleteQuietly(File file) async {
     try {
-      if (await file.exists()) await file.delete();
+      // Only remove the exact regular file this service created. Never follow
+      // a symlink, recurse into a folder or block on a FIFO/device.
+      if (FileSystemEntity.typeSync(file.path, followLinks: false) !=
+          FileSystemEntityType.file) {
+        return;
+      }
+      await file.delete();
     } catch (_) {
       // A leftover `.part` is not worse than a lost transfer.
     }
   }
 
-  static String _stamp() {
-    final DateTime now = DateTime.now();
+  static String _stamp(DateTime now) {
     String two(int value) => value.toString().padLeft(2, '0');
     return '${now.year}${two(now.month)}${two(now.day)}-'
         '${two(now.hour)}${two(now.minute)}${two(now.second)}';
@@ -1691,11 +2140,15 @@ class FileTransferService extends ChangeNotifier implements FileTransport {
   static Future<Directory?> _defaultDirectory() async {
     try {
       final Directory documents = await getApplicationDocumentsDirectory();
-      return await Directory(
+      final Directory dir = Directory(
         '${documents.path}${Platform.pathSeparator}received',
-      ).create(recursive: true);
+      );
+      final bool existed = await dir.exists();
+      await dir.create(recursive: true);
+      if (!existed) makePrivatePath(dir.path, mode: '700');
+      return dir;
     } catch (error) {
-      debugPrint('FILE LINK: no received folder ($error)');
+      debugPrint('FILE LINK: no received folder (${error.runtimeType})');
       return null;
     }
   }

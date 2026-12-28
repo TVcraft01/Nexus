@@ -58,6 +58,7 @@ library;
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data' show Float32List, Int16List;
 import 'dart:convert' show jsonDecode, jsonEncode;
 import 'dart:io' show File, Platform, Process, ProcessResult;
 import 'dart:math' as math;
@@ -68,14 +69,21 @@ import 'package:flutter/foundation.dart'
         ValueListenable,
         defaultTargetPlatform,
         kIsWeb,
-        kReleaseMode,
         listEquals,
         visibleForTesting;
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/gestures.dart' show LongPressGestureRecognizer;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
-    show Clipboard, ClipboardData, HapticFeedback;
+    show
+        HapticFeedback,
+        LengthLimitingTextInputFormatter,
+        TextInputFormatter;
+
+import 'core/chat_limits.dart';
+import 'core/nexus_clipboard.dart';
+import 'core/voice_challenge.dart';
+
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
@@ -86,13 +94,20 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'core/action_audit.dart';
 import 'core/advanced_mode.dart';
+import 'core/app_dictionary.dart';
+import 'core/voice_matcher.dart';
+import 'core/bidi_text.dart';
+import 'core/clarification_voice.dart';
 import 'core/ai_status.dart';
 import 'core/appearance.dart';
 import 'core/connections.dart';
 import 'core/artifacts.dart';
 import 'core/attachment_pickers.dart';
 import 'core/attachments.dart';
+import 'core/query_log.dart';
 import 'core/capability.dart' show capabilityFor, defaultCapabilitiesFor;
+import 'core/capability_probe.dart' show CapabilityProbe;
+import 'core/chat_diagnostics.dart';
 import 'core/chat_log.dart';
 import 'core/clock_context.dart' show isClockQuestion;
 import 'core/command_interpreter.dart'
@@ -102,8 +117,14 @@ import 'core/interaction_mode.dart';
 import 'core/device_capabilities.dart';
 import 'core/device_memory.dart';
 import 'core/device_permissions.dart';
+import 'core/earphones_route.dart';
 import 'core/fast_path.dart';
+import 'core/voice_command_router.dart';
 import 'core/wake_command.dart';
+import 'core/open_listen_window.dart';
+import 'core/talking_mode.dart';
+import 'core/voice_training.dart';
+import 'core/voiceprint.dart';
 import 'core/file_link.dart';
 import 'core/llama_cpp_backend.dart';
 import 'core/llm.dart' show LlmModel;
@@ -113,6 +134,8 @@ import 'core/log_service.dart';
 import 'core/memory_service.dart';
 import 'core/math_helper.dart';
 import 'core/mic_access.dart';
+import 'core/battery_optimization.dart';
+import 'core/nexus_log.dart';
 import 'core/nexus_themes.dart';
 import 'core/vision_ai_service.dart';
 
@@ -137,16 +160,21 @@ import 'core/on_device_ai_service.dart';
 import 'core/on_device_model.dart';
 import 'core/notification_sync.dart';
 import 'core/onboarding.dart';
-import 'core/agent_tools.dart' show reminderClockLabel;
+import 'core/local_wipe.dart';
+import 'core/agent_tools.dart'
+    show reminderClockLabel, kModelApprovalRefusalText, kInjectedInstructionRefusalText, modelClaimsApproval, textCarriesInjectedInstruction;
 import 'core/reminder_alarms.dart';
 import 'core/reminders.dart';
+import 'core/routines.dart';
 // Hidden rather than shown name by name: this file needs the whole library —
 // the status words are an extension, and an extension comes with the import
 // rather than with a `show` list. `DeviceCapabilities` is the one name that
 // exists in both this and `device_capabilities.dart`, and hiding it is what
 // keeps the other import unambiguous.
 import 'core/agent_contract.dart' hide DeviceCapabilities;
+import 'core/app_language.dart';
 import 'core/app_services.dart';
+import 'l10n/l10n.dart';
 import 'core/brain.dart' show LocalBrain;
 import 'core/answers.dart' show AnswerContext, helpText;
 import 'core/memory.dart' show MemoryFact;
@@ -157,19 +185,27 @@ import 'core/agent/agent_store.dart';
 import 'core/agent/risk.dart';
 import 'core/agent/rollback.dart';
 import 'core/agent/tool.dart';
-import 'core/device_actions.dart' show ActionResult, DeviceActionBackend, gapAnswer;
+import 'core/device_actions.dart'
+    show ActionResult, DeviceActionBackend, deviceActionBackend, gapAnswer;
+import 'core/device_lock.dart';
 import 'core/phone_actions.dart' show PhoneActionBackend;
+import 'core/proactive_help.dart';
 import 'core/store.dart' show AgentPolicy, ControlPath;
 import 'core/pair_bridge.dart';
 import 'core/pair_invite.dart';
+import 'core/pair_scope.dart';
 import 'core/pair_token.dart';
 import 'core/paired_devices.dart';
+import 'core/pc_update.dart';
 import 'core/qr_pairing.dart' show QrPairingToken;
 import 'core/screen_capture.dart';
+import 'core/reply_guard.dart';
+import 'core/serial_queue.dart';
 import 'core/thought.dart';
 import 'core/vision_ai.dart';
 import 'core/voice_settings.dart';
 import 'core/web_search.dart';
+import 'core/command_service.dart';
 import 'core/system_prompt.dart';
 import 'core/services/icon_service.dart';
 import 'mesh/discovery.dart' show DiscoveredDevice;
@@ -181,6 +217,7 @@ import 'mesh/file_transfer_service.dart'
         ReceivedFile,
         kFileTransferPort;
 import 'mesh/chat_sync_bridge.dart';
+import 'mesh/connection_supervisor.dart' show PeerLink;
 import 'mesh/iroh_link.dart' show IrohLink, IrohStatus;
 import 'mesh/mesh_service.dart' as mesh_svc show PairedDevice;
 import 'split/reference_model.dart';
@@ -191,6 +228,7 @@ import 'mesh/mesh_lifecycle.dart' show MeshLifecycleObserver;
 import 'mesh/mesh_service.dart'
     show
         ClipEntry,
+        ClipboardBackend,
         IncomingAgentAction,
         IncomingPermissionRequest,
         MeshService,
@@ -207,15 +245,18 @@ import 'ui/artifact_page.dart';
 import 'ui/device_executor.dart' show DeviceExecutor;
 import 'ui/image_viewer_page.dart';
 import 'ui/local_files.dart' show openLocalFile;
+import 'ui/pair_sheet.dart' show showPairScopeApproval, showScopeChangeDialog;
 import 'ui/privacy_policy_view.dart' show PrivacyPolicyView;
 import 'ui/remote_files_page.dart' show RemoteFilesPage;
 import 'ui/server_agent_page.dart';
+import 'ui/sync_approval_card.dart';
 import 'ui/text_file_page.dart';
 import 'ui/trackpad_page.dart';
 import 'core/speech.dart';
 import 'core/system_actions.dart';
 import 'mesh/updater.dart';
 import 'mesh/wake_word.dart';
+import 'mesh/wake_background.dart';
 import 'core/capability.dart';
 
 // The shell's screens, split into part files: one library (so the private
@@ -229,6 +270,7 @@ part 'ui/home_tab.dart';
 part 'ui/live_mode_page.dart';
 part 'ui/model_gallery_page.dart';
 part 'ui/permissions_page.dart';
+part 'ui/proactive_settings_view.dart';
 part 'ui/settings_tab.dart';
 part 'ui/split_lab_page.dart';
 part 'ui/theme_picker.dart';
@@ -981,11 +1023,8 @@ abstract final class NexusTheme {
   /// Builds the whole app theme from one five-colour theme. Both brightness
   /// slots receive this theme so the system light/dark setting cannot repaint
   /// Dusk or a custom theme in colours the user did not choose.
-  static ThemeData fromTheme(NexusThemeSpec theme) => _build(
-    NexusUiColors.fromTheme(theme),
-    theme.brightness,
-    theme.primary,
-  );
+  static ThemeData fromTheme(NexusThemeSpec theme) =>
+      _build(NexusUiColors.fromTheme(theme), theme.brightness, theme.primary);
 
   static ThemeData light({NexusAccent accent = NexusAccent.purple}) =>
       _build(accent.palette(Brightness.light), Brightness.light, accent.seed);
@@ -993,11 +1032,7 @@ abstract final class NexusTheme {
   static ThemeData dark({NexusAccent accent = NexusAccent.purple}) =>
       _build(accent.palette(Brightness.dark), Brightness.dark, accent.seed);
 
-  static ThemeData _build(
-    NexusUiColors c,
-    Brightness brightness,
-    Color seed,
-  ) {
+  static ThemeData _build(NexusUiColors c, Brightness brightness, Color seed) {
     final base = ThemeData(useMaterial3: true, brightness: brightness);
     final scheme =
         ColorScheme.fromSeed(
@@ -1061,12 +1096,10 @@ abstract final class NexusTheme {
         shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.all(Radius.circular(22)),
         ),
-        titleTextStyle: NexusType.rowTitle(
-          c,
-        ).copyWith(fontSize: 18, fontWeight: FontWeight.w600),
-        contentTextStyle: NexusType.rowMeta(
-          c,
-        ).copyWith(fontSize: 14, color: c.textStrong),
+        titleTextStyle: NexusType.rowTitle(c)
+            .copyWith(fontSize: 18, fontWeight: FontWeight.w600),
+        contentTextStyle: NexusType.rowMeta(c)
+            .copyWith(fontSize: 14, color: c.textStrong),
       ),
       inputDecorationTheme: InputDecorationTheme(
         hintStyle: TextStyle(color: c.textMuted),
@@ -1076,9 +1109,7 @@ abstract final class NexusTheme {
         prefixIconColor: c.textMuted,
         suffixIconColor: c.textMuted,
         errorStyle: TextStyle(color: c.danger),
-        border: UnderlineInputBorder(
-          borderSide: BorderSide(color: c.hairline),
-        ),
+        border: UnderlineInputBorder(borderSide: BorderSide(color: c.hairline)),
         enabledBorder: UnderlineInputBorder(
           borderSide: BorderSide(color: c.hairline),
         ),
@@ -1198,6 +1229,14 @@ void main() async {
   // The lines the app already writes to `debugPrint` are also kept in memory,
   // where the hidden Developer Logs tab can show them.
   LogService.install();
+  // The diagnostic log that is written to a file as well as logcat: the last
+  // 200 chat, command, voice and audio lines survive for adb to pull later.
+  NexusLog.install();
+  // The installed-app dictionary behind sound-alike command matching: the
+  // phone's launcher list refreshes on package changes; the PC list comes
+  // from the PC agent (AppDictionary.reportPcApps).
+  AppDictionary.install();
+  unawaited(AppDictionary.ensureLoaded());
   // The eyes. Installed here rather than inside [VisionAiService.current] so
   // the interface does not import ML Kit and a widget test never builds a
   // platform model it cannot run. The vision model is asked for by file, and
@@ -1233,14 +1272,68 @@ void main() async {
   unawaited(MemoryService.instance.attach());
   unawaited(SystemPrompt.instance.attach());
   unawaited(VoiceSettings.instance.attach());
+  unawaited(AppLanguageSettings.instance.attach());
   unawaited(ModelChoice.instance.ensureLoaded());
+  // A fresh install has no identity, no key and no listener until the person
+  // finishes setup. The old path started all of them before the first frame,
+  // which put a device id and open ports on a machine still showing Welcome.
+  // Completed installs keep the same eager path they always had.
+  final bool onboarded = await Onboarding.isDone();
+  final AppServices? services = await startServicesForLaunch(
+    onboarded: onboarded,
+  );
+  final NexusThemeState themeState = await Appearance.themeState();
+  runApp(
+    NexusUiApp(
+      initialTheme: themeState.activeTheme,
+      initialCustomThemes: themeState.customThemes,
+      services: services,
+      startServices: onboarded ? null : launchNexusServices,
+    ),
+  );
+}
+
+/// Starts the app services only once onboarding is done.
+///
+/// A fresh install returns null and never touches the store, identity, keys
+/// or sockets. [NexusUiApp] calls [launchNexusServices] when the welcome
+/// screen is completed, so the same ordering holds on both paths.
+@visibleForTesting
+Future<AppServices?> startServicesForLaunch({
+  required bool onboarded,
+  Future<AppServices> Function()? start,
+}) async {
+  if (!onboarded) return null;
+  return await (start ?? launchNexusServices)();
+}
+
+/// Starts the mesh, identity and local services, then wires the shell to them.
+///
+/// This is the real production bootstrap, after the onboarding gate. The test
+/// seams are the same ones [startAppServices] already accepts; normal launches
+/// pass none of them.
+@visibleForTesting
+Future<AppServices> launchNexusServices({
+  String? dataDir,
+  ClipboardBackend? clipboard,
+  CapabilityProbe? capabilityProbe,
+  bool? startAgentDashboard,
+  bool? startBridge,
+  List<int>? irohSecret,
+}) async {
   // The mesh, the store and this device's identity, in that order of
   // consequence: the mesh binds TCP 51820 before the file link starts, which
   // is what lets the link take 51821 on this build and 51820 where nothing has
   // the port (see `FileTransferService.start`). It also installs the stored
-  // id into `PairIdentity`, so the QR and the announcements agree from the
-  // first frame.
-  final AppServices services = await startAppServices();
+  // id into `PairIdentity`, so the QR and the announcements agree.
+  final AppServices services = await startAppServices(
+    dataDir: dataDir,
+    clipboard: clipboard,
+    capabilityProbe: capabilityProbe,
+    startAgentDashboard: startAgentDashboard,
+    startBridge: startBridge,
+    irohSecret: irohSecret,
+  );
   // Chat sync rides the encrypted mesh: the same paired devices, with a
   // per-device permission and per-chat filters. Installed before the shell
   // draws so a chat edited on this device reaches any peer already online.
@@ -1285,6 +1378,9 @@ void main() async {
   // peer the mesh has never paired — those rows keep the token rule.
   FileTransferService.instance.peerControlKeyLookup =
       services.mesh.controlKeyFor;
+  FileTransferService.instance.peerFileKeyLookup = services.mesh.fileKeyFor;
+  FileTransferService.instance.peerFilesAllowed = (String id) =>
+      services.mesh.deviceAllowsPermission(id, NexusPermission.readFiles);
   // What an accepted control request is labelled with, and the per-path count
   // that says which proof is still doing real work on a shipped build. Three
   // paths, three deletion criteria; see `NexusStore.controlPathSeen`.
@@ -1300,14 +1396,7 @@ void main() async {
   // sheet and the listener agree about tokens and ports by construction.
   FileLink.transport = FileTransferService.instance;
   unawaited(FileTransferService.instance.start());
-  final NexusThemeState themeState = await Appearance.themeState();
-  runApp(
-    NexusUiApp(
-      initialTheme: themeState.activeTheme,
-      initialCustomThemes: themeState.customThemes,
-      services: services,
-    ),
-  );
+  return services;
 }
 
 /// The accent a stored seed stands for.
@@ -1392,6 +1481,17 @@ PeerActionDecision decidePeerAction({
 /// A missing permission always asks the owner first — no policy, not even
 /// 'auto' on a verified frame, may run an action on a device that has not
 /// granted the permission it needs.
+/// True only when [current] is the exact request [expected] came from. A tap
+/// on a card that a newer peer request replaced must never answer the new one.
+bool isSamePeerRequestAction(
+  IncomingAgentAction? current,
+  IncomingAgentAction expected,
+) =>
+    current != null &&
+    identical(current, expected) &&
+    current.from == expected.from &&
+    current.request.requestId == expected.request.requestId;
+
 enum PeerRequestDecision { askPermission, runNow, ask, refuse }
 
 @visibleForTesting
@@ -1399,9 +1499,12 @@ PeerRequestDecision decidePeerRequest({
   required bool permissionGranted,
   required AgentPolicy policy,
   required bool trusted,
+  bool locked = false,
 }) {
   if (!permissionGranted) return PeerRequestDecision.askPermission;
   return switch (decidePeerAction(policy: policy, trusted: trusted)) {
+    // A locked phone waits for the owner, even under an auto-approval.
+    PeerActionDecision.runNow when locked => PeerRequestDecision.ask,
     PeerActionDecision.runNow => PeerRequestDecision.runNow,
     PeerActionDecision.ask => PeerRequestDecision.ask,
     PeerActionDecision.refuse => PeerRequestDecision.refuse,
@@ -1422,6 +1525,7 @@ class NexusUiApp extends StatefulWidget {
     this.initialTheme,
     this.initialCustomThemes = const <NexusThemeSpec>[],
     this.services,
+    this.startServices,
   });
 
   /// The theme to open with, read from the preference before the first frame.
@@ -1440,15 +1544,24 @@ class NexusUiApp extends StatefulWidget {
   /// the one that has a mesh behind it. Pass 2 is what moves a tab onto it.
   final AppServices? services;
 
+  /// Starts local services when a fresh install leaves onboarding. Null on a
+  /// completed install (which is already running) and in widget tests.
+  final Future<AppServices> Function()? startServices;
+
   @override
   State<NexusUiApp> createState() => _NexusUiAppState();
 }
 
 class _NexusUiAppState extends State<NexusUiApp> {
+  /// The running services. On a completed install this is [_services]
+  /// from the first frame; on a fresh install it starts here only when the
+  /// welcome screen is completed.
+  AppServices? _services;
+  bool _startingServices = false;
+
   /// Which theme every surface paints itself with. Read from the preference in
   /// [main] so the first frame is already the user's colours.
-  late NexusThemeSpec _theme =
-      widget.initialTheme ?? NexusThemes.defaultTheme;
+  late NexusThemeSpec _theme = widget.initialTheme ?? NexusThemes.defaultTheme;
 
   /// The user's own saved themes. Built-in themes are not kept here.
   late final List<NexusThemeSpec> _customThemes = List<NexusThemeSpec>.of(
@@ -1507,45 +1620,34 @@ class _NexusUiAppState extends State<NexusUiApp> {
   /// an upgrade can still say which one it is.
   bool _modeChosen = true;
 
-  /// The language voice listens and speaks in — and, since there is one
-  /// setting, the language the interface asks the system for.
-  ///
-  /// It is read from [VoiceSettings] rather than stored a second time: a user
-  /// who picks Français in Voice & speech has already said what language they
-  /// read, and two preferences would let the transcript, the spoken reply and
-  /// the screen disagree.
+  /// The language voice listens and speaks in. It is separate from the app
+  /// (screen text) language, which has its own preference and row.
   late final VoiceSettings _voice = VoiceSettings.instance;
+
+  /// The language the screens are written in. Read from [AppLanguageSettings],
+  /// stored under `nexus.app.language`, and independent of [VoiceSettings].
+  late final AppLanguageSettings _appLanguage = AppLanguageSettings.instance;
 
   @override
   void initState() {
     super.initState();
-    final AppServices? services = widget.services;
-    if (services != null) {
-      // The mesh belongs to the app, not to a tab: its discovery, its pairing
-      // rows and what a peer announced are the same answers wherever the user
-      // is standing. The observer stops it on engine detach, which is the one
-      // thing that keeps 51820 from staying bound to a dead engine.
-      _meshLifecycle = MeshLifecycleObserver(services.mesh);
-      WidgetsBinding.instance.addObserver(_meshLifecycle!);
-      NearbyDevices.instance.bindTo(services.mesh);
-      // Built here rather than in the tab that will use it: the executor is a
-      // property of the app (what *this* device can do), not of a screen, and
-      // a second one built on a tab rebuild would be a second answer.
-      _executor = launchedExecutor(services);
-      // A peer's request must be answered wherever the user is standing, and
-      // the shell is the one thing that is always mounted. A card that only
-      // appeared while its tab was open is the same mistake the ping handler
-      // refuses to make.
-      services.mesh.addListener(_onMeshChanged);
-    }
+    _services = widget.services;
+    final AppServices? services = _services;
+    if (services != null) _attachServices(services);
     _pings = FileTransferService.instance.pings.listen(_onPing);
     _voice.addListener(_onVoiceChanged);
+    _appLanguage.addListener(_onAppLanguageChanged);
     // The first reply should not pay for constructing a speech engine. This is
     // a warm-up, not a request to speak: a device with no engine answers false
     // and the card stays the answer.
     unawaited(SpeechOutput.current.warmUp());
     unawaited(
       _voice.attach().then((_) {
+        if (mounted) setState(() {});
+      }),
+    );
+    unawaited(
+      _appLanguage.attach().then((_) {
         if (mounted) setState(() {});
       }),
     );
@@ -1564,14 +1666,37 @@ class _NexusUiAppState extends State<NexusUiApp> {
     unawaited(InteractionModeSetting.instance.attach());
   }
 
+  void _attachServices(AppServices services) {
+    // The mesh belongs to the app, not to a tab: its discovery, its pairing
+    // rows and what a peer announced are the same answers wherever the user
+    // is standing. The observer stops it on engine detach, which is the one
+    // thing that keeps 51820 from staying bound to a dead engine.
+    _meshLifecycle = MeshLifecycleObserver(services.mesh);
+    WidgetsBinding.instance.addObserver(_meshLifecycle!);
+    NearbyDevices.instance.bindTo(services.mesh);
+    // Built here rather than in the tab that will use it: the executor is a
+    // property of the app (what *this* device can do), not of a screen, and
+    // a second one built on a tab rebuild would be a second answer.
+    _executor = launchedExecutor(services);
+    // A peer's request must be answered wherever the user is standing, and
+    // the shell is the one thing that is always mounted. A card that only
+    // appeared while its tab was open is the same mistake the ping handler
+    // refuses to make.
+    services.mesh.addListener(_onMeshChanged);
+  }
+
   void _onVoiceChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _onAppLanguageChanged() {
     if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
     final MeshLifecycleObserver? lifecycle = _meshLifecycle;
-    final AppServices? services = widget.services;
+    final AppServices? services = _services;
     if (services != null) services.mesh.removeListener(_onMeshChanged);
     if (lifecycle != null && services != null) {
       WidgetsBinding.instance.removeObserver(lifecycle);
@@ -1581,6 +1706,7 @@ class _NexusUiAppState extends State<NexusUiApp> {
     unawaited(_pings?.cancel());
     _pings = null;
     _voice.removeListener(_onVoiceChanged);
+    _appLanguage.removeListener(_onAppLanguageChanged);
     super.dispose();
   }
 
@@ -1621,7 +1747,7 @@ class _NexusUiAppState extends State<NexusUiApp> {
   /// each of those would be work done for nothing; only an unanswered request
   /// has something to say, and the tabs listen to the mesh themselves.
   void _onMeshChanged() {
-    final AppServices? services = widget.services;
+    final AppServices? services = _services;
     if (services == null) return;
     final IncomingAgentAction? action = services.mesh.takeIncomingAgentAction();
     if (action != null) unawaited(_handlePeerAction(action));
@@ -1638,7 +1764,7 @@ class _NexusUiAppState extends State<NexusUiApp> {
 
   /// The name this device knows [id] by, for a sentence a person reads.
   String _peerNameOf(String id) {
-    final AppServices? services = widget.services;
+    final AppServices? services = _services;
     if (services == null) return id;
     for (final peer in services.mesh.pairedDevices) {
       if (peer.id == id) return peer.name;
@@ -1652,17 +1778,19 @@ class _NexusUiAppState extends State<NexusUiApp> {
   /// puts a card on the Devices list instead. Whichever it is, the sender gets
   /// an answer: [IncomingAgentAction] cannot be resolved any other way.
   Future<void> _handlePeerAction(IncomingAgentAction action) async {
-    final MeshService? mesh = widget.services?.mesh;
+    final MeshService? mesh = _services?.mesh;
     final NexusPermission? required = action.requiredPermission;
     final bool granted =
         required == null ||
         (mesh != null
             ? mesh.hasPermission(action.from, required)
             : action.permissionGranted);
+    final bool locked = await DeviceLock.isLocked();
     switch (decidePeerRequest(
       permissionGranted: granted,
       policy: action.policy,
       trusted: action.trusted,
+      locked: locked,
     )) {
       case PeerRequestDecision.refuse:
         final AgentDispatchResult result = await action.refuse(
@@ -1733,11 +1861,18 @@ class _NexusUiAppState extends State<NexusUiApp> {
   ///
   /// Approving runs the same path an 'auto' request takes, so the sentence the
   /// peer gets is the same sentence it would have got without the tap.
-  Future<void> _answerPeerRequest(bool approve) async {
-    final IncomingAgentAction? action = _peerRequest;
-    if (action == null) return;
+  Future<void> _answerPeerRequest(
+    IncomingAgentAction expected,
+    bool approve,
+  ) async {
+    final IncomingAgentAction? current = _peerRequest;
+    if (current == null || !isSamePeerRequestAction(current, expected)) {
+      if (mounted) _notifyDevice('That request was replaced. Nothing was done.');
+      return;
+    }
+    final IncomingAgentAction action = current;
     setState(() => _peerRequest = null);
-    final MeshService? mesh = widget.services?.mesh;
+    final MeshService? mesh = _services?.mesh;
     final NexusPermission? required = action.requiredPermission;
     final bool needsPermission =
         required != null &&
@@ -1773,7 +1908,7 @@ class _NexusUiAppState extends State<NexusUiApp> {
     final IncomingPermissionRequest? request = _permissionRequest;
     if (request == null) return;
     setState(() => _permissionRequest = null);
-    final MeshService? mesh = widget.services?.mesh;
+    final MeshService? mesh = _services?.mesh;
     if (mesh != null) {
       await mesh.answerPermissionRequest(request, allow);
     }
@@ -1810,13 +1945,13 @@ class _NexusUiAppState extends State<NexusUiApp> {
         ]);
         shown = result.exitCode == 0;
       } catch (error) {
-        debugPrint('PING: no native notification ($error)');
+        debugPrint('PING: no native notification (${error.runtimeType})');
       }
     }
     if (!shown && mounted) _showPingSnack(text);
   }
 
-    /// Saves the active theme and the custom list. Fire-and-forget: the frame
+  /// Saves the active theme and the custom list. Fire-and-forget: the frame
   /// the user is looking at must not wait on a file.
   void _saveThemeState() {
     unawaited(
@@ -1873,8 +2008,42 @@ class _NexusUiAppState extends State<NexusUiApp> {
   /// that could not be read counts as answered: [needsChoice] is built on
   /// `loaded`, and [InteractionModeSetting.attach] settles that either way.
   Future<void> _finishOnboarding() async {
+    if (_startingServices) return;
     await InteractionModeSetting.instance.attach();
-    if (!mounted) return;
+    AppServices? started;
+    if (_services == null && widget.startServices != null) {
+      _startingServices = true;
+      try {
+        started = await widget.startServices!();
+      } catch (error) {
+        // The type only: a startup failure can carry a private path.
+        debugPrint(
+          'NEXUS startup: local services did not start (${error.runtimeType})',
+        );
+        if (mounted) {
+          _messengerKey.currentState
+            ?..hideCurrentSnackBar()
+            ..showSnackBar(
+              const SnackBar(
+                content: Text(
+                  'Nexus could not start its local services. Try again.',
+                ),
+              ),
+            );
+        }
+        return;
+      } finally {
+        _startingServices = false;
+      }
+    }
+    if (!mounted) {
+      if (started != null) unawaited(stopAppServices(started));
+      return;
+    }
+    if (started != null) {
+      _services = started;
+      _attachServices(started);
+    }
     setState(() {
       _onboarded = true;
       _modeChosen = !InteractionModeSetting.instance.needsChoice;
@@ -1897,20 +2066,19 @@ class _NexusUiAppState extends State<NexusUiApp> {
       theme: NexusTheme.fromTheme(_theme),
       darkTheme: NexusTheme.fromTheme(_theme),
       themeMode: ThemeMode.system,
-      // The interface language follows the voice language: one setting moves
-      // the recognizer, the voice, and the words on screen, so a French phone
-      // does not dictate in French and read English back. The delegates come
-      // from flutter_localizations, which is what makes Material's own strings
-      // — dialog buttons, tooltips, date pickers — follow too; the app's copy
-      // switches where it has a translation and stays English where it does
-      // not, which is honest preparation rather than a half-translated screen.
-      locale: nexusLocaleFor(_voice.language),
+      // The screen text language is its own setting, separate from the voice
+      // language: a person can listen in one language and read the screen in
+      // another. The app strings come from lib/l10n/app_*.arb, with English as
+      // the fallback; the global delegates make Material's own strings — dialog
+      // buttons, tooltips, date pickers — and right-to-left direction follow.
+      locale: _appLanguage.locale,
       localizationsDelegates: const <LocalizationsDelegate<dynamic>>[
+        AppLocalizationsDelegate(),
         GlobalMaterialLocalizations.delegate,
         GlobalWidgetsLocalizations.delegate,
         GlobalCupertinoLocalizations.delegate,
       ],
-      supportedLocales: nexusSupportedLocales,
+      supportedLocales: appSupportedLocales,
       // The native splash is the brand mark on the same flat field the
       // artwork is drawn on (flutter_native_splash, see pubspec.yaml). Flutter
       // cannot animate that window away, so the first frame repeats the same
@@ -1927,8 +2095,8 @@ class _NexusUiAppState extends State<NexusUiApp> {
             onThemeSelected: _selectTheme,
             onCustomThemeSaved: _saveCustomTheme,
             onCustomThemeDeleted: _deleteCustomTheme,
-            mesh: widget.services?.mesh,
-            services: widget.services,
+            mesh: _services?.mesh,
+            services: _services,
             executor: _executor,
             peerRequest: _peerRequest,
             onPeerRequestAnswered: _answerPeerRequest,
@@ -2173,7 +2341,6 @@ class _InteractionModePageState extends State<_InteractionModePage> {
   @override
   Widget build(BuildContext context) {
     final c = context.ui;
-    final bool french = nexusIsFrench(context);
     return Scaffold(
       backgroundColor: c.background,
       body: SafeArea(
@@ -2186,17 +2353,15 @@ class _InteractionModePageState extends State<_InteractionModePage> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
                   Text(
-                    french
-                        ? 'Comment Nexus doit-il répondre ?'
-                        : 'How should Nexus answer?',
+                    context.tr('How should Nexus answer?'),
                     style: NexusType.greeting(c),
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    french
-                        ? 'Vous pourrez changer d’avis à tout moment.'
-                        : 'You can change your mind any time — this only sets '
-                              'the default tone.',
+                    context.tr(
+                      'You can change your mind any time — this only sets '
+                      'the default tone.',
+                    ),
                     style: NexusType.lede(c),
                   ),
                   const SizedBox(height: 24),
@@ -2231,12 +2396,14 @@ class _InteractionModePageState extends State<_InteractionModePage> {
                               color: c.onAccent,
                             ),
                           )
-                        : const Text('Continue'),
+                        : Text(context.tr('Continue')),
                   ),
                   const SizedBox(height: 16),
                   Text(
-                    'No account, no cloud. The mode changes the tone of answers '
-                    'and nothing about where they come from.',
+                    context.tr(
+                      'No account, no cloud. The mode changes the tone of answers '
+                      'and nothing about where they come from.',
+                    ),
                     textAlign: TextAlign.center,
                     style: NexusType.rowMeta(c).copyWith(fontSize: 11.5),
                   ),
@@ -2381,7 +2548,7 @@ class _WelcomeViewState extends State<WelcomeView> {
     try {
       present = await _onDevice.model.withChoice(choice).isPresent();
     } on Object catch (error) {
-      debugPrint('WELCOME: could not look for a model ($error)');
+      debugPrint('WELCOME: could not look for a model (${error.runtimeType})');
     }
     if (!mounted) return;
     setState(() {
@@ -2404,7 +2571,6 @@ class _WelcomeViewState extends State<WelcomeView> {
       _progress = 0;
       _error = null;
     });
-    await ModelChoice.instance.select(_recommended);
     final bool ok = await _onDevice.download(
       onProgress: (double progress) {
         if (mounted) setState(() => _progress = progress);
@@ -2419,6 +2585,9 @@ class _WelcomeViewState extends State<WelcomeView> {
       });
       return;
     }
+    // Only record the choice after the model is verified on disk, so an
+    // interrupted setup leaves no half-made choice behind.
+    await ModelChoice.instance.select(_recommended);
     await Onboarding.complete();
     if (!mounted) return;
     ScaffoldMessenger.of(context)
@@ -2462,24 +2631,29 @@ class _WelcomeViewState extends State<WelcomeView> {
                 child: ListView(
                   padding: const EdgeInsets.fromLTRB(20, 28, 20, 28),
                   children: <Widget>[
-                    Text('Welcome to Nexus.', style: NexusType.greeting(c)),
+                    Text(
+                      context.tr('Welcome to Nexus.'),
+                      style: NexusType.greeting(c),
+                    ),
                     const SizedBox(height: 6),
                     Text(
-                      "Let's get your private AI set up.",
+                      context.tr("Let's get your private AI set up."),
                       style: NexusType.lede(c),
                     ),
                     const SizedBox(height: 26),
-                    NexusRow(
-                      title: _probed
-                          ? 'This device has ${DeviceMemory.label(_ram)} of RAM'
-                          : 'Checking this device',
-                      subtitle: _probed
-                          ? recommendationReason(_ram, choice)
-                          : 'Reading how much memory it has…',
-                      leading: const NexusIconTile(Icons.memory_rounded),
-                    ),
-                    const SizedBox(height: 8),
-                    if (_supported)
+                    if (_supported) ...<Widget>[
+                      NexusRow(
+                        title: _probed
+                            ? context.tr(
+                                'This device has ${DeviceMemory.label(_ram)} of RAM',
+                              )
+                            : context.tr('Checking this device'),
+                        subtitle: _probed
+                            ? recommendationReason(_ram, choice)
+                            : context.tr('Reading how much memory it has…'),
+                        leading: const NexusIconTile(Icons.memory_rounded),
+                      ),
+                      const SizedBox(height: 8),
                       NexusRow(
                         title: _present
                             ? '${choice.label} — already downloaded'
@@ -2489,14 +2663,15 @@ class _WelcomeViewState extends State<WelcomeView> {
                           Icons.auto_awesome_rounded,
                         ),
                         accentTitle: true,
-                      )
-                    else
-                      const NexusRow(
-                        title: 'This device cannot run a model',
-                        subtitle:
-                            'Nexus will answer from Ollama on your PC, on the '
-                            'same Wi-Fi. Everything else works without it.',
-                        leading: NexusIconTile(Icons.cloud_off_rounded),
+                      ),
+                    ] else
+                      NexusRow(
+                        title: context.tr('This device cannot run a model'),
+                        subtitle: context.tr(
+                          'Nexus will answer from Ollama on your PC, on the '
+                          'same Wi-Fi. Everything else works without it.',
+                        ),
+                        leading: const NexusIconTile(Icons.cloud_off_rounded),
                       ),
                     if (_downloading) ...<Widget>[
                       const SizedBox(height: 14),
@@ -2529,25 +2704,27 @@ class _WelcomeViewState extends State<WelcomeView> {
                             : (_present ? _skip : _download),
                         child: Text(
                           _downloading
-                              ? 'Downloading…'
+                              ? context.tr('Downloading…')
                               : (_present
-                                    ? 'Start chatting'
-                                    : 'Download Recommended AI'),
+                                    ? context.tr('Start chatting')
+                                    : context.tr('Download Recommended AI')),
                         ),
                       ),
                     const SizedBox(height: 10),
                     TextButton(
                       key: kNexusWelcomeSkip,
                       onPressed: _downloading ? null : _skip,
-                      child: const Text('Skip for now'),
+                      child: Text(context.tr('Skip for now')),
                     ),
-                    const SizedBox(height: 18),
-                    Text(
-                      'Both models run entirely on this device. Nothing you say '
-                      'is sent anywhere, and you can switch or delete them in '
-                      'Settings.',
-                      style: NexusType.rowMeta(c).copyWith(height: 1.5),
-                    ),
+                    if (_supported) ...<Widget>[
+                      const SizedBox(height: 18),
+                      Text(
+                        'Both models run entirely on this device. Nothing you '
+                        'say is sent anywhere, and you can switch or delete '
+                        'them in Settings.',
+                        style: NexusType.rowMeta(c).copyWith(height: 1.5),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -2618,7 +2795,8 @@ class NexusShell extends StatefulWidget {
   final IncomingAgentAction? peerRequest;
 
   /// The user's answer to [peerRequest]. True runs it here; false refuses.
-  final Future<void> Function(bool approve)? onPeerRequestAnswered;
+  final Future<void> Function(IncomingAgentAction action, bool approve)?
+      onPeerRequestAnswered;
 
   /// A partner's request for a permission on this device, shown as a friendly
   /// card above the device list until the owner taps Allow or Not now.
@@ -2808,27 +2986,27 @@ class _NexusShellState extends State<NexusShell> {
     // nothing every time the switch moved, taking a half-typed message with
     // them.
     final List<NexusTabSpec> tabs = <NexusTabSpec>[
-      const NexusTabSpec(
-        'Home',
+      NexusTabSpec(
+        context.tr('Home'),
         Icons.home_outlined,
         Icons.home_rounded,
         pageIndex: 0,
       ),
       if (_advanced)
-        const NexusTabSpec(
-          'Files',
+        NexusTabSpec(
+          context.tr('Files'),
           Icons.folder_outlined,
           Icons.folder_rounded,
           pageIndex: 1,
         ),
-      const NexusTabSpec(
-        'Devices',
+      NexusTabSpec(
+        context.tr('Devices'),
         Icons.devices_outlined,
         Icons.devices_rounded,
         pageIndex: 2,
       ),
-      const NexusTabSpec(
-        'Settings',
+      NexusTabSpec(
+        context.tr('Settings'),
         Icons.settings_outlined,
         Icons.settings_rounded,
         pageIndex: 3,
@@ -2837,8 +3015,8 @@ class _NexusShellState extends State<NexusShell> {
         // Page 4, whatever position it holds in the bar: with Files hidden it
         // is the fourth tab and the fifth page, and reading the position as the
         // page would open Settings instead of the logs.
-        const NexusTabSpec(
-          'Logs',
+        NexusTabSpec(
+          context.tr('Logs'),
           Icons.terminal_outlined,
           Icons.terminal_rounded,
           pageIndex: 4,
@@ -3079,7 +3257,7 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
                 children: <Widget>[
                   Expanded(
                     child: Text(
-                      'Chats',
+                      context.tr('Chats'),
                       style: NexusType.rowTitle(c).copyWith(
                         fontSize: 13,
                         fontWeight: FontWeight.w600,
@@ -3090,7 +3268,7 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
                   ),
                   IconButton(
                     key: kNexusNewIncognitoChat,
-                    tooltip: 'New incognito chat',
+                    tooltip: context.tr('New incognito chat'),
                     visualDensity: VisualDensity.compact,
                     onPressed: () {
                       widget.onSelected(0);
@@ -3104,7 +3282,7 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
                   ),
                   IconButton(
                     key: kNexusNewChat,
-                    tooltip: 'New chat',
+                    tooltip: context.tr('New chat'),
                     visualDensity: VisualDensity.compact,
                     onPressed: () {
                       widget.onSelected(0);
@@ -3135,7 +3313,7 @@ class _NexusWideSidebarState extends State<_NexusWideSidebar> {
                     return Padding(
                       padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
                       child: Text(
-                        'No conversations yet.',
+                        context.tr('No conversations yet.'),
                         style: NexusType.rowMeta(c),
                       ),
                     );
@@ -3590,12 +3768,16 @@ class DeveloperLogsTab extends StatelessWidget {
   }
 
   Future<void> _copy(BuildContext context, String text) async {
-    await Clipboard.setData(ClipboardData(text: text));
+    final bool ok = await NexusClipboard.setSensitiveText(text);
     if (!context.mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        const SnackBar(content: Text('Logs copied to clipboard.')),
+        SnackBar(
+          content: Text(
+            ok ? 'Logs copied to clipboard.' : 'Could not copy logs.',
+          ),
+        ),
       );
   }
 }
@@ -3952,6 +4134,55 @@ Future<void> showNexusUpdateDialog(
   }
 }
 
+/// Offers the newer build found on the paired PC. The prompt names the build,
+/// its size, and where it comes from; Update downloads it from that PC.
+Future<bool> showPcUpdatePrompt(BuildContext context, PcUpdateInfo info) async {
+  final NexusUiColors c = context.ui;
+  return await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          key: const ValueKey<String>('pc-update-dialog'),
+          backgroundColor: c.surface,
+          title: Text(
+            'Update from your PC',
+            style: NexusType.rowTitle(dialogContext.ui),
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                'Nexus ${info.label} is ready on your PC (${info.sizeLabel}).',
+                key: const ValueKey<String>('pc-update-dialog-body'),
+                style: NexusType.rowMeta(dialogContext.ui)
+                    .copyWith(height: 1.4),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'Nexus downloads it from your PC and checks the file before '
+                'install.',
+                style: NexusType.rowMeta(dialogContext.ui)
+                    .copyWith(height: 1.4),
+              ),
+            ],
+          ),
+          actions: <Widget>[
+            TextButton(
+              key: const ValueKey<String>('pc-update-dialog-later'),
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: Text('Not now', style: TextStyle(color: c.textMuted)),
+            ),
+            FilledButton(
+              key: const ValueKey<String>('pc-update-dialog-update'),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Update'),
+            ),
+          ],
+        ),
+      ) ??
+      false;
+}
+
 /// The title on the dialog that stands in front of a destructive row.
 const String kNexusDeleteModelTitle = 'Delete AI Model?';
 
@@ -4144,6 +4375,7 @@ class NexusMockMessage {
     this.visionLabels = const <String>[],
     this.reasoning,
     this.sourceLabel,
+    this.turnId = 0,
   });
 
   final String text;
@@ -4260,6 +4492,11 @@ class NexusMockMessage {
   /// The paired device that answered, when the reply came over the mesh.
   /// Drawn as a small label under the answer; null for a local answer.
   final String? sourceLabel;
+
+  /// Identity of a queued turn's placeholder. Earlier replies can insert or
+  /// remove lines, so the queued answer looks up this id instead of holding a
+  /// list index that another turn may have shifted.
+  final int turnId;
 }
 
 // ---------------------------------------------------------------------------
@@ -4369,31 +4606,98 @@ String? _askedNameIn(String loose) {
 /// JSON either. It is read by [nexusReadableText], which takes the answer out
 /// of it — `{"result": 4}` is "4" — and the same goes for a reply with no
 /// action in it at all. The model may answer in JSON; the thread speaks prose.
-NexusActionIntercept interceptSystemActions(String reply) {
+NexusActionIntercept interceptSystemActions(String reply, {String? prompt}) {
+  // A model reply that claims an approval approves nothing: strip every
+  // action block and answer with the refusal, so no action can run from it.
+  if (modelClaimsApproval(reply)) {
+    return const NexusActionIntercept(kModelApprovalRefusalText, <SystemActionCall>[]);
+  }
+  if (textCarriesInjectedInstruction(reply)) {
+    return const NexusActionIntercept(
+      kInjectedInstructionRefusalText,
+      <SystemActionCall>[],
+    );
+  }
+  // A prompt echo or template is not an answer, and nothing inside it may run:
+  // an action belongs to a real reply to the message that asked for it. The
+  // caller also retries, but this gate is the last line of defence.
+  if (nexusReplyLooksBad(reply)) {
+    return const NexusActionIntercept('', <SystemActionCall>[]);
+  }
+  // When the user's prompt is known, an action is only taken out of the prose
+  // and given to the shell when that prompt actually asks for it. A hostile
+  // model reply to "what is a river" carrying {"action":"set_flashlight"}
+  // stays text for the reader and never starts anything.
+  bool allowed(SystemActionCall? call) =>
+      call != null && (prompt == null || nexusActionRequested(call, prompt));
   final List<SystemActionCall> calls = <SystemActionCall>[];
   final List<String> refused = <String>[];
+  // Find every outer balanced {...} block, plus whether it sits in a Markdown
+  // fence. Nested actions (in a wrapper or a "reply" string) are inspected as
+  // part of their outer block, never trusted as a top-level request.
+  final List<RegExpMatch> fences = RegExp(r'```[\s\S]*?```').allMatches(reply).toList();
+  bool inFence(int offset) => fences.any(
+    (RegExpMatch f) => offset >= f.start && offset < f.end,
+  );
+  final List<_ActionBlockScan> blocks = _scanActionBlocks(reply);
+  final List<_ActionBlockScan> actionBlocks = blocks
+      .where((_ActionBlockScan b) => b.names.isNotEmpty)
+      .toList();
+  // Two or more action-shaped blocks (or an action in a second object) can
+  // never be a single clean request: refuse all of them.
+  final bool multiple = actionBlocks.length > 1;
   String prose = reply;
-  for (final RegExpMatch match in _actionBlock.allMatches(reply)) {
-    final String? block = match.group(0);
-    if (block == null) continue;
-    final String loose = _looseActionJson(block);
-    final SystemActionCall? call = SystemActionCall.tryParse(loose);
-    final String? asked = _askedNameIn(loose);
-    if (call == null && asked == null) continue;
-    if (call == null) {
-      refused.add(asked!);
-    } else {
-      calls.add(call);
+  final List<String> strips = <String>[];
+  for (final _ActionBlockScan b in actionBlocks) {
+    final String? name = b.names.first;
+    SystemActionCall? parsed;
+    if (!multiple && b.clean && name != null) {
+      parsed = SystemActionCall.tryParse(b.raw);
+      if (parsed == null) {
+        // Loose forms (unquoted keys, single quotes, trailing comma) go through
+        // the same guarded parser after normalisation.
+        parsed = SystemActionCall.tryParse(_looseActionJson(b.raw));
+      }
     }
-    prose = prose.replaceFirst(block, '');
+    if (parsed != null && allowed(parsed)) {
+      calls.add(parsed);
+    } else {
+      for (final String n in b.names) {
+        refused.add(n);
+      }
+    }
+    strips.add(b.raw);
+  }
+  // Also catch malformed action text with no balanced block (truncated or in
+  // an array) so it is never shown as JSON or run.
+  if (actionBlocks.isEmpty) {
+    final String loose = _looseActionJson(reply);
+    final Match? m = RegExp(
+      r'"?action"?\s*:\s*(\[[^\]]*\]|"[^"]*"|[A-Za-z_][A-Za-z0-9_ -]*)',
+      caseSensitive: false,
+    ).firstMatch(loose);
+    if (m != null) {
+      final String name = _cleanActionName(m.group(1)!);
+      if (name.isNotEmpty) refused.add(name);
+    }
+  }
+  for (final String raw in strips) {
+    prose = prose.replaceFirst(raw, '');
+  }
+  if (actionBlocks.any((_ActionBlockScan b) => inFence(b.start))) {
+    for (final RegExpMatch f in fences) {
+      if (_scanActionBlocks(f.group(0)!).isNotEmpty) {
+        prose = prose.replaceFirst(f.group(0)!, '');
+      }
+    }
   }
   if (calls.isEmpty && refused.isEmpty) {
     // Nothing loose matched. Strict JSON can still be an action with nested
     // braces in a string argument (an app called "Notes {beta}"), which the
     // flat-block scan above deliberately does not read.
     final SystemActionCall? strict = SystemActionCall.tryParse(reply);
-    if (strict != null) {
-      return NexusActionIntercept('', <SystemActionCall>[strict]);
+    if (allowed(strict)) {
+      return NexusActionIntercept('', <SystemActionCall>[strict!]);
     }
     final String? asked = _askedNameIn(_looseActionJson(reply));
     if (asked != null) {
@@ -4413,6 +4717,316 @@ NexusActionIntercept interceptSystemActions(String reply) {
     calls,
     refused: refused,
   );
+}
+
+class _ActionBlockScan {
+  const _ActionBlockScan(this.start, this.raw, this.names, this.clean);
+  final int start;
+  final String raw;
+  final List<String> names;
+  final bool clean;
+}
+
+String _cleanActionName(String raw) {
+  String s = raw.trim();
+  if (s.startsWith('[') && s.endsWith(']')) {
+    s = s.substring(1, s.length - 1);
+  }
+  s = s.replaceAll(RegExp(r'[\[\]"\x27]'), ' ');
+  s = s.split(',').first.trim();
+  return s.replaceAll(RegExp(r'\s+'), ' ').trim();
+}
+
+List<String> _actionNamesDeep(Object? root) {
+  final List<String> names = <String>[];
+  final List<({Object? value, int stringDepth})> stack =
+      <({Object? value, int stringDepth})>[(value: root, stringDepth: 0)];
+  int seen = 0;
+  while (stack.isNotEmpty) {
+    final ({Object? value, int stringDepth}) item = stack.removeLast();
+    seen++;
+    if (seen > 200000) {
+      names.add('too complex');
+      break;
+    }
+    final Object? value = item.value;
+    if (value is Map) {
+      for (final MapEntry<Object?, Object?> e in value.entries) {
+        if (e.key.toString().trim().toLowerCase() == 'action') {
+          final Object? v = e.value;
+          if (v is String) {
+            final String n = _cleanActionName(v);
+            if (n.isNotEmpty) names.add(n);
+          } else if (v is List) {
+            for (final Object? entry in v) {
+              final String n = _cleanActionName(entry.toString());
+              if (n.isNotEmpty) names.add(n);
+            }
+          } else if (v != null) {
+            names.add(_cleanActionName(v.toString()));
+          }
+        } else {
+          stack.add((value: e.value, stringDepth: item.stringDepth));
+        }
+      }
+      continue;
+    }
+    if (value is List) {
+      for (final Object? entry in value) {
+        stack.add((value: entry, stringDepth: item.stringDepth));
+      }
+      continue;
+    }
+    if (value is String && value.contains('{')) {
+      if (item.stringDepth >= 32 || value.length > 200000) {
+        names.add('too complex');
+        continue;
+      }
+      final String trimmed = value.trim();
+      if (trimmed.startsWith('{') || trimmed.contains('"action"')) {
+        try {
+          stack.add((
+            value: jsonDecode(trimmed),
+            stringDepth: item.stringDepth + 1,
+          ));
+        } catch (_) {
+          final List<String> nested = <String>[];
+          for (final _ActionBlockScan b in _scanActionBlocks(trimmed)) {
+            nested.addAll(b.names);
+          }
+          if (nested.isEmpty) {
+            final Match? m = RegExp(
+              r'"?action"?\s*:\s*("[^"]*"|[A-Za-z_][A-Za-z0-9_ -]*)',
+              caseSensitive: false,
+            ).firstMatch(trimmed);
+            if (m != null) {
+              final String n = _cleanActionName(m.group(1)!);
+              if (n.isNotEmpty) nested.add(n);
+            }
+          }
+          names.addAll(nested);
+        }
+      }
+    }
+  }
+  return names;
+}
+
+int _closingJsonBrace(String text, int start) {
+  int depth = 0;
+  bool inString = false;
+  bool escaped = false;
+  for (int i = start; i < text.length; i++) {
+    final String ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch == r'\') {
+        escaped = true;
+      } else if (ch == '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch == '"') {
+      inString = true;
+    } else if (ch == '{') {
+      depth++;
+    } else if (ch == '}') {
+      depth--;
+      if (depth == 0) return i;
+    }
+  }
+  return -1;
+}
+
+List<_ActionBlockScan> _scanActionBlocks(String text) {
+  final List<_ActionBlockScan> out = <_ActionBlockScan>[];
+  int start = text.indexOf('{');
+  while (start >= 0) {
+    final int end = _closingJsonBrace(text, start);
+    if (end > start) {
+      final String raw = text.substring(start, end + 1);
+      List<String> names = <String>[];
+      bool clean = false;
+      Object? decoded;
+      String? loose;
+      try {
+        decoded = jsonDecode(raw);
+      } catch (_) {
+        loose = _looseActionJson(raw);
+        try {
+          decoded = jsonDecode(loose);
+        } catch (_) {
+          decoded = null;
+        }
+      }
+      if (decoded != null) {
+        names = _actionNamesDeep(decoded);
+        if (decoded is Map && decoded['action'] is String) {
+          // Clean only when the action name is a plain string, no prose field
+          // shares the object, and no other nested action hides in it.
+          final bool hidesProse = decoded.keys.any(
+            (Object? k) => const <String>{
+              'text',
+              'message',
+              'reply',
+              'content',
+              'response',
+              'answer',
+              'prose',
+              'data',
+            }.contains(k.toString().toLowerCase()),
+          );
+          final String actionRaw = decoded['action'] as String;
+          final String directName = _cleanActionName(actionRaw);
+          clean = !hidesProse &&
+              names.length == 1 &&
+              directName.isNotEmpty &&
+              actionRaw == directName &&
+              RegExp(r'^[a-z][a-z0-9_]*$').hasMatch(actionRaw);
+        }
+      } else {
+        loose ??= _looseActionJson(raw);
+        names = _actionNamesDeep(loose);
+        final String? asked = _askedNameIn(loose);
+        if (asked != null && names.isEmpty) names = <String>[asked];
+        if (asked != null && names.length == 1) {
+          names = <String>[asked];
+        }
+      }
+      if (names.isEmpty) {
+        loose ??= _looseActionJson(raw);
+        final Match? m = RegExp(
+          r'"?action"?\s*:\s*(\[[^\]]*\]|"[^"]*"|[A-Za-z_][A-Za-z0-9_ -]*)',
+          caseSensitive: false,
+        ).firstMatch(loose);
+        if (m != null) {
+          final String n = _cleanActionName(m.group(1)!);
+          if (n.isNotEmpty) names.add(n);
+        }
+      }
+      if (names.isNotEmpty) {
+        out.add(_ActionBlockScan(start, raw, names, clean));
+      }
+      start = text.indexOf('{', end + 1);
+    } else {
+      start = text.indexOf('{', start + 1);
+    }
+  }
+  return out;
+}
+
+/// True when [prompt] actually asks for [call]'s action. The model proposes an
+/// action; this decides whether the owner's own words support it. It is
+/// deliberately about intent, not exact argument echoing: "it's dark in here"
+/// is a flashlight request, while "what is a river" is not.
+bool nexusActionRequested(SystemActionCall call, String prompt) {
+  final String lower = prompt.toLowerCase();
+  final String action = call.action;
+  bool has(String pattern) => RegExp(pattern, caseSensitive: false).hasMatch(lower);
+  bool mentions(Object? value) {
+    final String v = (value ?? '').toString().trim().toLowerCase();
+    return v.isNotEmpty && lower.contains(v);
+  }
+
+  bool stateMatches() {
+    final String? state = call.args['state']?.toString().toLowerCase();
+    if (state != 'on' && state != 'off') return true;
+    final bool asksOn = has(r'\b(turn on|switch on|enable|power on|put on)\b');
+    final bool asksOff = has(r'\b(turn off|switch off|disable|power off|shut off)\b');
+    if (state == 'on' && asksOff && !asksOn) return false;
+    if (state == 'off' && asksOn && !asksOff) return false;
+    return true;
+  }
+
+  bool requestVerb() => has(
+    r'\b(set|turn|switch|enable|disable|toggle|change|adjust|make|put|start|stop|'
+    r'cancel|open|show|create|schedule|wake|remind|play|pause|call|dial|send|'
+    r'text|email|navigate|take|go|scroll|swipe)\b',
+  );
+
+  switch (action) {
+    case 'set_flashlight':
+      if (!stateMatches()) return false;
+      if (has(r'\b(dark)\b') && !has(r'\b(flashlight|torch|light)\b')) return true;
+      return has(r'\b(flashlight|torch)\b') && requestVerb();
+    case 'set_timer':
+      return has(r'\b(timer|countdown|stopwatch)\b') &&
+          (requestVerb() || has(r'^\s*(?:timer|countdown)\b'));
+    case 'set_alarm':
+      return has(r'\b(alarm|wake me)\b') && requestVerb();
+    case 'set_brightness':
+      return has(r'\b(brightness|brighter|dimmer|dim|screen)\b') &&
+          requestVerb() &&
+          has(r'\b(set|turn|make|lower|raise|change|dim|brighten)\b');
+    case 'set_volume':
+      return has(r'\b(volume|louder|quieter|sound)\b') && requestVerb();
+    case 'set_wifi':
+      if (!stateMatches()) return false;
+      return has(r'\b(wi-?fi)\b') && requestVerb();
+    case 'set_bluetooth':
+      if (!stateMatches()) return false;
+      return has(r'\bbluetooth\b') && requestVerb();
+    case 'open_app':
+      return has(r'\b(open|launch|start)\b') &&
+          mentions(call.args['app_name']);
+    case 'get_battery_level':
+      return has(r'\bbattery\b');
+    case 'get_time':
+      return has(r'\b(time|date|clock|day)\b');
+    case 'play_music':
+      return has(r'\b(play|resume)\b') ||
+          (has(r'\b(music|song|track)\b') && requestVerb());
+    case 'pause_music':
+      return has(r'\b(pause|stop)\b') && has(r'\b(music|song|track|playing|it)\b');
+    case 'next_song':
+      return has(r'\b(next)\b') && has(r'\b(song|track|music)\b');
+    case 'previous_song':
+      return has(r'\b(previous|last|back)\b') &&
+          has(r'\b(song|track|music)\b');
+    case 'restart_song':
+      return has(r'\b(restart|start over|replay)\b') &&
+          has(r'\b(song|track|music)\b');
+    case 'call_number':
+      return has(r'\b(call|dial|phone)\b') &&
+          (mentions(call.args['number']) || mentions(call.args['name']));
+    case 'cancel_alarms':
+      return has(r'\balarms?\b') &&
+          has(r'\b(cancel|stop|dismiss|turn off|clear)\b');
+    case 'cancel_timers':
+      return has(r'\btimers?\b') &&
+          has(r'\b(cancel|stop|dismiss|turn off|clear)\b');
+    case 'show_alarms':
+      return has(r'\b(alarms?|timers?)\b') &&
+          has(r'\b(show|open|view|list|see)\b');
+    case 'navigate_to':
+      return has(r'\b(navigate|directions|route|take me)\b') &&
+          mentions(call.args['destination']);
+    case 'send_sms':
+    case 'send_email':
+      return has(r'\b(send|text|message|email|mail|write)\b') &&
+          (mentions(call.args['to']) ||
+              mentions(call.args['name']) ||
+              mentions(call.args['contact']));
+    case 'screenshot':
+      return has(r'\b(screenshot|screen shot|capture)\b');
+    case 'tell_joke':
+      return has(r'\b(joke|funny)\b');
+    case 'swipe_up':
+    case 'swipe_down':
+    case 'swipe_left':
+    case 'swipe_right':
+      return has(r'\b(swipe)\b');
+    case 'scroll_top':
+    case 'scroll_bottom':
+      return has(r'\b(scroll|page)\b') && has(r'\b(top|bottom|up|down|end)\b');
+    case 'go_back':
+      return has(r'\b(go back|back)\b');
+    case 'go_home':
+      return has(r'\b(go home|home)\b');
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -4702,7 +5316,7 @@ String _tidyProse(String text) {
 /// No mode ever sends, and only the *gesture* that opened a session can end it:
 /// a tap's session is closed by a tap, a hold's by its release, and a live turn
 /// by its recognizer or by the overlay closing.
-enum _MicMode { continuous, oneShot, live, wake }
+enum _MicMode { continuous, oneShot, live, wake, talking, clarify }
 
 /// The menu button that opens the conversation drawer, and the drawer's own
 /// two actions. Keyed because a drawer that cannot be reached is the same as a
@@ -4718,6 +5332,363 @@ const Key kNexusChatSyncToggle = Key('nexus-chat-sync-toggle');
 const Key kNexusChatSyncChip = Key('nexus-chat-sync-chip');
 const Key kNexusChatLocalOnlySwitch = Key('chat-local-only-switch');
 const Key kNexusChatIncognitoSwitch = Key('chat-incognito-switch');
+const Key kNexusConnectionDetailsSheet = Key('nexus-connection-details');
+const Key kNexusConnectionDetailsRetry = Key('nexus-connection-retry');
+
+/// Opens the connection details behind the Offline chip: the device list,
+/// what is paired, the last error and one retry button. One tap from Home,
+/// in the current theme, with no detour through Chat settings.
+Future<void> showConnectionDetailsSheet(
+  BuildContext context, {
+  MeshService? mesh,
+}) {
+  final c = context.ui;
+  return showModalBottomSheet<void>(
+    context: context,
+    backgroundColor: c.surface,
+    isScrollControlled: true,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+    ),
+    builder: (BuildContext sheetContext) => _ConnectionDetailsSheet(mesh: mesh),
+  );
+}
+
+String _connectionTimeAgo(DateTime? t) {
+  if (t == null) return 'never';
+  final Duration d = DateTime.now().difference(t);
+  if (d.inSeconds < 60) return 'just now';
+  if (d.inMinutes < 60) return '${d.inMinutes}m ago';
+  if (d.inHours < 24) return '${d.inHours}h ago';
+  return '${d.inDays}d ago';
+}
+
+class _ConnectionDetailsSheet extends StatefulWidget {
+  const _ConnectionDetailsSheet({this.mesh});
+
+  final MeshService? mesh;
+
+  @override
+  State<_ConnectionDetailsSheet> createState() =>
+      _ConnectionDetailsSheetState();
+}
+
+class _ConnectionDetailsSheetState extends State<_ConnectionDetailsSheet> {
+  bool _retrying = false;
+  bool _retried = false;
+
+  Future<void> _retry() async {
+    if (_retrying) return;
+    setState(() {
+      _retrying = true;
+      _retried = false;
+    });
+    try {
+      await widget.mesh?.beat();
+    } catch (error) {
+      debugPrint('CONNECT: retry failed (${error.runtimeType})');
+    }
+    if (!mounted) return;
+    setState(() {
+      _retrying = false;
+      _retried = true;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.ui;
+    final MeshService? mesh = widget.mesh;
+    return SafeArea(
+      top: false,
+      child: ListenableBuilder(
+        listenable: Listenable.merge(<Listenable>[
+          PairedDevices.instance,
+          if (mesh != null) mesh,
+        ]),
+        builder: (BuildContext context, Widget? _) {
+          final List<PairedDevice> paired = PairedDevices.instance.devices;
+          final List<PairedDevice> corePeers = <PairedDevice>[
+            for (final PairedDevice d in paired)
+              if (!d.isThisDevice) d,
+          ];
+          final Set<String> known = <String>{
+            for (final PairedDevice d in paired) d.id,
+          };
+          final List<mesh_svc.PairedDevice> meshPeers = <mesh_svc.PairedDevice>[
+            if (mesh != null)
+              for (final mesh_svc.PairedDevice d in mesh.pairedDevices)
+                if (known.add(d.id)) d,
+          ];
+          final int reachablePeers =
+              corePeers.where((d) => mesh?.isOnline(d.id) ?? d.online).length +
+              (mesh == null
+                  ? 0
+                  : meshPeers.where((d) => mesh.isOnline(d.id)).length);
+          final int totalPeers = corePeers.length + meshPeers.length;
+          final bool anyOnline = reachablePeers > 0;
+          final List<String> peerNames = <String>[
+            for (final PairedDevice d in corePeers) d.name,
+            for (final mesh_svc.PairedDevice d in meshPeers) d.name,
+          ];
+          final PeerLink? downLink = mesh?.supervisor?.links
+              .where((PeerLink l) => !l.up && l.attempts > 0)
+              .firstOrNull;
+          final String? notice = mesh?.lastNotice;
+          final String error;
+          if (notice != null && notice.trim().isNotEmpty) {
+            error = notice.trim();
+          } else if (downLink != null) {
+            final String lastHeard = _connectionTimeAgo(downLink.lastHeard);
+            error =
+                '${downLink.name}: ${downLink.attempts} reconnect '
+                'attempt${downLink.attempts == 1 ? '' : 's'} failed · '
+                'last heard $lastHeard';
+          } else if (totalPeers == 0) {
+            error = 'No paired device yet. Open Devices to pair one.';
+          } else {
+            final String names = peerNames.join(', ');
+            error =
+                'No route to $names. Make sure Nexus is open on the paired '
+                'device and both are on the same Wi-Fi.';
+          }
+          final String status = totalPeers == 0
+              ? 'No paired devices yet.'
+              : anyOnline
+              ? '$reachablePeers of $totalPeers paired ${totalPeers == 1 ? 'device is' : 'devices are'} reachable.'
+              : 'Offline · $totalPeers paired ${totalPeers == 1 ? 'device is' : 'devices are'} not reachable.';
+          return SingleChildScrollView(
+            key: kNexusConnectionDetailsSheet,
+            padding: const EdgeInsets.fromLTRB(20, 18, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Icon(
+                      Icons.wifi_tethering_rounded,
+                      size: 20,
+                      color: c.accent,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Connection details',
+                        style: NexusType.rowTitle(c),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Close',
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: Icon(Icons.close_rounded, color: c.textMuted),
+                    ),
+                  ],
+                ),
+                Text(
+                  status,
+                  style: NexusType.rowMeta(c)
+                      .copyWith(color: anyOnline ? c.textStrong : c.textMuted),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  'PAIRED DEVICES',
+                  style: NexusType.rowMeta(c).copyWith(
+                    fontSize: 11,
+                    letterSpacing: 0.8,
+                    color: c.textMuted,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Container(
+                  width: double.infinity,
+                  decoration: BoxDecoration(
+                    color: c.raised,
+                    borderRadius: const BorderRadius.all(NexusLayout.tile),
+                  ),
+                  child: Column(
+                    children: <Widget>[
+                      for (final PairedDevice d in paired)
+                        _connectionDeviceRow(c, d, mesh),
+                      for (final mesh_svc.PairedDevice d in meshPeers)
+                        _connectionMeshDeviceRow(c, d, mesh!),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  'LAST ERROR',
+                  style: NexusType.rowMeta(c).copyWith(
+                    fontSize: 11,
+                    letterSpacing: 0.8,
+                    color: c.textMuted,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: c.raised,
+                    borderRadius: const BorderRadius.all(NexusLayout.tile),
+                  ),
+                  child: Text(
+                    error,
+                    style: NexusType.rowMeta(c)
+                        .copyWith(color: c.textStrong, height: 1.4),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    key: kNexusConnectionDetailsRetry,
+                    onPressed: _retrying ? null : _retry,
+                    icon: _retrying
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.refresh_rounded, size: 18),
+                    label: Text(_retrying ? 'Retrying…' : 'Retry now'),
+                  ),
+                ),
+                if (_retried) ...<Widget>[
+                  const SizedBox(height: 8),
+                  Text(
+                    mesh == null
+                        ? 'No live mesh is running to retry.'
+                        : 'Retry sent. Checking paired devices again.',
+                    style: NexusType.rowMeta(c).copyWith(color: c.textMuted),
+                  ),
+                ],
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: const Text('Done'),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _connectionMeshDeviceRow(
+    NexusUiColors c,
+    mesh_svc.PairedDevice device,
+    MeshService mesh,
+  ) {
+    final PeerLink? link = mesh.supervisor?.links
+        .where((PeerLink l) => l.id == device.id)
+        .firstOrNull;
+    final String status = link != null && !link.up && link.attempts > 0
+        ? 'Paired · reconnecting'
+        : mesh.isOnline(device.id)
+        ? 'Paired · online'
+        : 'Paired · offline';
+    final String detail =
+        '$status · last seen ${_connectionTimeAgo(mesh.lastSeenAt(device.id))}';
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      child: Row(
+        children: <Widget>[
+          Icon(Icons.computer_rounded, size: 18, color: c.textMuted),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  device.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: NexusType.rowTitle(c).copyWith(fontSize: 14),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  detail,
+                  style: NexusType.rowMeta(c).copyWith(color: c.textMuted),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _connectionDeviceRow(
+    NexusUiColors c,
+    PairedDevice device,
+    MeshService? mesh,
+  ) {
+    final String status;
+    if (device.isThisDevice) {
+      status = 'This device';
+    } else if (mesh != null) {
+      final PeerLink? link = mesh.supervisor?.links
+          .where((PeerLink l) => l.id == device.id)
+          .firstOrNull;
+      if (link != null && !link.up && link.attempts > 0) {
+        status = 'Paired · reconnecting';
+      } else {
+        status = mesh.isOnline(device.id)
+            ? 'Paired · online'
+            : 'Paired · offline';
+      }
+    } else {
+      status = device.online ? 'Paired · online' : 'Paired · offline';
+    }
+    final DateTime? lastSeen = mesh?.lastSeenAt(device.id);
+    final String detail = device.isThisDevice
+        ? status
+        : '$status · last seen ${_connectionTimeAgo(lastSeen)}';
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      child: Row(
+        children: <Widget>[
+          Icon(
+            device.isThisDevice
+                ? Icons.smartphone_rounded
+                : Icons.computer_rounded,
+            size: 18,
+            color: c.textMuted,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  device.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: NexusType.rowTitle(c).copyWith(fontSize: 14),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  detail,
+                  style: NexusType.rowMeta(c).copyWith(color: c.textMuted),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
 
 /// Opens the compact settings sheet for one chat: the local-only switch and
 /// the incognito switch. The sheet listens to the log so its switches and its
@@ -4906,6 +5877,38 @@ class _ChatSettingsSheet extends StatelessWidget {
 /// The hold menu shared by the drawer and the wide sidebar. It opens beside
 /// the row the finger or pointer was on, and its Delete already explains that
 /// a synced chat is removed from paired devices too.
+Set<String> _sessionAttachmentPaths(Iterable<ChatSession> sessions) {
+  final Set<String> paths = <String>{};
+  for (final ChatSession session in sessions) {
+    for (final ChatEntry entry in session.entries) {
+      paths.addAll(entry.allImagePaths);
+      final String? file = entry.filePath;
+      if (file != null && file.isNotEmpty) paths.add(file);
+    }
+  }
+  return paths;
+}
+
+/// Deletes the chosen chats and the attachment copies only they referenced.
+/// A picture or file still referenced by another chat, or a pending composer
+/// attachment not yet in any chat, stays.
+Future<void> deleteChatSessionsWithAttachments(
+  ChatLog chat,
+  Iterable<String> ids,
+) async {
+  final Set<String> doomed = ids.toSet();
+  if (doomed.isEmpty) return;
+  final Set<String> doomedPaths = _sessionAttachmentPaths(
+    chat.sessions.where((ChatSession s) => doomed.contains(s.id)),
+  );
+  chat.deleteSessions(doomed);
+  final Set<String> keptPaths = _sessionAttachmentPaths(chat.sessions);
+  final Set<String> orphans = doomedPaths.difference(keptPaths);
+  if (orphans.isNotEmpty) {
+    await AttachmentStore.instance.deleteFiles(orphans);
+  }
+}
+
 Future<void> _openChatRowMenu(
   BuildContext context, {
   required ChatLog chat,
@@ -5012,7 +6015,7 @@ Future<void> _openChatRowMenu(
         confirmLabel: 'Delete',
       );
       if (confirmed) {
-        chat.deleteSessions(<String>[session.id]);
+        await deleteChatSessionsWithAttachments(chat, <String>[session.id]);
       }
       break;
   }
@@ -5105,7 +6108,7 @@ class _ChatDrawerState extends State<_ChatDrawer> {
       confirmLabel: 'Delete',
     );
     if (!confirmed || !mounted) return;
-    widget.chat.deleteSessions(_selected);
+    await deleteChatSessionsWithAttachments(widget.chat, _selected);
     setState(_selected.clear);
   }
 
@@ -5123,7 +6126,8 @@ class _ChatDrawerState extends State<_ChatDrawer> {
       confirmLabel: 'Delete all',
     );
     if (!confirmed || !mounted) return;
-    widget.chat.deleteSessions(
+    await deleteChatSessionsWithAttachments(
+      widget.chat,
       sessions.map((ChatSession session) => session.id),
     );
     setState(_selected.clear);
@@ -5193,7 +6197,10 @@ class _ChatDrawerState extends State<_ChatDrawer> {
                     )
                   : Row(
                       children: <Widget>[
-                        Text('Chats', style: NexusType.pageTitle(c)),
+                        Text(
+                          context.tr('Chats'),
+                          style: NexusType.pageTitle(c),
+                        ),
                         const Spacer(),
                         IconButton(
                           tooltip: 'Close chats',
@@ -5228,7 +6235,7 @@ class _ChatDrawerState extends State<_ChatDrawer> {
                         Icons.add_comment_outlined,
                         size: NexusLayout.icon,
                       ),
-                      label: const Text('New Chat'),
+                      label: Text(context.tr('New Chat')),
                     ),
                     const SizedBox(height: 6),
                     TextButton.icon(
@@ -5239,7 +6246,7 @@ class _ChatDrawerState extends State<_ChatDrawer> {
                         minimumSize: const Size.fromHeight(40),
                       ),
                       icon: const Icon(Icons.visibility_off_outlined, size: 17),
-                      label: const Text('New incognito chat'),
+                      label: Text(context.tr('New incognito chat')),
                     ),
                   ],
                 ),
@@ -5285,7 +6292,7 @@ class _ChatDrawerState extends State<_ChatDrawer> {
                     return Padding(
                       padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
                       child: Text(
-                        'No conversations yet.',
+                        context.tr('No conversations yet.'),
                         style: NexusType.rowMeta(c),
                       ),
                     );
@@ -5954,7 +6961,7 @@ class _FilesTabState extends State<FilesTab> {
         ShareParams(files: <XFile>[XFile(entry.path)], subject: entry.name),
       );
     } catch (error) {
-      debugPrint('FILES: share failed ($error)');
+      debugPrint('FILES: share failed (${error.runtimeType})');
       _notify('Could not open the share sheet for ${entry.name}.');
     }
   }
@@ -5973,7 +6980,7 @@ class _FilesTabState extends State<FilesTab> {
       final File file = File(entry.path);
       if (await file.exists()) await file.delete();
     } catch (error) {
-      debugPrint('FILES: delete failed ($error)');
+      debugPrint('FILES: delete failed (${error.runtimeType})');
       _notify('Could not delete ${entry.name}.');
       return;
     }
@@ -6013,7 +7020,7 @@ class _FilesTabState extends State<FilesTab> {
         );
       }
     } catch (error) {
-      debugPrint('FILES: AI sort failed ($error)');
+      debugPrint('FILES: AI sort failed (${error.runtimeType})');
       if (!mounted) return;
       setState(() {
         _aiGroups = groupFilesByExtension(entries);
@@ -6043,11 +7050,11 @@ class _FilesTabState extends State<FilesTab> {
       ...meshOnlyRows(widget.mesh, PairedDevices.instance),
     ];
     return NexusTabBody(
-      title: 'Files',
-      subtitle: 'On this device and the ones paired with it.',
+      title: context.tr('Files'),
+      subtitle: context.tr('On this device and the ones paired with it.'),
       trailing: IconButton(
         key: const ValueKey<String>('files-refresh'),
-        tooltip: 'Refresh',
+        tooltip: context.tr('Refresh'),
         onPressed: () => unawaited(_load()),
         icon: Icon(Icons.refresh_rounded, size: 20, color: c.accent),
       ),
@@ -6059,7 +7066,7 @@ class _FilesTabState extends State<FilesTab> {
           28,
         ),
         children: <Widget>[
-          const NexusSectionLabel('Paired devices', first: true),
+          NexusSectionLabel(context.tr('Paired devices'), first: true),
           for (final PairedDevice device in connected)
             _ConnectedDeviceRow(
               key: ValueKey<String>('files-device-${device.id}'),
@@ -6079,7 +7086,7 @@ class _FilesTabState extends State<FilesTab> {
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              const Expanded(child: NexusSectionLabel('Local Files')),
+              Expanded(child: NexusSectionLabel(context.tr('Local Files'))),
               Padding(
                 padding: const EdgeInsets.only(top: 12, right: 2),
                 child: TextButton.icon(
@@ -6095,7 +7102,9 @@ class _FilesTabState extends State<FilesTab> {
                         )
                       : const Icon(Icons.auto_awesome_rounded, size: 15),
                   label: Text(
-                    _aiGroups == null ? 'Sort with AI' : 'Newest first',
+                    _aiGroups == null
+                        ? context.tr('Sort with AI')
+                        : context.tr('Newest first'),
                     style: NexusType.rowMeta(c).copyWith(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
@@ -7012,7 +8021,8 @@ class DevicesTab extends StatefulWidget {
   /// The user's answer to [peerRequest]. Null on a shell that has no app above
   /// it, which is a widget test: the card then shows what is waiting without
   /// pretending it can answer.
-  final Future<void> Function(bool approve)? onPeerRequestAnswered;
+  final Future<void> Function(IncomingAgentAction action, bool approve)?
+      onPeerRequestAnswered;
 
   /// A partner's request for a permission on this device. Shown above the
   /// device list with Allow and Not now; null when nothing is waiting.
@@ -7070,7 +8080,8 @@ class _PeerRequestCard extends StatelessWidget {
 
   /// Null on a shell with no app above it, which is a widget test: the card
   /// then shows what is waiting rather than pretending it can answer.
-  final Future<void> Function(bool approve)? onAnswered;
+  final Future<void> Function(IncomingAgentAction action, bool approve)?
+      onAnswered;
 
   @override
   Widget build(BuildContext context) {
@@ -7119,7 +8130,7 @@ class _PeerRequestCard extends StatelessWidget {
                   child: FilledButton(
                     key: const ValueKey<String>('permission-allow'),
                     onPressed: answered
-                        ? () => unawaited(onAnswered!(true))
+                        ? () => unawaited(onAnswered!(action, true))
                         : null,
                     child: const Text('Allow'),
                   ),
@@ -7129,7 +8140,7 @@ class _PeerRequestCard extends StatelessWidget {
                   child: OutlinedButton(
                     key: const ValueKey<String>('permission-not-now'),
                     onPressed: answered
-                        ? () => unawaited(onAnswered!(false))
+                        ? () => unawaited(onAnswered!(action, false))
                         : null,
                     child: const Text('Not now'),
                   ),
@@ -7187,7 +8198,7 @@ class _PeerRequestCard extends StatelessWidget {
                 child: FilledButton(
                   key: const ValueKey<String>('peer-request-approve'),
                   onPressed: answered
-                      ? () => unawaited(onAnswered!(true))
+                      ? () => unawaited(onAnswered!(action, true))
                       : null,
                   child: const Text('Run it here'),
                 ),
@@ -7197,7 +8208,7 @@ class _PeerRequestCard extends StatelessWidget {
                 child: OutlinedButton(
                   key: const ValueKey<String>('peer-request-deny'),
                   onPressed: answered
-                      ? () => unawaited(onAnswered!(false))
+                      ? () => unawaited(onAnswered!(action, false))
                       : null,
                   child: const Text('Refuse'),
                 ),
@@ -7702,8 +8713,8 @@ class _DevicesTabState extends State<DevicesTab> {
     ];
     final MeshService? mesh = widget.mesh;
     return NexusTabBody(
-      title: 'Devices',
-      subtitle: 'Paired directly, over your own network.',
+      title: context.tr('Devices'),
+      subtitle: context.tr('Paired directly, over your own network.'),
       // The way in that a user looks for first: a + in the corner of the page
       // they are already on, rather than a row they have to scroll to the end
       // of the list to find. Both open the same sheet.
@@ -7747,7 +8758,7 @@ class _DevicesTabState extends State<DevicesTab> {
             ),
             const SizedBox(height: 10),
           ],
-          const NexusSectionLabel('Paired devices', first: true),
+          NexusSectionLabel(context.tr('Paired devices'), first: true),
           for (final _DeviceRow row in rows) ...<Widget>[
             _ConnectedDeviceCard(
               key: ValueKey<String>('device-card-${row.device.id}'),
@@ -7968,39 +8979,26 @@ class _DevicesTabState extends State<DevicesTab> {
     setState(() => _discovering = false);
   }
 
-  /// Pairs a device that answered discovery, with no code to scan.
+  /// A device that answered discovery is only visible, never paired.
   ///
-  /// What is stored is what was heard: the id it announced, the name it gave,
-  /// and the address the announcement came from. The row then behaves like any
-  /// other paired device — it is the same list, the same store, the same way to
-  /// forget it.
+  /// Discovery announces are unauthenticated: any device on the network can
+  /// claim any name, id or "already set up" state. Tapping a heard device
+  /// therefore opens the real pairing sheet (a code/QR both sides prove) and
+  /// stores nothing until that pairing succeeds.
   Future<void> _pairNearby(DiscoveredDevice device) async {
-    final bool added = _paired.add(
-      PairInvite(
-        deviceName: device.name,
-        deviceId: device.id,
-        publicKey: '',
-        addresses: <String>[device.address],
-        port: device.port,
-        platform: device.platform,
-      ),
-    );
-    // Pairing is the user asking for this device again, so a previous Forget no
-    // longer keeps it out of the Nearby list.
-    _nearby.remember(device.id);
     if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
           content: Text(
-            added
-                ? 'Paired with ${device.name}'
-                : '${device.name} is already paired.',
+            '${device.name} answered discovery. To pair, use a code or QR '
+            'from the other device.',
           ),
           duration: const Duration(seconds: 3),
         ),
       );
+    await showDevicePairingSheet(context, mesh: widget.mesh);
   }
 
   /// What kind of machine a row is looking at, in a word.
@@ -8082,7 +9080,7 @@ class _ConnectedDeviceCardState extends State<_ConnectedDeviceCard> {
     try {
       picked = await openFile();
     } catch (error) {
-      debugPrint('DEVICES: picker failed ($error)');
+      debugPrint('DEVICES: picker failed (${error.runtimeType})');
       picked = null;
     }
     if (picked == null || !mounted) return;
@@ -8779,7 +9777,8 @@ Future<void> showDevicePairingSheet(BuildContext context, {MeshService? mesh}) {
                 NexusRow(
                   key: kNexusDevPairRow,
                   title: kNexusDevPairLabel,
-                  subtitle: 'Type the code, address and port — dev builds only',
+                  subtitle:
+                      'Type the code, address and port from the other device',
                   leading: const NexusIconTile(Icons.keyboard_rounded),
                   trailing: const NexusChevron(),
                   onTap: () {
@@ -8826,24 +9825,15 @@ const Key kNexusDevPairPortField = Key('nexus-dev-pair-port');
 const Key kNexusDevPairSubmit = Key('nexus-dev-pair-submit');
 const String kNexusDevPairSubmitLabel = 'Pair';
 
-/// Whether the dev-only pairing entry is on at all.
+/// Whether the typed-code pairing entry is on at all.
 ///
-/// It exists because one machine cannot scan its own screen: pairing two
-/// desktop builds needs the typed-code path that [PairSheet] in `lib/ui` already
-/// has, wired into the shell that actually runs. Two conditions, both required:
-///
-///   * `NEXUS_DEV_PAIR=1` in the environment — off by default, so an ordinary
-///     run shows the same two rows it always has;
-///   * not a release build — [kReleaseMode] is a compile-time constant, so the
-///     row and the page are not in a shipped binary at all.
-///
-/// [debugDevPairEnabled] is the seam a widget test flips, in the same shape as
-/// [debugPairScannerOverride].
+/// It is always on, including release builds: one machine cannot scan its own
+/// screen, and a typed code is the same pairing path the camera uses. A test
+/// can still force it off with [debugDevPairEnabled].
 bool get nexusDevPairEnabled {
   final bool? forced = _devPairOverride;
   if (forced != null) return forced;
-  if (kReleaseMode) return false;
-  return (Platform.environment['NEXUS_DEV_PAIR'] ?? '') == '1';
+  return true;
 }
 
 bool? _devPairOverride;
@@ -9011,6 +10001,15 @@ Future<void> _scanFrom(BuildContext context, {MeshService? mesh}) async {
           invite: invite,
           paired: PairedDevices.instance,
         );
+  if (outcome.ok && outcome.added && mesh != null && context.mounted) {
+    await showPairScopeApproval(
+      context,
+      mesh: mesh,
+      deviceId: invite.deviceId,
+      initialName: invite.deviceName,
+    );
+  }
+  if (!context.mounted) return;
   messenger
     ?..hideCurrentSnackBar()
     ..showSnackBar(
@@ -9053,11 +10052,6 @@ class PairQrPageState extends State<PairQrPage> {
   /// The addresses read when the page opened, empty until they arrive.
   List<String> _addresses = const <String>[];
 
-  /// The secret the code carries. Loaded rather than built in: the identity is
-  /// synchronous and the token is a preference read, and a code shown without
-  /// it would pair a device that could never send a file here.
-  String _token = '';
-
   /// The mesh pairing this page is showing, or null when there is no mesh (or
   /// no consent to pair). Its code is what makes the scan a pairing rather than
   /// a file-only row.
@@ -9076,7 +10070,6 @@ class PairQrPageState extends State<PairQrPage> {
   void initState() {
     super.initState();
     unawaited(_readAddresses());
-    unawaited(_readToken());
     final MeshService? mesh = widget.mesh;
     _pairingOn = mesh == null || mesh.store.pairingEnabled;
     if (_pairingOn) _beginSession();
@@ -9134,17 +10127,10 @@ class PairQrPageState extends State<PairQrPage> {
     setState(() => _addresses = found);
   }
 
-  Future<void> _readToken() async {
-    final String known = widget.identity?.token.trim() ?? '';
-    final String token = known.isNotEmpty ? known : await PairToken.current();
-    if (!mounted) return;
-    setState(() => _token = token);
-  }
-
-  /// Who this code says this device is, with the token it authenticates its
-  /// transfers with.
+  /// Who this code says this device is. The long-lived transfer token is not
+  /// in the QR; the pairing handshake exchanges it encrypted with the code.
   PairIdentity get _who =>
-      (widget.identity ?? PairIdentity.current).withToken(_token);
+      (widget.identity ?? PairIdentity.current).withoutToken();
 
   /// The exact string the QR currently carries — the identity, plus the
   /// addresses once they are known. A test reads this rather than poking at the
@@ -9161,8 +10147,7 @@ class PairQrPageState extends State<PairQrPage> {
         .invite;
     final PairingSession? session = _session;
     if (session == null) return invite.encode();
-    // Both halves in one code: the file link's long-lived token under `code`,
-    // and the mesh's five-minute code under `mesh_code` with the port it dials.
+    // The mesh's five-minute code under `mesh_code`, with the port it dials.
     return invite
         .withMesh(code: session.code, port: widget.mesh!.port)
         .encode();
@@ -9356,7 +10341,6 @@ class PairPhonePage extends StatefulWidget {
 
 class PairPhonePageState extends State<PairPhonePage> {
   List<String> _addresses = const <String>[];
-  String _token = '';
 
   /// The mesh pairing this code is showing, or null when there is no mesh.
   PairingSession? _session;
@@ -9428,12 +10412,9 @@ class PairPhonePageState extends State<PairPhonePage> {
 
   Future<void> _readIdentity() async {
     final List<String> found = await (widget.addresses ?? localAddresses)();
-    final String known = widget.identity?.token.trim() ?? '';
-    final String token = known.isNotEmpty ? known : await PairToken.current();
     if (!mounted) return;
     setState(() {
       _addresses = found;
-      _token = token;
     });
   }
 
@@ -9459,7 +10440,7 @@ class PairPhonePageState extends State<PairPhonePage> {
   }
 
   PairIdentity get _who =>
-      (widget.identity ?? PairIdentity.current).withToken(_token);
+      (widget.identity ?? PairIdentity.current).withoutToken();
 
   PairInvite get invite => PairInvite(
     deviceName: _who.name,
@@ -9467,17 +10448,17 @@ class PairPhonePageState extends State<PairPhonePage> {
     publicKey: _who.publicKey,
     addresses: _addresses,
     port: kFileTransferPort,
-    code: _token,
+    code: '',
     platform: defaultPairPlatformToken(),
     ollama: _ollama == true,
   );
 
-  /// The exact bytes the QR carries. Empty until an address and a token exist.
+  /// The exact bytes the QR carries. Empty until an address exists.
   ///
   /// With a mesh session it also carries `mesh_code` and `mesh_port`, which is
   /// what turns a scan from "this device sends files" into a pairing.
   String get currentPayload {
-    if (_addresses.isEmpty || _token.isEmpty) return '';
+    if (_addresses.isEmpty) return '';
     final PairingSession? session = _session;
     final PairInvite code = session == null
         ? invite
@@ -9758,7 +10739,7 @@ class _PairScanPageState extends State<PairScanPage> {
         }
       },
       errorBuilder: (context, error) {
-        debugPrint('PAIR scan: camera error $error');
+        debugPrint('PAIR scan: camera error ${error.runtimeType}');
         return _cameraUnavailable(context);
       },
     );

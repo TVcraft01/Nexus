@@ -119,9 +119,7 @@ List<AgentDeviceSnapshot> _devicesMatching(AnswerContext ctx, String noun) {
   final named = ctx
       .devices()
       .where(
-        (d) =>
-            d.name.toLowerCase().contains(key) ||
-            d.id.toLowerCase() == key,
+        (d) => d.name.toLowerCase().contains(key) || d.id.toLowerCase() == key,
       )
       .toList();
   if (named.isNotEmpty) return named;
@@ -176,10 +174,10 @@ AgentDispatchResult _findOrRingAnswer(
     return _answerWith(
       device.online
           ? '${device.name} is online on your mesh, but I can\'t $verb from '
-              'the assistant in this release yet.'
+                'the assistant in this release yet.'
           : 'I don\'t see ${device.name} online right now. $verb needs the '
-              'other device connected to your mesh — open the Devices tab to '
-              'check.',
+                'other device connected to your mesh — open the Devices tab to '
+                'check.',
     );
   }
 
@@ -202,9 +200,9 @@ AgentDispatchResult _findOrRingAnswer(
   return _answerWith(
     paired.isEmpty
         ? 'I don\'t have a device matching "$noun", and none are paired yet — '
-            'open the Devices tab to pair one.'
+              'open the Devices tab to pair one.'
         : 'I don\'t have a device matching "$noun". Paired right now: '
-            '${paired.join(', ')} — open the Devices tab to check.',
+              '${paired.join(', ')} — open the Devices tab to check.',
   );
 }
 
@@ -247,8 +245,10 @@ AgentDispatchResult deviceReportAnswer(AnswerContext ctx) {
         if (device.evidenceFor(id) == CapabilityEvidence.assumed) id,
     ];
     if (verified.isEmpty && assumed.isEmpty) {
-      lines.add('${device.name} — I don\'t know what it can do; '
-          'it has never told me.');
+      lines.add(
+        '${device.name} — I don\'t know what it can do; '
+        'it has never told me.',
+      );
       continue;
     }
     final head = device.isThisDevice
@@ -375,11 +375,12 @@ String _reasonSentence(AnswerContext ctx, LastAction action) =>
         'I didn\'t understand "${action.input}", so I never tried — Nexus had '
             'no meaning for those words, and guessing at one would have run '
             'something you did not ask for.',
-      UnableReason.noSuchCapability => action.capabilityLabel == null
-          ? 'Nexus has no such ability at all — nothing on any device would '
-                'change that.'
-          : 'Nexus has no ${action.capabilityLabel} ability at all — nothing '
-                'on any device would change that.',
+      UnableReason.noSuchCapability =>
+        action.capabilityLabel == null
+            ? 'Nexus has no such ability at all — nothing on any device would '
+                  'change that.'
+            : 'Nexus has no ${action.capabilityLabel} ability at all — nothing '
+                  'on any device would change that.',
       UnableReason.noCapableDevice => _noCapableDeviceWhy(ctx, action),
       UnableReason.notAuthorized => switch (action.status) {
         AgentResultStatus.denied =>
@@ -522,10 +523,10 @@ AgentDispatchResult inferredAnswer(AnswerContext ctx) {
       for (final origin in MemoryOrigin.values)
         if (byOrigin[origin] case final n?) '  • ${origin.label}: $n',
     ];
-    lines.add('Everything I hold, and where it came from:\n${counts.join('\n')}');
     lines.add(
-      'Ask "what do you know about me" to see the entries themselves.',
+      'Everything I hold, and where it came from:\n${counts.join('\n')}',
     );
+    lines.add('Ask "what do you know about me" to see the entries themselves.');
   }
   return _answerWith(lines.join('\n\n'));
 }
@@ -620,8 +621,10 @@ List<MemoryFact> _factsAbout(Iterable<MemoryFact> facts, String topic) {
 
   final hits = facts.where((fact) => factMatches(fact.text)).toList();
   hits.sort(
-    (a, b) =>
-        _factScore(b.text, topicWords).compareTo(_factScore(a.text, topicWords)),
+    (a, b) => _factScore(
+      b.text,
+      topicWords,
+    ).compareTo(_factScore(a.text, topicWords)),
   );
   return hits;
 }
@@ -825,11 +828,7 @@ String? _areaHeadline(HelpArea area, DeviceKind localKind) {
 
 /// What Nexus can do with [asked], in full: every section named, each with all
 /// the phrases it offers.
-String _helpScoped(
-  String asked,
-  List<String> sections,
-  DeviceKind localKind,
-) {
+String _helpScoped(String asked, List<String> sections, DeviceKind localKind) {
   final lines = <String>['Here is what I can do with $asked:'];
   for (final group in sections) {
     final capabilities = helpCapabilitiesIn(group);
@@ -839,9 +838,7 @@ String _helpScoped(
       ..add('$group:')
       ..addAll([
         for (final capability in capabilities)
-          '  ${[
-            for (final phrase in phrasesOf(capability)) '"$phrase"',
-          ].join(' / ')}${_helpTail(capability, localKind)}',
+          '  ${[for (final phrase in phrasesOf(capability)) '"$phrase"'].join(' / ')}${_helpTail(capability, localKind)}',
       ]);
   }
   lines
@@ -1023,9 +1020,8 @@ AgentDispatchResult localAnswer(ParsedCommand command, AnswerContext ctx) {
       // still answers here; otherwise the executor reads the profile store
       // — the first-class home — and answers honestly when unknown.
       for (final remembered in ctx.facts) {
-        final name = RegExp(
-          r'^(?:my name is|i am called|call me) (.+)$',
-        ).firstMatch(remembered.text.trim());
+        final name = RegExp(r'^(?:my name is|i am called|call me) (.+)$')
+            .firstMatch(remembered.text.trim());
         if (name != null) {
           return AgentDispatchResult(
             status: AgentResultStatus.succeeded,
@@ -1100,10 +1096,10 @@ AgentDispatchResult localAnswer(ParsedCommand command, AnswerContext ctx) {
           kind == 'sunset'
               ? 'Checking sunset…'
               : kind == 'sunrise'
-                  ? 'Checking sunrise…'
-                  : place.isEmpty
-                      ? 'Checking the weather here…'
-                      : 'Checking the weather in $place…',
+              ? 'Checking sunrise…'
+              : place.isEmpty
+              ? 'Checking the weather here…'
+              : 'Checking the weather in $place…',
           action: AgentActions.weatherGet,
           arguments: {'place': place, 'kind': kind},
         ),
@@ -1126,8 +1122,8 @@ AgentDispatchResult localAnswer(ParsedCommand command, AnswerContext ctx) {
           name == null
               ? 'Searching for "$query"…'
               : (query.isEmpty
-                  ? 'Playing in $name…'
-                  : 'Playing "$query" in $name…'),
+                    ? 'Playing in $name…'
+                    : 'Playing "$query" in $name…'),
           action: AgentActions.musicSearch,
           arguments: {'query': query, if (app != null) 'app': app},
         ),
@@ -1485,7 +1481,7 @@ AgentDispatchResult localAnswer(ParsedCommand command, AnswerContext ctx) {
       if (contact.isEmpty) {
         return const AgentDispatchResult(
           status: AgentResultStatus.needsInfo,
-          message:        AgentAsks.whoToEmail,
+          message: AgentAsks.whoToEmail,
         );
       }
       final body = command.arguments['body'] as String?;
@@ -1621,24 +1617,49 @@ AgentDispatchResult localAnswer(ParsedCommand command, AnswerContext ctx) {
       // free) when both sides are currencies; a plain unit conversion
       // (miles->km) is computed locally.
       const currencies = {
-        'usd', 'eur', 'gbp', 'chf', 'jpy', 'cad', 'aud', 'cny', 'inr', 'btc',
+        'usd',
+        'eur',
+        'gbp',
+        'chf',
+        'jpy',
+        'cad',
+        'aud',
+        'cny',
+        'inr',
+        'btc',
       };
       // Everyday currency words (EN + FR) and symbols map to their codes:
       // "dollars", "bucks", "quid", "yen", "100$", "€"…
       const moneyWords = {
-        'dollars': 'usd', 'dollar': 'usd', 'bucks': 'usd', 'buck': 'usd',
-        'euros': 'eur', 'euro': 'eur',
-        'livres': 'gbp', 'livre': 'gbp',
-        'pounds': 'gbp', 'pound': 'gbp', 'quids': 'gbp', 'quid': 'gbp',
-        'yens': 'jpy', 'yen': 'jpy',
-        'francs': 'chf', 'franc': 'chf',
-        'yuans': 'cny', 'yuan': 'cny', 'renminbis': 'cny', 'renminbi': 'cny',
-        'rupees': 'inr', 'rupee': 'inr',
-        'bitcoins': 'btc', 'bitcoin': 'btc',
-        '\$': 'usd', '€': 'eur', '£': 'gbp',
+        'dollars': 'usd',
+        'dollar': 'usd',
+        'bucks': 'usd',
+        'buck': 'usd',
+        'euros': 'eur',
+        'euro': 'eur',
+        'livres': 'gbp',
+        'livre': 'gbp',
+        'pounds': 'gbp',
+        'pound': 'gbp',
+        'quids': 'gbp',
+        'quid': 'gbp',
+        'yens': 'jpy',
+        'yen': 'jpy',
+        'francs': 'chf',
+        'franc': 'chf',
+        'yuans': 'cny',
+        'yuan': 'cny',
+        'renminbis': 'cny',
+        'renminbi': 'cny',
+        'rupees': 'inr',
+        'rupee': 'inr',
+        'bitcoins': 'btc',
+        'bitcoin': 'btc',
+        '\$': 'usd',
+        '€': 'eur',
+        '£': 'gbp',
       };
-      final fromCode =
-          moneyWords[from.toLowerCase()] ?? from.toLowerCase();
+      final fromCode = moneyWords[from.toLowerCase()] ?? from.toLowerCase();
       final toCode = moneyWords[to.toLowerCase()] ?? to.toLowerCase();
       if (currencies.contains(fromCode) && currencies.contains(toCode)) {
         return AgentDispatchResult(
@@ -1646,11 +1667,7 @@ AgentDispatchResult localAnswer(ParsedCommand command, AnswerContext ctx) {
           dispatch: AgentMessage(
             'Converting $value $fromCode to $toCode…',
             action: AgentActions.currencyGet,
-            arguments: {
-              'value': value,
-              'from': fromCode,
-              'to': toCode,
-            },
+            arguments: {'value': value, 'from': fromCode, 'to': toCode},
           ),
         );
       }
@@ -1784,10 +1801,7 @@ AgentDispatchResult localAnswer(ParsedCommand command, AnswerContext ctx) {
       // the source, so "why do you know that" can answer with something the
       // user can check rather than a canned line.
       ctx.facts.add(
-        MemoryFact(
-          text,
-          MemoryStamp.now(MemoryOrigin.explicit, ctx.toldOn),
-        ),
+        MemoryFact(text, MemoryStamp.now(MemoryOrigin.explicit, ctx.toldOn)),
       );
       ctx.onMemoryChanged?.call();
       ctx.onFactLearned?.call(text);
@@ -1984,18 +1998,45 @@ String _spokenNumber(double value) {
 /// spelling that still reads as a number aloud.
 String _integerWords(int n) {
   const ones = [
-    'zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight',
-    'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen',
-    'sixteen', 'seventeen', 'eighteen', 'nineteen',
+    'zero',
+    'one',
+    'two',
+    'three',
+    'four',
+    'five',
+    'six',
+    'seven',
+    'eight',
+    'nine',
+    'ten',
+    'eleven',
+    'twelve',
+    'thirteen',
+    'fourteen',
+    'fifteen',
+    'sixteen',
+    'seventeen',
+    'eighteen',
+    'nineteen',
   ];
   const tens = [
-    '', '', 'twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy',
-    'eighty', 'ninety',
+    '',
+    '',
+    'twenty',
+    'thirty',
+    'forty',
+    'fifty',
+    'sixty',
+    'seventy',
+    'eighty',
+    'ninety',
   ];
   if (n < 20) return ones[n];
   if (n < 100) {
     final rest = n % 10;
-    return rest == 0 ? tens[n ~/ 10] : '${tens[n ~/ 10]}-${_integerWords(rest)}';
+    return rest == 0
+        ? tens[n ~/ 10]
+        : '${tens[n ~/ 10]}-${_integerWords(rest)}';
   }
   if (n < 1000) {
     final rest = n % 100;

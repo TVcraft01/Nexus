@@ -522,11 +522,9 @@ class _ServerAgentPageState extends State<ServerAgentPage> {
               key: kNexusServerTerminal,
               constraints: const BoxConstraints(minHeight: 150, maxHeight: 320),
               decoration: BoxDecoration(
-                // A terminal is the one surface in the app painted by its own
-                // rules: black and green, because that is what makes a wall of
-                // machine output legible at a glance. It is not part of the
-                // palette and does not follow the theme.
-                color: Colors.black,
+                // Follow the theme like every other surface: in Daylight this
+                // is a light, readable panel rather than a black block.
+                color: c.bg,
                 borderRadius: NexusRadius.row,
                 border: Border.all(color: c.separator),
               ),
@@ -535,14 +533,14 @@ class _ServerAgentPageState extends State<ServerAgentPage> {
                   ? Center(
                       child: Text(
                         'Output appears here.',
-                        style: _mono(c, color: const Color(0xFF5C7A61)),
+                        style: _mono(c, color: c.textTertiary),
                       ),
                     )
                   : SingleChildScrollView(
                       controller: _output,
                       child: SelectableText(
                         _lines.join('\n'),
-                        style: _mono(c, color: const Color(0xFF7CE38B)),
+                        style: _mono(c, color: c.textPrimary),
                       ),
                     ),
             )

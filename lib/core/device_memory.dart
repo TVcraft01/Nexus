@@ -55,13 +55,13 @@ class DeviceMemory {
 
     if (defaultTargetPlatform == TargetPlatform.android) {
       try {
-        final int megabytes = (await DeviceInfoPlugin().androidInfo)
-            .physicalRamSize;
+        final int megabytes =
+            (await DeviceInfoPlugin().androidInfo).physicalRamSize;
         // The plugin documents zero for "unknown" on the platforms it cannot
         // read; a model recommendation must not be built on a zero.
         if (megabytes > 0) return megabytes * 1024 * 1024;
       } on Object catch (error) {
-        debugPrint('MEMORY: Android did not report RAM ($error)');
+        debugPrint('MEMORY: Android did not report RAM (${error.runtimeType})');
       }
     }
 

@@ -193,14 +193,43 @@ class DeviceLocalLibrary implements LocalLibrary {
     }
     final Directory directory = Directory(path);
     try {
-      if (!await directory.exists()) {
+      final FileSystemEntityType type = FileSystemEntity.typeSync(
+        path,
+        followLinks: false,
+      );
+      if (type == FileSystemEntityType.notFound) {
         return LocalFolder(label: label, path: path);
       }
+      if (type == FileSystemEntityType.link) {
+        return LocalFolder(
+          label: label,
+          path: path,
+          error: 'Nexus cannot read this folder (it is a link).',
+        );
+      }
+      if (type != FileSystemEntityType.directory) {
+        return LocalFolder(
+          label: label,
+          path: path,
+          error: 'Nexus cannot read this folder (it is not a folder).',
+        );
+      }
       final List<LocalFileEntry> entries = <LocalFileEntry>[];
+      // Do not stat an unbounded folder: a phone's Download folder can hold
+      // tens of thousands of files, and the tab only shows the newest 200.
+      const int maxScanned = maxEntries * 10;
+      int scanned = 0;
       await for (final FileSystemEntity entity in directory.list(
         followLinks: false,
       )) {
+        if (scanned >= maxScanned) break;
         if (entity is! File) continue;
+        // A symlink, FIFO or device is never a row and is never opened.
+        if (FileSystemEntity.typeSync(entity.path, followLinks: false) !=
+            FileSystemEntityType.file) {
+          continue;
+        }
+        scanned++;
         try {
           final FileStat stat = await entity.stat();
           final String name = entity.uri.pathSegments.last;

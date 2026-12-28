@@ -51,7 +51,8 @@ class ReminderLocation {
     } catch (_) {
       return const LocationPermissionResult(
         granted: false,
-        message: 'This device has no location service for Nexus to ask. '
+        message:
+            'This device has no location service for Nexus to ask. '
             'Time reminders still work.',
       );
     }

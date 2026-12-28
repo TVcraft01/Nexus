@@ -1,13 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- USB devices Nexus is interested in: serial-capable microcontroller boards
-     plugged in over USB-OTG. Matches broadly so any common board shows up:
-     - class 2 (CDC-ACM): Arduino Nano, ESP32-S3, STM32, etc.
-     - vendor-specific (class 0xFF): CH340/CH341 (most common ESP32 dev board),
-       CP2102, FTDI, PL2303, etc. -->
+<!-- USB devices that may wake the exported activity for USB serial pairing.
+     Only known USB-to-serial bridge chips are listed; the old class-wide
+     CDC-ACM match (class 2) let every generic serial device launch Nexus. -->
 <resources>
-    <!-- CDC-ACM serial devices -->
-    <usb-device class="2" subclass="0" protocol="0"/>
-    <!-- CH340/CH341 (QinHeng Electronics) — class 0xFF vendor-specific -->
+    <!-- CH340/CH341 (QinHeng Electronics) -->
     <usb-device vendor-id="6790" product-id="29987"/>
     <!-- CP2102/CP2104 (Silicon Labs) -->
     <usb-device vendor-id="4292" product-id="60000"/>

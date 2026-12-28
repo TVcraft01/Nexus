@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart'
-    show debugPrint, defaultTargetPlatform, TargetPlatform;
+    show debugPrint, defaultTargetPlatform, TargetPlatform, visibleForTesting;
 import 'package:flutter/services.dart';
 
 import '../core/system_command.dart';
@@ -94,6 +94,83 @@ String? updateHandoffNote(UpdateApply outcome) => switch (outcome) {
 class Updater {
   static const _androidChannel = MethodChannel('dev.nexus.nexus/installer');
 
+  /// True when [version] is a clean numeric release version: 1 to 4 numeric
+  /// components, optional `+build` numeric metadata and no suffix tricks.
+  static bool versionFormatValid(String version) {
+    final String v = version.trim().replaceFirst(RegExp(r'^v(?=\d)'), '');
+    if (v.isEmpty || v.length > 64) return false;
+    return RegExp(r'^\d{1,18}(?:\.\d{1,18}){1,2}(?:\+\d{1,18})?$')
+        .hasMatch(v);
+  }
+
+  /// Only an ordinary public HTTPS update URL may be downloaded or opened.
+  /// Local files, credentials, private/loopback literals, controls and dot
+  /// segments are refused before a client is created.
+  @visibleForTesting
+  static String? safeUpdateUrl(String raw) {
+    final String url = raw.trim();
+    if (url.isEmpty || url.length > 2048 || url != raw) return null;
+    if (!url.codeUnits.every((int c) => c > 0x20 && c < 0x7f)) return null;
+    Uri uri;
+    try {
+      uri = Uri.parse(url);
+    } catch (_) {
+      return null;
+    }
+    if (uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty) {
+      return null;
+    }
+    if (url.split('/').any((String s) => s == '.' || s == '..')) return null;
+    final String host = uri.host.toLowerCase();
+    if (host == 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+      return null;
+    }
+    final InternetAddress? literal = InternetAddress.tryParse(host);
+    if (literal != null) {
+      final String h = literal.address;
+      final bool private4 = literal.type == InternetAddressType.IPv4 &&
+          (h.startsWith('10.') ||
+              h.startsWith('127.') ||
+              h.startsWith('169.254.') ||
+              h.startsWith('192.168.') ||
+              RegExp(r'^172\.(1[6-9]|2\d|3[01])\.').hasMatch(h) ||
+              h == '0.0.0.0');
+      final bool private6 = literal.type == InternetAddressType.IPv6 &&
+          (h == '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80'));
+      if (private4 || private6) return null;
+    }
+    return url;
+  }
+
+  /// Strict update decision: compare every numeric component (four included)
+  /// and build metadata. Returns false for equal/older versions and for
+  /// malformed tags, so a hostile tag can never be offered.
+  static bool versionIsStrictlyNewer(String candidate, String current) {
+    if (!versionFormatValid(candidate) || !versionFormatValid(current)) {
+      return false;
+    }
+    List<int> parts(String raw) {
+      final String v = raw.trim().replaceFirst(RegExp(r'^v(?=\d)'), '');
+      final List<String> split = v.split('+');
+      final List<String> nums = split.first.split('.');
+      final List<int> out = <int>[];
+      for (int i = 0; i < 4; i++) {
+        out.add(i < nums.length ? int.parse(nums[i]) : 0);
+      }
+      out.add(split.length > 1 ? int.parse(split[1]) : 0);
+      return out;
+    }
+
+    final List<int> a = parts(candidate);
+    final List<int> b = parts(current);
+    // Only a strictly greater core version is an update: build metadata alone
+    // (0.1.1+2 over 0.1.1) compares equal in one format and must not be offered.
+    for (int i = 0; i < 4; i++) {
+      if (a[i] != b[i]) return a[i] > b[i];
+    }
+    return false;
+  }
+
   static int compareVersions(String a, String b) {
     List<int> parts(String s) {
       final clean = s.trim().replaceFirst(RegExp(r'^v'), '');
@@ -177,8 +254,19 @@ class Updater {
       );
     }
 
-    final version = tag.replaceFirst(RegExp(r'^v'), '');
-    if (compareVersions(version, currentVersion) <= 0) {
+    final version =
+        tag.trim().replaceFirst(RegExp(r'^v(?=\d)'), '');
+    // A tag must be a plain dotted numeric version (optional +build), and it
+    // must be strictly newer in every component. A tag that only compares equal
+    // in one loose format (0.2.0+9, 0.2.0.1, 0.2.0-rc1) is not an update.
+    if (!Updater.versionIsStrictlyNewer(version, currentVersion)) {
+      if (!Updater.versionFormatValid(version)) {
+        debugPrint('NEXUS updater: refused malformed release tag');
+        return const UpdateCheck(
+          null,
+          failure: 'GitHub answered something Nexus could not read',
+        );
+      }
       return UpdateCheck.upToDate;
     }
 
@@ -190,10 +278,13 @@ class Updater {
     }
 
     debugPrint('NEXUS updater: update available v$version');
+    final Object? rawRelease = json['html_url'];
+    final String? releaseUrl =
+        rawRelease is String ? safeUpdateUrl(rawRelease) : null;
     return UpdateCheck(UpdateInfo(
       version: version,
       downloadUrl: downloadUrl,
-      releaseUrl: json['html_url'] as String?,
+      releaseUrl: releaseUrl,
     ));
   }
 
@@ -210,12 +301,25 @@ class Updater {
     return 'GitHub answered $status';
   }
 
+  static const int _maxReleaseAssets = 128;
+
   static String? _assetUrl(Map<String, dynamic> json, String assetName) {
     final assets = json['assets'];
-    if (assets is! List) return null;
+    if (assets is! List || assets.length > _maxReleaseAssets) return null;
+    // A duplicate matching asset name is an attacker trying to make which URL
+    // is picked depend on parser order. Refuse the whole release.
+    int exact = 0;
+    for (final asset in assets) {
+      if (asset is Map && asset['name'] == assetName) exact++;
+    }
+    if (exact > 1) {
+      debugPrint('NEXUS updater: duplicate release assets refused');
+      return null;
+    }
     for (final asset in assets) {
       if (asset is Map && asset['name'] == assetName) {
-        return asset['browser_download_url'] as String?;
+        final Object? raw = asset['browser_download_url'];
+        return raw is String ? safeUpdateUrl(raw) : null;
       }
     }
     // Release assets carry the version in the name now (Nexus-0.2.0.apk),
@@ -224,12 +328,27 @@ class Updater {
     // (case-insensitive) is this platform's build — which is what keeps
     // the next versioned release findable without renaming anything.
     if (assetName.toLowerCase().endsWith('.apk')) {
+      int fallbackMatches = 0;
       for (final asset in assets) {
         final name = asset is Map ? asset['name'] : null;
         if (name is String) {
           final lower = name.toLowerCase();
           if (lower.endsWith('.apk') && lower.contains('nexus')) {
-            return (asset as Map)['browser_download_url'] as String?;
+            fallbackMatches++;
+          }
+        }
+      }
+      if (fallbackMatches > 1) {
+        debugPrint('NEXUS updater: duplicate release assets refused');
+        return null;
+      }
+      for (final asset in assets) {
+        final name = asset is Map ? asset['name'] : null;
+        if (name is String) {
+          final lower = name.toLowerCase();
+          if (lower.endsWith('.apk') && lower.contains('nexus')) {
+            final Object? raw = (asset as Map)['browser_download_url'];
+            return raw is String ? safeUpdateUrl(raw) : null;
           }
         }
       }
@@ -265,17 +384,29 @@ class Updater {
       '${Directory.systemTemp.path}/nexus-update-${DateTime.now().millisecondsSinceEpoch}$ext',
     );
     final client = HttpClient();
+    IOSink? sink;
+    bool keep = false;
     try {
       final request = await client.getUrl(Uri.parse(url));
       final response = await request.close();
       if (response.statusCode != 200) return null;
-      final sink = tmp.openWrite();
+      sink = tmp.openWrite();
       await response.pipe(sink);
       await sink.close();
+      sink = null;
+      keep = true;
       return tmp.path;
     } catch (e) {
       return null;
     } finally {
+      try {
+        await sink?.close();
+      } catch (_) {}
+      if (!keep) {
+        try {
+          if (await tmp.exists()) await tmp.delete();
+        } catch (_) {}
+      }
       client.close();
     }
   }
@@ -295,14 +426,19 @@ class Updater {
         final status = await _androidChannel.invokeMethod<String>('installApk', {
           'path': archivePath,
         });
-        debugPrint('NEXUS updater: Android installer status: $status');
+        debugPrint(
+          'NEXUS updater: Android installer answered '
+          '${status == null ? 'null' : status.length} chars',
+        );
         return switch (status) {
           'launched' => UpdateApply.installerOpened,
           'permission' => UpdateApply.needsPermission,
           _ => UpdateApply.failed,
         };
       } catch (e) {
-        debugPrint('NEXUS updater: Android install failed: $e');
+        debugPrint(
+          'NEXUS updater: Android install failed (${e.runtimeType})',
+        );
         return UpdateApply.failed;
       }
     }
@@ -320,7 +456,7 @@ class Updater {
         mode: ProcessStartMode.detached,
       );
     } catch (e) {
-      debugPrint('NEXUS updater: relaunch failed: $e');
+      debugPrint('NEXUS updater: relaunch failed (${e.runtimeType})');
     }
     debugPrint('NEXUS updater: update applied, relaunching');
     return UpdateApply.applied;
@@ -344,11 +480,19 @@ class Updater {
       tmp.path,
     ]);
     if (extract.exitCode != 0) {
-      debugPrint('NEXUS updater: extract failed: ${extract.stderr}');
+      debugPrint(
+        'NEXUS updater: extract failed (exit ${extract.exitCode})',
+      );
+      try {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      } catch (_) {}
       return false;
     }
     if (!File('${tmp.path}${Platform.pathSeparator}nexus').existsSync()) {
       debugPrint('NEXUS updater: archive has no nexus binary — refusing');
+      try {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      } catch (_) {}
       return false;
     }
 
@@ -358,26 +502,42 @@ class Updater {
       await Directory(installDir).rename(old.path);
       await tmp.rename(installDir);
     } catch (e) {
-      debugPrint('NEXUS updater: swap failed: $e');
+      debugPrint('NEXUS updater: swap failed: ${e.runtimeType}');
+      // Put the previous install back if it was already moved aside.
+      try {
+        if (!Directory(installDir).existsSync() && old.existsSync()) {
+          old.renameSync(installDir);
+        }
+      } catch (_) {}
       return false;
     }
     return true;
   }
 
   static Future<UpdateResponse> _httpGet(String url) async {
+    final String? safe = safeUpdateUrl(url);
+    if (safe == null) throw const FormatException('unsafe update URL');
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
     try {
-      final request = await client.getUrl(Uri.parse(url));
+      final request = await client.getUrl(Uri.parse(safe));
+      request.followRedirects = false;
       request.headers.set(HttpHeaders.userAgentHeader, 'nexus-updater/1');
       final response = await request.close();
-      // The body is read either way: an error status still carries GitHub's
-      // own explanation, and the caller decides what the status means.
+      // The body is read either way, up to a bounded size: an error status
+      // still carries GitHub's own explanation, and a huge body is refused.
+      final List<int> bytes = <int>[];
+      await for (final List<int> chunk in response) {
+        if (bytes.length + chunk.length > 1024 * 1024) {
+          throw const FormatException('update answer is too large');
+        }
+        bytes.addAll(chunk);
+      }
       return UpdateResponse(
         response.statusCode,
-        await response.transform(utf8.decoder).join(),
+        utf8.decode(bytes, allowMalformed: true),
       );
     } finally {
-      client.close();
+      client.close(force: true);
     }
   }
 }

@@ -56,11 +56,12 @@ String? areaFromWttr(String body) {
   final areas = (decoded['nearest_area'] as List? ?? const [])
       .whereType<Map>()
       .toList();
-  final name = ((areas.firstOrNull?['areaName'] as List? ?? const [])
-          .whereType<Map>()
-          .toList()
-          .firstOrNull?['value'])
-      ?.toString();
+  final name =
+      ((areas.firstOrNull?['areaName'] as List? ?? const [])
+              .whereType<Map>()
+              .toList()
+              .firstOrNull?['value'])
+          ?.toString();
   if (name == null || name.isEmpty) return null;
   return name;
 }
@@ -103,11 +104,12 @@ String? formatWttr(String body, {required String place, String kind = 'now'}) {
   int? asInt(Object? v) => int.tryParse(v?.toString() ?? '');
   final tempC = asInt(c['temp_C']);
   final feels = asInt(c['FeelsLikeC']);
-  final desc = ((c['weatherDesc'] as List? ?? const [])
-          .whereType<Map>()
-          .toList()
-          .firstOrNull?['value'])
-      ?.toString();
+  final desc =
+      ((c['weatherDesc'] as List? ?? const [])
+              .whereType<Map>()
+              .toList()
+              .firstOrNull?['value'])
+          ?.toString();
   if (tempC == null) return null;
 
   // When the caller had no city (location/IP fetch), name the area wttr.in
@@ -117,11 +119,12 @@ String? formatWttr(String body, {required String place, String kind = 'now'}) {
     final areas = (decoded['nearest_area'] as List? ?? const [])
         .whereType<Map>()
         .toList();
-    final name = ((areas.firstOrNull?['areaName'] as List? ?? const [])
-            .whereType<Map>()
-            .toList()
-            .firstOrNull?['value'])
-        ?.toString();
+    final name =
+        ((areas.firstOrNull?['areaName'] as List? ?? const [])
+                .whereType<Map>()
+                .toList()
+                .firstOrNull?['value'])
+            ?.toString();
     if (name != null && name.isNotEmpty) label = name;
   }
   if (label.isEmpty) label = 'Your area';
@@ -133,9 +136,9 @@ String? formatWttr(String body, {required String place, String kind = 'now'}) {
         .toList()
         .firstOrNull;
     final astronomy = ((day?['astronomy'] as List? ?? const [])
-            .whereType<Map>()
-            .toList()
-            .firstOrNull);
+        .whereType<Map>()
+        .toList()
+        .firstOrNull);
     final time = astronomy?[kind]?.toString();
     if (time == null || time.isEmpty) return null;
     final noun = kind == 'sunset' ? 'Sunset' : 'Sunrise';

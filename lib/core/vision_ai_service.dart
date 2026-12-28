@@ -42,6 +42,7 @@ import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 import 'package:llamadart/llamadart.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'chat_limits.dart' show clipForModel;
 import 'llm.dart';
 import 'ml_vision_service.dart';
 import 'on_device_ai_service.dart' show OnDeviceAiService;
@@ -104,7 +105,7 @@ Future<File?> prepareVisionImage(String source) async {
     );
     return scaled;
   } on Object catch (error) {
-    debugPrint('VISION: could not prepare $source ($error)');
+    debugPrint('VISION: could not prepare the photo (${error.runtimeType})');
     return null;
   }
 }
@@ -273,7 +274,12 @@ typedef VisionFileFetcher = Future<bool> Function(
 /// A file check, not a load: the Settings row asks this on every visit, and the
 /// thread asks it before a photo. Neither may cost a model load.
 class VisionModelFiles {
-  const VisionModelFiles(this.pair, {this.directory, this.fetch});
+  const VisionModelFiles(
+    this.pair, {
+    this.directory,
+    this.fetch,
+    this.verifyModelFiles = true,
+  });
 
   /// The model whose files these are.
   final VisionModelPair pair;
@@ -285,6 +291,10 @@ class VisionModelFiles {
   /// The fetch, or null for a real one through [Llm]. A test writes the file
   /// without a socket, which is how the row's states are walkable.
   final VisionFileFetcher? fetch;
+
+  /// Check both files against their pinned sizes and hashes. Production uses
+  /// true; tests that install tiny stand-in files set false.
+  final bool verifyModelFiles;
 
   Future<Directory> directoryFor() async {
     final Future<Directory> Function()? chosen = directory;
@@ -309,12 +319,18 @@ class VisionModelFiles {
     try {
       final File weights = await weightsFile();
       final File projector = await projectorFile();
+      if (!verifyModelFiles) {
+        return weights.existsSync() &&
+            weights.lengthSync() > 0 &&
+            projector.existsSync() &&
+            projector.lengthSync() > 0;
+      }
       return weights.existsSync() &&
-          weights.lengthSync() > 0 &&
+          weights.lengthSync() == pair.weights.bytes &&
           projector.existsSync() &&
-          projector.lengthSync() > 0;
+          projector.lengthSync() == pair.projector.bytes;
     } on Object catch (error) {
-      debugPrint('VISION: no model directory ($error)');
+      debugPrint('VISION: no model directory (${error.runtimeType})');
       return false;
     }
   }
@@ -332,9 +348,30 @@ class VisionModelFiles {
             total + (file.existsSync() ? file.lengthSync() : 0),
       );
     } on Object catch (error) {
-      debugPrint('VISION: no model size ($error)');
+      debugPrint('VISION: no model size (${error.runtimeType})');
       return 0;
     }
+  }
+
+  /// Verifies both files against their pinned size and SHA-256. A mismatch is
+  /// removed so the next attempt downloads a clean copy.
+  Future<bool> verifyFiles() async {
+    if (!verifyModelFiles) return true;
+    final File weights = await weightsFile();
+    final File projector = await projectorFile();
+    final bool weightsOk = await verifyLlmModelFile(
+      weights,
+      pair.weights,
+      fullHash: true,
+      removeOnMismatch: true,
+    );
+    if (!weightsOk) return false;
+    return verifyLlmModelFile(
+      projector,
+      pair.projector,
+      fullHash: true,
+      removeOnMismatch: true,
+    );
   }
 
   /// Fetches both files, reporting progress from 0 to 1, and answers true only
@@ -365,6 +402,19 @@ class VisionModelFiles {
         }
       }
       if (!fetched) return false;
+      if (verifyModelFiles) {
+        final File file = model.name == pair.weights.name
+            ? await weightsFile()
+            : await projectorFile();
+        if (!await verifyLlmModelFile(
+          file,
+          model,
+          fullHash: true,
+          removeOnMismatch: true,
+        )) {
+          return false;
+        }
+      }
       done += model.bytes;
     }
     onProgress?.call(1);
@@ -383,7 +433,7 @@ class VisionModelFiles {
         Llm.cancelDownloadForPath(file.path);
       }
     } on Object catch (error) {
-      debugPrint('VISION: could not cancel the download ($error)');
+      debugPrint('VISION: could not cancel the download (${error.runtimeType})');
     }
   }
 
@@ -403,7 +453,7 @@ class VisionModelFiles {
         }
       }
     } on Object catch (error) {
-      debugPrint('VISION: could not delete the model ($error)');
+      debugPrint('VISION: could not delete the model (${error.runtimeType})');
     }
     return freed;
   }
@@ -497,7 +547,7 @@ class LlamadartVisionInference implements VisionInference {
         try {
           prepared.parent.deleteSync(recursive: true);
         } on Object catch (error) {
-          debugPrint('VISION: could not remove the prepared photo ($error)');
+          debugPrint('VISION: could not remove the prepared photo (${error.runtimeType})');
         }
       }
     }
@@ -649,9 +699,11 @@ class VlmVisionService extends VisionAiService {
     final VisionInference? engine = await _ensureLoaded(pair);
     if (engine == null) return '';
     try {
-      final String asked = question.trim().isEmpty
+      final String rawAsked = question.trim().isEmpty
           ? kVisionDescribePrompt
           : question.trim();
+      // Keep the question well inside the VLM's 2K context beside the image.
+      final String asked = clipForModel(rawAsked, 500);
       final String answer = await engine.describe(
         imagePath: imagePath,
         prompt: pair.prompt(asked),
@@ -663,7 +715,7 @@ class VlmVisionService extends VisionAiService {
       // disagrees with the weights: all of them are "no answer from the model",
       // and the fallback is the honest next step.
       debugPrint(
-        'VISION: ${pair.label} could not describe $imagePath ($error)',
+        'VISION: ${pair.label} could not describe $imagePath (${error.runtimeType})',
       );
       await _shutdown();
       return '';
@@ -695,6 +747,10 @@ class VlmVisionService extends VisionAiService {
     await _shutdown();
     try {
       final VisionModelFiles files = filesFor(pair);
+      // Refuse a truncated, swapped or tampered pair before mapping 545 MB+.
+      if (!await files.verifyFiles()) {
+        throw StateError('Vision model files did not match their pinned hash.');
+      }
       final File weights = await files.weightsFile();
       final File projector = await files.projectorFile();
       final VisionInference engine = _inference();
@@ -706,7 +762,7 @@ class VlmVisionService extends VisionAiService {
       _engine = engine;
       _loadedPair = pair;
     } on Object catch (error) {
-      debugPrint('VISION: could not load ${pair.label} ($error)');
+      debugPrint('VISION: could not load ${pair.label} (${error.runtimeType})');
       _loadFailed.add(pair.id);
     }
   }

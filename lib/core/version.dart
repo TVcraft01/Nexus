@@ -30,3 +30,14 @@ Future<String> installedAppVersion() async {
     return appVersion;
   }
 }
+
+/// The installed build number (Android versionCode), read from the platform.
+/// 0 when the platform cannot answer.
+Future<int> installedAppBuildNumber() async {
+  try {
+    final PackageInfo info = await PackageInfo.fromPlatform();
+    return int.tryParse(info.buildNumber.trim()) ?? 0;
+  } catch (_) {
+    return 0;
+  }
+}

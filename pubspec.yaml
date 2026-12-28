@@ -2,7 +2,7 @@ name: nexus
 description: "Nexus — your devices, one system. A local-first mesh where your devices find, pair, and talk to each other directly — no cloud, no account."
 publish_to: 'none'
 
-version: 1.3.0+171
+version: 1.3.0+203
 
 environment:
   sdk: ^3.13.0
@@ -12,7 +12,12 @@ dependencies:
     sdk: flutter
 
   cupertino_icons: ^1.0.8
+  # Grapheme-cluster segmentation for safe display text and preview cuts.
+  characters: ^1.4.1
   cryptography: ^2.9.0
+  # ECDSA P-256 for the phone's self-signed TLS certificate (pure Dart, same
+  # library that is already in the lockfile for other packages).
+  pointycastle: ^4.0.0
   ffi: ^2.1.0
   # Pinned exactly, not a range: the offline-pairing identity seed lives in the
   # platform store (Keystore / Keychain / libsecret), so a major bump is a
@@ -39,6 +44,8 @@ dependencies:
   http: ^1.6.0
   device_info_plus: ^13.3.0
   image_picker: ^1.2.4
+  image_picker_android: ^0.8.13+25
+  image_picker_platform_interface: ^2.11.2
   file_picker: ^13.1.0
   # Vision (OCR and object labeling) is no longer a pub dependency. The Dart
   # packages google_mlkit_* declared an iOS floor of 15.5, and the target device
@@ -154,6 +161,10 @@ flutter:
     - assets/wake/melspectrogram.onnx
     - assets/wake/embedding_model.onnx
     - assets/wake/nexus.onnx
+    # The on-device speaker model for the voice check: TitaNet-S (NVIDIA NeMo),
+    # tuned for short speech, ONNX, 23.8 MB, Apache-2.0. Input: 16 kHz mono
+    # waveform; output: 192-number voice embedding. Never leaves the phone.
+    - assets/voice/titanet_s_tuned.onnx
 
 # What the llamadart build hook fetches for the native inference runtime: the
 # llama.cpp runtime alone. The package can also carry LiteRT-LM (for

@@ -59,9 +59,8 @@ class AgentStore implements AgentRecords {
   /// Only when the user opted in — an empty list is the honest answer, and the
   /// working-hours offer then says it has nothing to learn from.
   @override
-  List<DateTime> get mailUsage => _usageOptIn
-      ? List<DateTime>.unmodifiable(_usage)
-      : const <DateTime>[];
+  List<DateTime> get mailUsage =>
+      _usageOptIn ? List<DateTime>.unmodifiable(_usage) : const <DateTime>[];
 
   /// Every recorded timestamp, opt-in or not. Only for the store's own tests
   /// and the dashboard's count; the session never sees it while it is off.
@@ -71,7 +70,13 @@ class AgentStore implements AgentRecords {
   /// is reported once and then ignored — a store must not stop a launch.
   Future<void> load() async {
     final File? file = await _resolve();
-    if (file == null || !await file.exists()) return;
+    if (file == null) return;
+    // A save that died mid-write leaves a temp file; it is not trusted.
+    try {
+      final File stale = File('${file.path}.tmp');
+      if (await stale.exists()) await stale.delete();
+    } catch (_) {}
+    if (!await file.exists()) return;
     try {
       final Object? decoded = jsonDecode(await file.readAsString());
       if (decoded is! Map) return;
@@ -84,7 +89,8 @@ class AgentStore implements AgentRecords {
         if (at != null) _usage.add(at);
       }
       _agents.clear();
-      for (final Object? raw in (root['agents'] as List?) ?? const <Object?>[]) {
+      for (final Object? raw
+          in (root['agents'] as List?) ?? const <Object?>[]) {
         if (raw is! Map) continue;
         final AgentDefinition definition = AgentDefinition.fromJson(
           Map<String, Object?>.from(raw),
@@ -94,7 +100,7 @@ class AgentStore implements AgentRecords {
       }
       _loaded = true;
     } catch (error) {
-      debugPrint('NEXUS agents: could not read ${file.path}: $error');
+      debugPrint('NEXUS agents: could not read (${error.runtimeType})');
     }
   }
 
@@ -144,14 +150,17 @@ class AgentStore implements AgentRecords {
   Future<bool> save() async {
     final File? file = await _resolve();
     if (file == null) return false;
+    final File temp = File('${file.path}.tmp');
     try {
       await file.parent.create(recursive: true);
-      final File temp = File('${file.path}.tmp');
       await temp.writeAsString(jsonEncode(_toJson()), flush: true);
       await temp.rename(file.path);
       return true;
     } catch (error) {
-      debugPrint('NEXUS agents: could not write ${file.path}: $error');
+      try {
+        if (await temp.exists()) await temp.delete();
+      } catch (_) {}
+      debugPrint('NEXUS agents: could not write (${error.runtimeType})');
       return false;
     }
   }

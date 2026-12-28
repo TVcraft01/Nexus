@@ -11,6 +11,7 @@ import 'package:nexus/core/brain.dart';
 import 'package:nexus/core/distributed_brain.dart';
 import 'package:nexus/core/device_permissions.dart';
 import 'package:nexus/core/identity.dart';
+import 'package:nexus/core/pair_scope.dart';
 import 'package:nexus/core/store.dart';
 import 'package:nexus/core/tiny_brain.dart';
 import 'package:nexus/mesh/mesh_service.dart';
@@ -146,6 +147,10 @@ void main() {
         code: session.code,
       );
       expect(result.ok, isTrue, reason: result.error);
+      // Round 59: model files must be ticked with a fresh yes before the PC's
+      // brain answers a delegated question.
+      expect(await meshA.setDeviceScopes('brain-phone',
+          {PairScope.modelFiles, PairScope.memoryRoutines}, freshYes: true), isTrue);
       // The brain capability travels in heartbeat pings — wait for it to
       // reach the phone before testing the handoff (only when the PC
       // actually has a brain to advertise).

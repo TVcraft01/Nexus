@@ -10,6 +10,7 @@
 // on every device that shares the same memory.
 import 'agent_contract.dart';
 import 'brain.dart';
+import 'chat_limits.dart';
 
 /// Everything the assistant knows about its person, fed into the brain's
 /// context on every conversation. All fields are optional; an empty context
@@ -107,19 +108,27 @@ List<ChatTurn> buildChatHistory(
   final turns = <ChatTurn>[];
   for (final entry in entries) {
     if (entry.userText case final String user) {
-      turns.add((role: 'user', content: user));
+      turns.add((role: 'user', content: clipForModel(user, kMaxHistoryTurnChars)));
     } else if (entry.dispatch case final AgentMessage message
         when !placeholderTexts.contains(message.text)) {
-      turns.add((role: 'assistant', content: message.text));
+      turns.add(
+        (role: 'assistant', content: clipForModel(message.text, kMaxHistoryTurnChars)),
+      );
     }
   }
   if (turns.length > maxTurns) {
     turns.removeRange(0, turns.length - maxTurns);
   }
+  // Bound total characters too: twenty long turns can still overflow the model.
+  int total = turns.fold<int>(0, (int sum, ChatTurn t) => sum + t.content.length);
+  while (turns.length > 1 && total > kMaxHistoryTotalChars) {
+    total -= turns.removeAt(0).content.length;
+  }
+  final String boundedInput = clipForModel(input, kMaxModelTurnChars);
   // The current input is the final turn — added even when the thread ends
   // elsewhere, so the brain always sees it.
-  if (turns.isEmpty || turns.last.content != input) {
-    turns.add((role: 'user', content: input));
+  if (turns.isEmpty || turns.last.content != boundedInput) {
+    turns.add((role: 'user', content: boundedInput));
   }
   return turns;
 }

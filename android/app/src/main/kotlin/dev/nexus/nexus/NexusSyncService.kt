@@ -57,7 +57,7 @@ class NexusSyncService : Service() {
                     Intent(context, NexusSyncService::class.java),
                 )
             } catch (e: Exception) {
-                Log.w(TAG, "foreground service start refused: ${e.message}")
+                Log.w(TAG, "foreground service start refused: ${e.javaClass.simpleName}")
             }
         }
 
@@ -66,7 +66,7 @@ class NexusSyncService : Service() {
             try {
                 context.stopService(Intent(context, NexusSyncService::class.java))
             } catch (e: Exception) {
-                Log.w(TAG, "foreground service stop failed: ${e.message}")
+                Log.w(TAG, "foreground service stop failed: ${e.javaClass.simpleName}")
             }
         }
     }
@@ -113,6 +113,7 @@ class NexusSyncService : Service() {
             Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("Nexus is connected")
                 .setContentText("Reachable to your paired devices.")
+                .setVisibility(Notification.VISIBILITY_SECRET)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setOngoing(true)
                 .build()
@@ -140,7 +141,7 @@ class NexusSyncService : Service() {
             multicastLock = lock
             Log.i(TAG, "multicast lock acquired — background discovery can receive")
         } catch (e: Exception) {
-            Log.e(TAG, "multicast lock refused", e)
+            Log.e(TAG, "multicast lock refused" + " ($e.javaClass.simpleName)")
         }
     }
 
@@ -148,7 +149,7 @@ class NexusSyncService : Service() {
         try {
             if (multicastLock?.isHeld == true) multicastLock?.release()
         } catch (e: Exception) {
-            Log.w(TAG, "multicast lock release failed: ${e.message}")
+            Log.w(TAG, "multicast lock release failed: ${e.javaClass.simpleName}")
         }
         multicastLock = null
     }

@@ -14,6 +14,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus/core/paired_devices.dart';
 import 'package:nexus/mesh/file_transfer_service.dart';
+import 'package:nexus/core/link_tls.dart';
 
 /// A port the system has just handed back, so it is certain to be closed.
 Future<int> _closedPort() async {
@@ -27,6 +28,9 @@ Future<int> _closedPort() async {
 }
 
 void main() {
+  // Legacy round-trip fixtures use plain HTTP + raw HttpClient helpers.
+  // Production TLS/pinning is tested in round6_attack_test.dart.
+  LinkTls.debugUsePlainHttp = true;
   late Directory folder;
 
   setUp(() {

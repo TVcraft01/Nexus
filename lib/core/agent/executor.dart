@@ -173,9 +173,7 @@ class ExecutionReport {
     if (changes.isNotEmpty) {
       parts.add('ran ${verified.length} step(s): ${changes.join('; ')}');
     } else if (verified.isNotEmpty) {
-      parts.add(
-        'ran ${verified.length} reading step(s), nothing changed',
-      );
+      parts.add('ran ${verified.length} reading step(s), nothing changed');
     } else if (status == ExecutionStatus.done) {
       parts.add('nothing ran');
     }

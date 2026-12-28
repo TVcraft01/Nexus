@@ -315,9 +315,10 @@ class IntentResolver {
   /// understanding and the order it is applied in cannot drift apart.
   IntentResolution? _inStage(IntentStage stage, IntentText text) =>
       switch (stage) {
-        IntentStage.capabilityQuestion => switch (
-          _match(kCapabilityQuestionRules, text)
-        ) {
+        IntentStage.capabilityQuestion => switch (_match(
+          kCapabilityQuestionRules,
+          text,
+        )) {
           final command? => IntentMatched(command),
           _ => null,
         },
@@ -454,7 +455,8 @@ abstract final class IntentArgs {
   /// Whether [word] names a unit of time, singular or plural.
   static bool _namesTime(String word) =>
       _timeNouns.contains(word) ||
-      (word.endsWith('s') && _timeNouns.contains(word.substring(0, word.length - 1)));
+      (word.endsWith('s') &&
+          _timeNouns.contains(word.substring(0, word.length - 1)));
 
   /// Determiners that turn a time noun into a time rather than a place.
   static const Set<String> _placeDeterminers = {
@@ -499,9 +501,8 @@ abstract final class IntentArgs {
   /// going to rain" is about here). Only a trailing `in|at|for <words>`
   /// counts, so a phrase Nexus cannot parse never turns into a bogus city.
   static String weatherPlace(IntentText text) {
-    final match = RegExp(
-      r'\b(?:in|at|for) ([a-z][a-z\-]+(?: [a-z][a-z\-]+)*)$',
-    ).firstMatch(text.text);
+    final match = RegExp(r'\b(?:in|at|for) ([a-z][a-z\-]+(?: [a-z][a-z\-]+)*)$')
+        .firstMatch(text.text);
     if (match == null) return '';
     return cleanWeatherPlace(match.group(1)!);
   }
@@ -529,11 +530,8 @@ abstract final class IntentArgs {
 
   /// The words of [raw], with empty runs dropped — the one reading of "what
   /// words does this say" that the rules beside it share.
-  static List<String> _words(String raw) => raw
-      .trim()
-      .split(RegExp(r'\s+'))
-      .where((w) => w.isNotEmpty)
-      .toList();
+  static List<String> _words(String raw) =>
+      raw.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
 
   /// Whether [raw] is a demonstrative and nothing else — a phrase that names
   /// no value, as opposed to a value that happens to be a short word.
@@ -792,12 +790,9 @@ final List<IntentRule> kCapabilityQuestionRules = [
       // "…do", "…do with X": the verb is the question's own and the topic is
       // what it asks about. "what can you automate" has no verb of ours in it,
       // so what follows the question is the topic itself.
-      final verbatim = RegExp(
-        r'^(?:do|does)(?: (?:with|for|about|on) (.*))?$',
-      ).firstMatch(what);
-      final topic = verbatim == null
-          ? what
-          : (verbatim.group(1) ?? '').trim();
+      final verbatim = RegExp(r'^(?:do|does)(?: (?:with|for|about|on) (.*))?$')
+          .firstMatch(what);
+      final topic = verbatim == null ? what : (verbatim.group(1) ?? '').trim();
       final named = helpTopicWords(topic);
       if (named.isNotEmpty && named.every(_topicNamesNexus.contains)) {
         return null;
@@ -828,9 +823,7 @@ final List<IntentRule> kCapabilityQuestionRules = [
 /// the device registry's answer — what each paired device advertises — rather
 /// than a section of this catalogue, so the rule above answers about devices
 /// instead of looking for a section with that name.
-final RegExp _topicNamesDevice = RegExp(
-  '\\b(?:${IntentArgs.deviceNouns})\\b',
-);
+final RegExp _topicNamesDevice = RegExp('\\b(?:${IntentArgs.deviceNouns})\\b');
 
 /// The words that name the assistant itself rather than anything it can do.
 /// "what can you help with" asks for the whole list, not for a part of it, so
@@ -919,7 +912,10 @@ final List<IntentRule> kIntentRules = [
     build: (text) => ParsedCommand(
       action: AgentActions.weatherGet,
       target: 'local',
-      arguments: {'place': IntentArgs.weatherPlace(text), 'kind': IntentArgs.weatherKind(text)},
+      arguments: {
+        'place': IntentArgs.weatherPlace(text),
+        'kind': IntentArgs.weatherKind(text),
+      },
     ),
   ),
 
@@ -1157,7 +1153,18 @@ const List<UnsupportedIntent> kUnsupportedIntents = [
         'sketch',
         'paint',
       },
-      {'generate', 'create', 'make', 'draw', 'sketch', 'paint', 'design', 'render', 'produce', 'of'},
+      {
+        'generate',
+        'create',
+        'make',
+        'draw',
+        'sketch',
+        'paint',
+        'design',
+        'render',
+        'produce',
+        'of',
+      },
     ],
     message:
         'I understand — you want an image made. Nexus cannot generate images: '
@@ -1258,7 +1265,10 @@ final List<AmbiguousPhrasing> kAmbiguousPhrasings = [
         build: (text) => ParsedCommand(
           action: AgentActions.weatherGet,
           target: 'local',
-          arguments: {'place': IntentArgs.weatherPlace(text), 'kind': IntentArgs.weatherKind(text)},
+          arguments: {
+            'place': IntentArgs.weatherPlace(text),
+            'kind': IntentArgs.weatherKind(text),
+          },
         ),
       ),
     ],
@@ -1331,7 +1341,13 @@ final List<FollowUp> kFollowUps = [
   FollowUp(
     key: 'when',
     capability: AgentActions.calendarRead,
-    cueWords: {...IntentArgs.weekdayWords, 'today', 'tonight', 'tomorrow', 'demain'},
+    cueWords: {
+      ...IntentArgs.weekdayWords,
+      'today',
+      'tonight',
+      'tomorrow',
+      'demain',
+    },
     read: IntentArgs.calendarWhen,
   ),
   FollowUp(
@@ -1349,10 +1365,7 @@ final List<FollowUp> kFollowUps = [
 /// Resolves [normalized] against the intent that just ran. Returns the command
 /// the follow-up means, or null when the phrase is not a follow-up of
 /// [previousCapability] — in which case the caller keeps its normal handling.
-ParsedCommand? resolveFollowUp(
-  String normalized,
-  String? previousCapability,
-) {
+ParsedCommand? resolveFollowUp(String normalized, String? previousCapability) {
   if (previousCapability == null) return null;
   final text = IntentText(normalized);
   if (!looksLikeFollowUp(text)) return null;

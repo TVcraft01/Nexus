@@ -155,6 +155,7 @@ Llm _llmWith(
     runtime: runtime,
     modelsDir: () async => models,
     idleTimeout: idleTimeout,
+    verifyModelFiles: false,
   );
 }
 

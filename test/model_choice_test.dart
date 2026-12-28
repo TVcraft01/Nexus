@@ -22,7 +22,12 @@ class _FakeDownloader extends Llm {
   @override
   Future<bool> download({void Function(double progress)? onProgress}) async {
     onProgress?.call(1);
-    File('${dir.path}/${model.name}.gguf').writeAsBytesSync(<int>[1, 2, 3]);
+    // A sparse file of the pinned length: isPresent checks exact size.
+    final RandomAccessFile raf = File(
+      '${dir.path}/${model.name}.gguf',
+    ).openSync(mode: FileMode.write);
+    raf.truncateSync(model.bytes);
+    raf.closeSync();
     return true;
   }
 
@@ -200,7 +205,7 @@ void main() {
 
       // Both on disk at once: that is what two models is.
       File('${dir.path}/model.gguf').writeAsBytesSync(<int>[9]);
-      expect(await llama.delete(), 3);
+      expect(await llama.delete(), OnDeviceModelChoice.llama.bytes);
       expect(fileFor(OnDeviceModelChoice.llama).existsSync(), isFalse);
       expect(
         fileFor(OnDeviceModelChoice.qwen).existsSync(),
@@ -246,9 +251,12 @@ void main() {
         ModelChoice.debugReset();
       });
 
-      // Only the 1B is on the disk.
-      File('${dir.path}/llama-3.2-1b-instruct-q4_k_m.gguf')
-          .writeAsBytesSync(<int>[1, 2, 3]);
+      // Only the 1B is on the disk, at its pinned size.
+      final RandomAccessFile raf = File(
+        '${dir.path}/llama-3.2-1b-instruct-q4_k_m.gguf',
+      ).openSync(mode: FileMode.write);
+      raf.truncateSync(OnDeviceModelChoice.llama.bytes);
+      raf.closeSync();
 
       final OnDeviceAiService brain = OnDeviceAiService(
         model: OnDeviceModel(directory: () async => dir),

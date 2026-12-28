@@ -29,14 +29,18 @@ class SerialMessage {
 
   /// Announce: node → host. Always the first thing a node sends.
   static const ann = 'ann';
+
   /// Ask for an announce: host → node.
   static const hello = 'hello';
   static const ping = 'ping';
   static const pong = 'pong';
+
   /// Command payload: host → node.
   static const msg = 'msg';
+
   /// Status payload: node → host.
   static const up = 'up';
+
   /// Pairing confirmation: host → node.
   static const pair = 'pair';
 
@@ -79,9 +83,13 @@ class SerialMessage {
   static SerialMessage pongMsg() => const SerialMessage(pong);
 
   static SerialMessage msgTo(String? to, Map<String, dynamic> data) =>
-      SerialMessage(msg, {if (to != null && to.isNotEmpty) 'to': to, 'data': data});
+      SerialMessage(msg, {
+        if (to != null && to.isNotEmpty) 'to': to,
+        'data': data,
+      });
 
-  static SerialMessage pairOk(String name) => SerialMessage(pair, {'ok': true, 'name': name});
+  static SerialMessage pairOk(String name) =>
+      SerialMessage(pair, {'ok': true, 'name': name});
 }
 
 /// Splits a serial byte stream into complete lines, buffering partial lines.

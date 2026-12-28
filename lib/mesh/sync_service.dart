@@ -39,14 +39,18 @@ class SyncService {
     try {
       _running = await _channel.invokeMethod<bool>('startSyncService') ?? false;
       if (!_running) {
-        debugPrint('NEXUS mesh: Android refused the foreground sync service — '
-            'the mesh will stop when the app is closed.');
+        debugPrint(
+          'NEXUS mesh: Android refused the foreground sync service — '
+          'the mesh will stop when the app is closed.',
+        );
       }
     } catch (e) {
       // No native side answering (no engine, or a stripped build).
       _running = false;
-      debugPrint('NEXUS mesh: foreground sync service unavailable '
-          '(${e.toString().split('\n').first})');
+      debugPrint(
+        'NEXUS mesh: foreground sync service unavailable '
+        '(${e.runtimeType})',
+      );
     }
     return _running;
   }

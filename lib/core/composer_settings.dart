@@ -52,7 +52,7 @@ class PrefsComposerSettingsStore implements ComposerSettingsStore {
     try {
       return _prefs ??= await SharedPreferences.getInstance();
     } catch (error) {
-      debugPrint('COMPOSER: no preferences store ($error)');
+      debugPrint('COMPOSER: no preferences store (${error.runtimeType})');
       return null;
     }
   }

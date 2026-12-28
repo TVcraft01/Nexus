@@ -21,6 +21,7 @@
 // rejects in words the user can read.
 import 'dart:convert';
 
+import '../json_limit.dart';
 import '../local_ai_service.dart' show AiTurn;
 import '../text_generation_backend.dart';
 import 'fast_path.dart';
@@ -139,6 +140,8 @@ Fix exactly what is listed above and change nothing else. A tool name must come 
     );
   }
 
+  static const int maxReplyChars = 64 * 1024;
+
   Future<String> _reply(String prompt, List<AiTurn> history) async {
     final buffer = StringBuffer();
     final backend = this.backend;
@@ -154,7 +157,12 @@ Fix exactly what is listed above and change nothing else. A tool name must come 
             history: history,
           )
         : backend.generateStream(prompt, history: history);
-    await stream.forEach(buffer.write);
+    await for (final String chunk in stream) {
+      buffer.write(chunk);
+      if (buffer.length > maxReplyChars) {
+        throw const FormatException('model reply too large');
+      }
+    }
     return buffer.toString();
   }
 
@@ -180,7 +188,10 @@ ProposedPlan readProposal(String reply, {required String goal}) {
   }
   final Object? decoded;
   try {
-    decoded = jsonDecode(reply.substring(start, end + 1));
+    decoded = decodeLimitedJson(
+      reply.substring(start, end + 1),
+      maxChars: Planner.maxReplyChars,
+    );
   } on FormatException {
     return ProposedPlan(goal: goal, readable: false);
   }

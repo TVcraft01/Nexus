@@ -103,6 +103,16 @@ const List<Phrase> kMustMatch = <Phrase>[
   (phrase: 'remind me to buy milk', action: 'reminder.set'),
   (phrase: 'remind me to call the landlord at 5pm', action: 'reminder.set'),
 
+  // --- French commands (closed in Round 47) --------------------------------
+  (phrase: 'quelle heure est-il', action: 'time.get'),
+  (phrase: 'quelle heure il est', action: 'time.get'),
+  (phrase: 'mets un minuteur de 5 minutes', action: 'timer.set'),
+  (phrase: 'appelle maman', action: 'comm.call'),
+  (phrase: 'envoie un texto a maman', action: 'comm.message'),
+  (phrase: 'quel temps fait-il a paris', action: 'weather.get'),
+  (phrase: 'allume la lampe torche', action: 'device.flashlight'),
+  (phrase: 'quel est mon niveau de batterie', action: 'device.battery'),
+
   // --- media ---------------------------------------------------------------
   (phrase: 'play music', action: 'media.play'),
   (phrase: 'play my playlist', action: 'media.play'),
@@ -243,16 +253,6 @@ const List<Phrase> kMustMatch = <Phrase>[
 /// The reason string is the report: it names the pass that closes it and what
 /// is missing, so closing one is a matter of flipping it into [kMustMatch].
 const List<Phrase> kKnownGaps = <Phrase>[
-  // French, beyond the media verbs that already work.
-  (phrase: 'quelle heure est-il', action: 'time.get'),
-  (phrase: 'quelle heure il est', action: 'time.get'),
-  (phrase: 'mets un minuteur de 5 minutes', action: 'timer.set'),
-  (phrase: 'appelle maman', action: 'comm.call'),
-  (phrase: 'envoie un texto a maman', action: 'comm.message'),
-  (phrase: 'quel temps fait-il a paris', action: 'weather.get'),
-  (phrase: 'allume la lampe torche', action: 'device.flashlight'),
-  (phrase: 'quel est mon niveau de batterie', action: 'device.battery'),
-
   // "put on some jazz" is a music verb the play-prefix does not know, and
   // broadening the prefix is not cheap: "put on my shoes" would then open a
   // Deezer search. The distinction is musical, not lexical — structural.

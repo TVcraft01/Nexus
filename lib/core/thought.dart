@@ -95,10 +95,7 @@ NexusThoughtSplit _sanitizeThoughtSplit(
   NexusThoughtSplit split, {
   required bool finished,
 }) {
-  final String answer = stripControlTags(
-    split.answer,
-    streaming: !finished,
-  );
+  final String answer = stripControlTags(split.answer, streaming: !finished);
   final String reasoning = stripControlTags(
     split.reasoning,
     streaming: !finished,
@@ -185,9 +182,7 @@ String _withoutPartialControlTag(String text) {
   if (lt < 0) return text;
   final String tail = text.substring(lt);
   if (tail.contains('>')) return text;
-  final String name = tail
-      .replaceFirst(RegExp(r'^</?\s*'), '')
-      .toLowerCase();
+  final String name = tail.replaceFirst(RegExp(r'^</?\s*'), '').toLowerCase();
   if (name.isEmpty) return text.substring(0, lt).trimRight();
   for (final String tag in _controlTagNames) {
     if (tag.startsWith(name) || name.startsWith(tag)) {

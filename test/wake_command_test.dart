@@ -11,6 +11,7 @@ import 'package:nexus/core/paired_devices.dart';
 import 'package:nexus/core/pair_invite.dart' show PairIdentity;
 import 'package:nexus/core/wake_command.dart';
 import 'package:nexus/mesh/file_transfer_service.dart';
+import 'package:nexus/core/link_tls.dart';
 
 Future<String> _signRaw(String key, String canonical) async {
   final Hmac mac = Hmac(sha256, utf8.encode(key));
@@ -18,6 +19,9 @@ Future<String> _signRaw(String key, String canonical) async {
 }
 
 void main() {
+  // Legacy round-trip fixtures use plain HTTP + raw HttpClient helpers.
+  // Production TLS/pinning is tested in round6_attack_test.dart.
+  LinkTls.debugUsePlainHttp = true;
   group('wake command grammar', () {
     test('parses the small desktop command set', () {
       expect(parseWakeCommand('scroll up')?.text, 'scroll up');
@@ -34,7 +38,12 @@ void main() {
 
     test('tidies the wake word a recognizer caught again', () {
       expect(parseWakeCommand('Nexus scroll down')?.text, 'scroll down');
+      expect(parseWakeCommand('Nexus! scroll down')?.text, 'scroll down');
+      expect(parseWakeCommand('Nexus? scroll down')?.text, 'scroll down');
+      expect(isBareWakePhrase('Nexus!'), isTrue);
+      expect(isBareWakePhrase('Nexus?'), isTrue);
       expect(parseWakeCommand('hey nexus open files')?.text, 'open files');
+      expect(parseWakeCommand('Hey, Nexus. Scroll down.')?.text, 'scroll down');
       expect(parseWakeCommand('scroll down please')?.text, 'scroll down');
       expect(parseWakeCommand('please stop')?.text, 'stop');
     });

@@ -188,9 +188,7 @@ class _Composer extends StatelessWidget {
             children: <Widget>[
               if (notice != null)
                 Padding(
-                  padding: EdgeInsets.only(
-                    bottom: pending.isEmpty ? 6 : 0,
-                  ),
+                  padding: EdgeInsets.only(bottom: pending.isEmpty ? 6 : 0),
                   child: AnimatedSwitcher(
                     duration: const Duration(milliseconds: 240),
                     child: Text(
@@ -259,6 +257,9 @@ class _Composer extends StatelessWidget {
                           // and the words are the user's to edit again after.
                           readOnly: listening,
                           enableInteractiveSelection: !listening,
+                          inputFormatters: <TextInputFormatter>[
+                            LengthLimitingTextInputFormatter(kMaxUserMessageChars),
+                          ],
                           minLines: 1,
                           maxLines: 5,
                           textInputAction: TextInputAction.newline,
@@ -270,9 +271,7 @@ class _Composer extends StatelessWidget {
                           decoration: InputDecoration(
                             isDense: true,
                             border: InputBorder.none,
-                            hintText: nexusIsFrench(context)
-                                ? 'Message'
-                                : 'Message Nexus',
+                            hintText: context.tr('Message Nexus'),
                             hintStyle: NexusType.hint(c),
                           ),
                           // A read-only field has no input connection to submit
@@ -607,20 +606,28 @@ class _SpeakRepliesButtonState extends State<_SpeakRepliesButton> {
       child: InkResponse(
         key: kSpeakRepliesToggle,
         onTap: () => _voice.speakReplies = !on,
-        radius: 22,
-        child: Container(
-          width: 36,
-          height: 36,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            borderRadius: const BorderRadius.all(NexusLayout.tile),
-            color: on ? c.accent.withValues(alpha: 0.14) : Colors.transparent,
-            border: Border.all(color: on ? c.accent : c.hairline),
-          ),
-          child: Icon(
-            on ? Icons.volume_up_rounded : Icons.volume_off_rounded,
-            size: NexusLayout.icon,
-            color: on ? c.accent : c.textMuted,
+        radius: 24,
+        child: SizedBox(
+          width: 48,
+          height: 48,
+          child: Center(
+            child: Container(
+              width: 36,
+              height: 36,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                borderRadius: const BorderRadius.all(NexusLayout.tile),
+                color: on
+                    ? c.accent.withValues(alpha: 0.14)
+                    : Colors.transparent,
+                border: Border.all(color: on ? c.accent : c.hairline),
+              ),
+              child: Icon(
+                on ? Icons.volume_up_rounded : Icons.volume_off_rounded,
+                size: NexusLayout.icon,
+                color: on ? c.accent : c.textMuted,
+              ),
+            ),
           ),
         ),
       ),
@@ -657,20 +664,26 @@ class _AddButton extends StatelessWidget {
         child: InkResponse(
           key: kComposerAdd,
           onTap: onTap,
-          radius: 22,
-          child: Container(
-            width: 32,
-            height: 32,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: c.raised,
-              border: Border.all(color: c.hairline),
-            ),
-            child: Icon(
-              Icons.add_rounded,
-              size: NexusLayout.icon,
-              color: c.textMuted,
+          radius: 24,
+          child: SizedBox(
+            width: 48,
+            height: 48,
+            child: Center(
+              child: Container(
+                width: 32,
+                height: 32,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: c.raised,
+                  border: Border.all(color: c.hairline),
+                ),
+                child: Icon(
+                  Icons.add_rounded,
+                  size: NexusLayout.icon,
+                  color: c.textMuted,
+                ),
+              ),
             ),
           ),
         ),

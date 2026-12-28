@@ -3,27 +3,39 @@ package dev.nexus.nexus
 import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.AlarmManager
+import android.app.KeyguardManager
+import android.content.ActivityNotFoundException
+import android.content.ContentUris
 import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.media.session.MediaSessionManager
 import android.media.projection.MediaProjectionManager
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
@@ -32,8 +44,11 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.StatFs
 import android.provider.CalendarContract
 import android.provider.ContactsContract
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.speech.RecognitionListener
@@ -51,9 +66,13 @@ import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Locale
+import kotlin.math.sin
 
 class MainActivity : FlutterActivity() {
     companion object {
@@ -82,6 +101,7 @@ class MainActivity : FlutterActivity() {
     private var pendingInstallPath: String? = null
 
     private val STORAGE_CHANNEL = "dev.nexus.nexus/storage"
+    private val UPDATE_CHANNEL = "dev.nexus.nexus/update"
     private val SCREEN_CHANNEL = "dev.nexus.nexus/screen"
     private val PHONE_CHANNEL = "dev.nexus.nexus/phone"
     private val DEVICE_CHANNEL = "dev.nexus.nexus/device"
@@ -168,6 +188,13 @@ class MainActivity : FlutterActivity() {
     private val PROVISION_CHANNEL = "dev.nexus.nexus/provisioning"
     private val NETWORK_CHANNEL = "dev.nexus.nexus/network"
     private val NETWORK_EVENTS_CHANNEL = "dev.nexus.nexus/network_events"
+    private val APP_EVENTS_CHANNEL = "dev.nexus.nexus/apps_events"
+
+    // The launcher app list behind sound-alike command matching. Cached on the
+    // Dart side; the receiver pushes a fresh list when a package is added,
+    // removed, changed or replaced.
+    private var appsEventSink: EventChannel.EventSink? = null
+    private var appsReceiver: BroadcastReceiver? = null
 
     // The launcher icon is a manifest component, not an image, so switching it
     // means enabling one activity alias and disabling the other. Dart owns the
@@ -295,9 +322,22 @@ class MainActivity : FlutterActivity() {
     // loop stops itself if it ever breaks.
     private val WAKE_CHANNEL = "dev.nexus.nexus/wake_word"
     private val WAKE_AUDIO_CHANNEL = "dev.nexus.nexus/wake_word_audio"
+    private val WAKE_SERVICE_CHANNEL = "dev.nexus.nexus/wake_background_service"
     private val REQUEST_WAKE_WORD_PERMISSIONS = 42611
     private var pendingWakeResult: MethodChannel.Result? = null
+
+    // "open song name": finding a local audio file reads MediaStore, which
+    // asks for READ_MEDIA_AUDIO on Android 13+ (READ_EXTERNAL_STORAGE before).
+    // The result is held across the dialog like the contact flows.
+    private val REQUEST_AUDIO_PERMISSIONS = 42613
+    private var pendingAudioQuery: String? = null
+    private var pendingAudioResult: MethodChannel.Result? = null
     private var wakeSink: EventChannel.EventSink? = null
+
+    // Audio route for talking mode: which devices the sound is going to, as
+    // plain names. Dart decides what counts as earphones.
+    private val EARPHONES_CHANNEL = "dev.nexus.nexus/earphones"
+    private val EARPHONES_EVENTS = "dev.nexus.nexus/earphones_events"
 
     // The recognition session in flight, held so the mic can be ended and
     // finished from Dart. A recognizer that never hears its own end-of-speech
@@ -310,19 +350,140 @@ class MainActivity : FlutterActivity() {
     // composer can show the sentence while it is still being spoken.
     private var speechChannel: MethodChannel? = null
 
-    // Audio focus while Nexus is listening. A transient, duck-only claim: the
-    // music keeps playing, quieter, for as long as the microphone is open, and
-    // the system puts it back when the focus is abandoned. Held as the request
-    // object (API 26+) and as a boolean, because `abandonAudioFocusRequest`
-    // wants the same request that was granted, and a refused request must not
-    // be abandoned as though it had been.
-    private var listeningFocusRequest: AudioFocusRequest? = null
-    private var listeningDucked = false
-    private val listeningFocusChange = AudioManager.OnAudioFocusChangeListener { change ->
-        // DUCK and UNDUCK are the system doing what was asked; a LOSS is a
-        // player with a better claim (a call) and is not ours to fight. Logged
-        // so a device run can see the duck actually happened.
-        Log.i(TAG, "audio: focus change while listening ($change)")
+    // Music ducks smoothly, by a slow stream-volume ramp, while Nexus listens
+    // or speaks. It never pauses or stops the player, so the track keeps its
+    // position. The focus API is deliberately not used: some players respond
+    // to a duck-focus claim by pausing instead. Depth lets listening and
+    // speaking overlap; the volume is restored only when both are done.
+    private val duckHandler = Handler(Looper.getMainLooper())
+    private var duckDepth = 0
+    private var duckSavedVolume: Int? = null
+    private var duckRamp: Runnable? = null
+    private var ttsDucked = false
+
+    /// Lowers the media stream smoothly over about half a second. Idempotent
+    /// per layer: every call pairs with one [unduckMusic].
+    /// Writes one diagnostic line to logcat and hands it to Dart so it also
+    /// lands in the on-phone nexus.log file.
+    private fun diag(line: String) {
+        Log.i(TAG, line)
+        runOnUiThread {
+            try {
+                diagChannel?.invokeMethod("line", mapOf("line" to line))
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun duckMusic() {
+        duckDepth++
+        if (duckDepth > 1) return
+        try {
+            val am = getSystemService(AudioManager::class.java)
+            val current = duckSavedVolume ?: am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (duckSavedVolume == null) duckSavedVolume = current
+            val target = (current * 0.2f).toInt().coerceAtLeast(0)
+            rampMusicVolume(am, current, target, 500) {
+                diag("audio: music ducked $current -> $target")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "audio: could not duck music" + " ($e.javaClass.simpleName)")
+        }
+    }
+
+    /// Restores the saved media volume smoothly over about half a second.
+    private fun unduckMusic() {
+        if (duckDepth <= 0) return
+        duckDepth--
+        if (duckDepth > 0) return
+        try {
+            val am = getSystemService(AudioManager::class.java)
+            val saved = duckSavedVolume
+            val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (saved != null) {
+                rampMusicVolume(am, current, saved, 500) {
+                    diag("audio: music restored $current -> $saved")
+                    duckSavedVolume = null
+                }
+            } else {
+                duckSavedVolume = null
+            }
+        } catch (e: Exception) {
+            duckSavedVolume = null
+            Log.w(TAG, "audio: could not restore music" + " ($e.javaClass.simpleName)")
+        }
+    }
+
+    /// Steps the media stream from [from] to [to] across [ms] milliseconds.
+    /// The final step is exact, so rounding never leaves the volume off by one.
+    private fun rampMusicVolume(
+        am: AudioManager,
+        from: Int,
+        to: Int,
+        ms: Long,
+        onDone: () -> Unit,
+    ) {
+        duckRamp?.let { duckHandler.removeCallbacks(it) }
+        duckRamp = null
+        if (from == to) {
+            onDone()
+            return
+        }
+        val steps = 10
+        val stepMs = ms / steps
+        var step = 0
+        val runnable = object : Runnable {
+            override fun run() {
+                step++
+                val value = if (step >= steps) {
+                    to
+                } else {
+                    from + ((to - from) * step) / steps
+                }
+                try {
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0)
+                } catch (_: Exception) {}
+                if (step >= steps) {
+                    duckRamp = null
+                    onDone()
+                } else {
+                    duckHandler.postDelayed(this, stepMs)
+                }
+            }
+        }
+        duckRamp = runnable
+        step = 0
+        runnable.run()
+    }
+
+    /// Restores the volume at once when the activity goes away, so a closed
+    /// app can never leave the phone quiet.
+    private fun releaseDuckNow() {
+        duckRamp?.let { duckHandler.removeCallbacks(it) }
+        duckRamp = null
+        val saved = duckSavedVolume
+        duckDepth = 0
+        ttsDucked = false
+        if (saved != null) {
+            try {
+                val am = getSystemService(AudioManager::class.java)
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, saved, 0)
+                diag("audio: music restored on exit -> $saved")
+            } catch (_: Exception) {}
+        }
+        duckSavedVolume = null
+    }
+
+    private fun beginSpeechDuck() {
+        if (ttsDucked) return
+        ttsDucked = true
+        duckMusic()
+    }
+
+    private fun endSpeechDuck() {
+        if (!ttsDucked) return
+        ttsDucked = false
+        unduckMusic()
     }
 
     // The language the recognizer and the voice use. The Settings dropdown
@@ -340,6 +501,7 @@ class MainActivity : FlutterActivity() {
     // conversation reopens the microphone only after this says the voice has
     // stopped, and a Stop speaking tap has to be honoured on both sides.
     private var speechOutChannel: MethodChannel? = null
+    private var diagChannel: MethodChannel? = null
 
     // On-device tiny model: the phone's everyday brain. Real inference
     // (llama.cpp / MediaPipe LLM) plugs in here; until then both calls
@@ -383,7 +545,77 @@ class MainActivity : FlutterActivity() {
     private var pendingTtsText: String? = null
     private var pendingTtsResult: MethodChannel.Result? = null
 
+    // USB attach is accepted only when the device carries one of the four
+    // bridge IDs in device_filter.xml and exposes at least one vendor-specific
+    // interface (class 0xFF). A composite device with a generic interface alone
+    // is refused. Invalid attach intents finish before the app screen opens.
+    private fun isAllowedUsbAttach(intent: Intent?): Boolean {
+        if (intent?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return true
+        val device: UsbDevice? = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+            }
+        } catch (_: Exception) {
+            null
+        }
+        if (device == null) return false
+        val interfaceClasses = (0 until device.interfaceCount).map { index ->
+            device.getInterface(index).interfaceClass
+        }
+        return UsbAttachPolicy.isAllowed(
+            device.vendorId,
+            device.productId,
+            interfaceClasses,
+        )
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Nothing private in the recent-apps preview or screenshots. Android
+        // 16 still showed the live task surface in recents with only
+        // setRecentsScreenshotEnabled(false), so use FLAG_SECURE on every
+        // version and keep the recents-screenshot opt-out where available.
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            setRecentsScreenshotEnabled(false)
+        }
+        if (!isAllowedUsbAttach(intent)) {
+            Log.w(TAG, "usb: ignored attach intent for an unsupported device")
+            finish()
+            return
+        }
+        handleWakeIntent()
+    }
+
+    /// The background wake service brings Nexus up for an action that needs a
+    /// screen. Turn the screen on, but keep the transcript behind the lock
+    /// screen: private chat must not appear until TV unlocks. Launch-intent
+    /// extras are never trusted here: this activity is exported for USB attach
+    /// and the launcher.
+    private fun handleWakeIntent() {
+        if (WakeScreenHandoff.consume() == null) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(false)
+                setTurnScreenOn(true)
+            } else {
+                @Suppress("DEPRECATION")
+                window.addFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                        android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                )
+            }
+            Log.i(TAG, "wake: screen on, app waits for unlock")
+        } catch (e: Exception) {
+            Log.w(TAG, "wake: could not turn screen on" + " ($e.javaClass.simpleName)")
+        }
+    }
+
     override fun onDestroy() {
+        unwatchApps()
         // A recognizer in flight dies with the screen: leaving Nexus must not
         // leave the microphone listening in the background.
         releaseRecognizer()
@@ -391,6 +623,7 @@ class MainActivity : FlutterActivity() {
         // scores, so the loop stops too (the service also stops it in its
         // own onDestroy — whichever comes first, both are idempotent).
         WakeWordAudio.stop(this)
+        EarphonesAudio.stop(this)
         if (live === this) live = null
         // The in-app preview must die with the activity — otherwise the
         // audio keeps playing after Nexus is closed, and reopening stacks a
@@ -405,6 +638,7 @@ class MainActivity : FlutterActivity() {
             tts?.shutdown()
             tts = null
         }
+        releaseDuckNow()
         // Release the ML Kit models. They hold native weights for as long as
         // they are open, and a closed app should not keep them resident.
         vision?.close()
@@ -453,6 +687,27 @@ class MainActivity : FlutterActivity() {
         // projection without a foreground service of type mediaProjection, so
         // the capture itself runs in ScreenCaptureService — this channel only
         // asks for the grant and routes the answer back to Dart.
+        // Device model name for the default pairing name (for example
+        // "Samsung SM-A256E"). Read-only; falls back to "My phone" in Dart.
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "dev.nexus.nexus/device_model"
+        ).setMethodCallHandler { call, result ->
+            if (call.method == "getDeviceModel") {
+                val maker = (Build.MANUFACTURER ?: "").trim()
+                val model = (Build.MODEL ?: "").trim()
+                val combined = when {
+                    model.isEmpty() -> maker
+                    maker.isEmpty() -> model
+                    model.lowercase().startsWith(maker.lowercase()) -> model
+                    else -> maker.replaceFirstChar { it.uppercase() } + " " + model
+                }
+                result.success(combined)
+            } else {
+                result.notImplemented()
+            }
+        }
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SCREEN_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -472,6 +727,18 @@ class MainActivity : FlutterActivity() {
                     "sharedRoot" -> result.success(
                         Environment.getExternalStorageDirectory().absolutePath
                     )
+                    else -> result.notImplemented()
+                }
+            }
+
+        // Self-update from the paired PC: whether this phone is on Wi-Fi now,
+        // and how much free space the app's own storage has before downloading
+        // a release APK.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, UPDATE_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "isOnWifi" -> result.success(isOnWifiTransport())
+                    "freeBytes" -> result.success(freeAppStorageBytes())
                     else -> result.notImplemented()
                 }
             }
@@ -513,6 +780,11 @@ class MainActivity : FlutterActivity() {
                     "listen" -> listenSpeech(result)
                     "finish" -> finishSpeech(result)
                     "stop" -> stopSpeech(result)
+                    "cue" -> {
+                        playCue()
+                        result.success(true)
+                    }
+                    "playClip" -> playClip(call, result)
                     "setLanguage" -> {
                         speechLocale = call.argument<String>("locale")
                             ?.trim()
@@ -524,6 +796,42 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
+
+        // Background wake service: the visible app only syncs the switches and
+        // asks for the battery exemption. The headless engine inside
+        // WakeWordService owns its own channel (dev.nexus.nexus/wake_runner).
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, WAKE_SERVICE_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "syncSettings" -> {
+                        val wakeWord = call.argument<Boolean>("wakeWord") ?: false
+                        val background =
+                            call.argument<Boolean>("backgroundListening") ?: true
+                        WakeWordPrefs.set(this, wakeWord, background)
+                        if (wakeWord && background) {
+                            WakeWordService.start(this)
+                            result.success(true)
+                        } else {
+                            WakeWordService.stop(this)
+                            result.success(false)
+                        }
+                    }
+                    "isRunning" -> result.success(WakeWordService.running)
+                    "stop" -> {
+                        WakeWordService.stop(this)
+                        result.success(true)
+                    }
+                    "isIgnoringBatteryOptimizations" ->
+                        result.success(isIgnoringBatteryOptimizations())
+                    "requestBatteryExemption" ->
+                        result.success(requestBatteryExemption())
+                    "openBatterySettings" -> {
+                        openBatterySettings()
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
 
         // Wake word: Dart arms the mic (Settings toggle, assistant startup)
         // and scores the PCM the audio channel streams. `bringToFront`
@@ -552,10 +860,35 @@ class MainActivity : FlutterActivity() {
                 }
             })
 
+        // Earphones in or out: the audio output route, so the app can switch
+        // to talking mode (no wake word) while earphones are connected.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, EARPHONES_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "route" -> result.success(EarphonesAudio.route(this))
+                    else -> result.notImplemented()
+                }
+            }
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, EARPHONES_EVENTS)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    EarphonesAudio.start(this@MainActivity) { routes ->
+                        events?.success(routes)
+                    }
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    EarphonesAudio.stop(this@MainActivity)
+                }
+            })
+
         // Voice output: reads the assistant's reply out loud through the
         // system text-to-speech engine — on-device, offline, no permission.
         // A device whose TTS engine is missing or broken answers false and
         // the assistant just stays on the written card.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.nexus.nexus/diag")
+            .also { diagChannel = it }
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SPEECH_OUT_CHANNEL)
             .also { speechOutChannel = it }
             .setMethodCallHandler { call, result ->
@@ -580,6 +913,7 @@ class MainActivity : FlutterActivity() {
                         pendingTtsResult?.success(true)
                         pendingTtsResult = null
                         tts?.stop()
+                        endSpeechDuck()
                         result.success(true)
                     }
                     else -> result.notImplemented()
@@ -676,7 +1010,11 @@ class MainActivity : FlutterActivity() {
         // permissions needed beyond the normal SET_ALARM.
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DEVICE_CHANNEL)
             .setMethodCallHandler { call, result ->
-                if (call.method == "sendText") {
+                if (call.method == "installedApps") {
+                    // Every launchable app on the phone: label + package, from
+                    // PackageManager's launcher intent query.
+                    result.success(launchableApps())
+                } else if (call.method == "sendText") {
                     // Texting resolves the recipient's number first, exactly
                     // like calls — which can ask for READ_CONTACTS, so it is
                     // handled asynchronously rather than fire-and-report.
@@ -731,6 +1069,16 @@ class MainActivity : FlutterActivity() {
                             ?: "",
                         result,
                     )
+                } else if (call.method == "openAudioFile") {
+                    // Finding a named local audio file reads MediaStore, which
+                    // may ask for the audio-read permission first.
+                    val args = call.arguments as? Map<*, *>
+                    requestAudioFile(
+                        args?.get("query")?.toString() ?: "",
+                        result,
+                    )
+                } else if (call.method == "deviceLocked") {
+                    result.success(deviceLocked())
                 } else if (call.method == "torch") {
                     // Read the real torch state off the main thread: the
                     // callback is delivered on the main looper, so waiting for
@@ -741,12 +1089,89 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
+        // Installed launchable apps: the package-add/remove receiver pushes a
+        // fresh list to Dart so the sound-alike matcher's dictionary stays in
+        // step without a restart.
+        EventChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            APP_EVENTS_CHANNEL,
+        ).setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                if (events == null) return
+                watchApps(events)
+            }
+
+            override fun onCancel(arguments: Any?) {
+                unwatchApps()
+            }
+        })
+
         // Cable provisioning: Dart listens on this channel for warm-start
         // nexus://pair intents (cold starts arrive as the launch route).
         provisionChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             PROVISION_CHANNEL,
         )
+
+        // Private clipboard writes: mark the clip sensitive so lock-screen
+        // and keyboard previews do not show pairing codes or messages.
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "dev.nexus.nexus/clipboard",
+        ).setMethodCallHandler { call, result ->
+            val manager = try {
+                getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            } catch (e: Exception) {
+                Log.w(TAG, "clipboard: no clipboard service")
+                result.success(false)
+                return@setMethodCallHandler
+            }
+            fun clearClip() {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        manager.clearPrimaryClip()
+                    } else {
+                        manager.setPrimaryClip(ClipData.newPlainText("", ""))
+                    }
+                } catch (_: Exception) {}
+            }
+            try {
+                if (call.method == "setSensitiveText") {
+                    // Reject a missing, wrong-type or oversized payload: a
+                    // null used to become an empty clip and answer true, and
+                    // a huge value can fail the binder transaction. Both are
+                    // failures, never a plain unmarked fallback. Fail closed:
+                    // clear any older clip so a failed copy cannot leave the
+                    // previous secret on the clipboard.
+                    val raw: Any? = call.argument<Any?>("text")
+                    if (raw !is String || raw.length > 200_000) {
+                        clearClip()
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    val clip = ClipData.newPlainText("", raw)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        val extras = android.os.PersistableBundle()
+                        extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                        clip.description.extras = extras
+                    }
+                    manager.setPrimaryClip(clip)
+                    result.success(true)
+                } else if (call.method == "clearClipboard") {
+                    // A failed or oversized write may never reach the native
+                    // handler; Dart calls this tiny method to clear the old
+                    // clipboard without sending a second large payload.
+                    clearClip()
+                    result.success(true)
+                } else {
+                    result.notImplemented()
+                }
+            } catch (e: Exception) {
+                clearClip()
+                Log.w(TAG, "clipboard: sensitive write failed")
+                result.success(false)
+            }
+        }
 
         // Reminders: exact alarms plus the notification, for reminders set
         // while the app is open that must ring while it is closed.
@@ -796,17 +1221,15 @@ class MainActivity : FlutterActivity() {
     /// arrive through the launch route (defaultRouteName) and need no code.
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        val uri = intent.data?.toString()
-        if (uri != null &&
-            uri.startsWith("nexus://pair") &&
-            ::provisionChannel.isInitialized
-        ) {
-            try {
-                provisionChannel.invokeMethod("pairPayload", uri)
-            } catch (e: Exception) {
-                Log.w(TAG, "provisioning channel not ready: ${e.message}")
-            }
+        if (!isAllowedUsbAttach(intent)) {
+            Log.w(TAG, "usb: ignored attach intent for an unsupported device")
+            return
         }
+        setIntent(intent)
+        handleWakeIntent()
+        // nexus://pair is no longer handled: another app could send an explicit
+        // VIEW intent to this exported activity. Pairing starts only from the
+        // in-app scanner/QR flow.
     }
 
     /// Starts forwarding network transitions to Dart. Only transitions are
@@ -816,6 +1239,69 @@ class MainActivity : FlutterActivity() {
     ///
     /// The callback delivers on a binder thread, so the channel call is posted
     /// to the main looper: a platform channel may only be used from there.
+    /// Every launchable app on the phone, as {name, package} maps.
+    private fun launchableApps(): List<Map<String, String>> {
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val seen = HashSet<String>()
+        val out = mutableListOf<Map<String, String>>()
+        try {
+            for (ri in packageManager.queryIntentActivities(launcher, 0)) {
+                val pkg = ri.activityInfo?.packageName ?: continue
+                if (!seen.add(pkg)) continue
+                val label = try {
+                    ri.loadLabel(packageManager)?.toString()?.trim()
+                } catch (_: Exception) {
+                    null
+                }
+                out.add(mapOf(
+                    "name" to (label?.takeIf { it.isNotEmpty() } ?: pkg),
+                    "package" to pkg,
+                ))
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "installed app query failed: ${e.javaClass.simpleName}")
+        }
+        return out.sortedBy { it["name"]?.lowercase() ?: "" }
+    }
+
+    /// Pushes the app list on package add/remove/change until Dart cancels.
+    private fun watchApps(sink: EventChannel.EventSink) {
+        appsEventSink = sink
+        if (appsReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val list = launchableApps()
+                Handler(Looper.getMainLooper()).post {
+                    appsEventSink?.success(list)
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addDataScheme("package")
+        }
+        try {
+            registerReceiver(receiver, filter)
+            appsReceiver = receiver
+        } catch (e: Exception) {
+            Log.w(TAG, "app events receiver unavailable: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun unwatchApps() {
+        appsEventSink = null
+        val receiver = appsReceiver ?: return
+        appsReceiver = null
+        try {
+            unregisterReceiver(receiver)
+        } catch (e: Exception) {
+            Log.w(TAG, "app events receiver not unregistered: ${e.javaClass.simpleName}")
+        }
+    }
+
     private fun watchNetwork(channel: MethodChannel) {
         if (networkCallback != null) return
         val manager = getSystemService(Context.CONNECTIVITY_SERVICE)
@@ -849,7 +1335,7 @@ class MainActivity : FlutterActivity() {
             // No callback available (an OEM build without the API, a
             // permission revoked by policy). The mesh keeps running; it just
             // learns about a dead link from the heartbeat's timeout instead.
-            Log.w(TAG, "network callback unavailable: ${e.message}")
+            Log.w(TAG, "network callback unavailable: ${e.javaClass.simpleName}")
         }
     }
 
@@ -879,7 +1365,7 @@ class MainActivity : FlutterActivity() {
             (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
                 ?.unregisterNetworkCallback(callback)
         } catch (e: Exception) {
-            Log.w(TAG, "network callback not unregistered: ${e.message}")
+            Log.w(TAG, "network callback not unregistered: ${e.javaClass.simpleName}")
         }
     }
 
@@ -917,7 +1403,7 @@ class MainActivity : FlutterActivity() {
     private fun installApk(path: String): String {
         val source = File(path)
         if (!source.exists()) {
-            Log.e(TAG, "APK not found at $path")
+            Log.e(TAG, "APK not found")
             return "error"
         }
 
@@ -1144,6 +1630,33 @@ class MainActivity : FlutterActivity() {
                 NexusSyncService.start(this)
             }
         }
+        if (requestCode == REQUEST_AUDIO_PERMISSIONS) {
+            val query = pendingAudioQuery
+            val result = pendingAudioResult
+            pendingAudioQuery = null
+            pendingAudioResult = null
+            if (result == null) return
+            val read = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+                Manifest.permission.READ_MEDIA_AUDIO
+            else Manifest.permission.READ_EXTERNAL_STORAGE
+            if (!granted(read) && !hasAllFilesAccess()) {
+                result.success(mapOf("ok" to false, "message" to "I didn't get that."))
+                return
+            }
+            result.success(findAndOpenAudio(query ?: ""))
+        }
+    }
+
+    /// True while the phone is locked or its screen is off. A peer action
+    /// that would otherwise auto-run waits for the owner in this state.
+    private fun deviceLocked(): Boolean {
+        return try {
+            val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            val power = getSystemService(PowerManager::class.java)
+            (keyguard?.isKeyguardLocked == true) || (power != null && !power.isInteractive)
+        } catch (_: Exception) {
+            true
+        }
     }
 
     /// Runs a device-local action and returns {ok, message}. Everything is
@@ -1200,6 +1713,7 @@ class MainActivity : FlutterActivity() {
                     args?.get("path")?.toString() ?: "",
                 )
                 "battery" -> batteryStatus()
+                "alarmsStatus" -> alarmsStatus()
                 "volume" -> adjustVolume(
                     args?.get("mode")?.toString() ?: "up",
                     (args?.get("level") as? Number)?.toInt(),
@@ -1208,6 +1722,7 @@ class MainActivity : FlutterActivity() {
                     args?.get("query")?.toString() ?: "",
                     args?.get("hint")?.toString(),
                 )
+                "openMusicFolder" -> openMusicFolder()
                 "closeApp" -> closeApp(
                     args?.get("query")?.toString() ?: "",
                     args?.get("hint")?.toString(),
@@ -1240,6 +1755,10 @@ class MainActivity : FlutterActivity() {
                     args?.get("mode")?.toString() ?: "up",
                     (args?.get("level") as Number?)?.toInt(),
                 )
+                "phoneSwipe" -> NexusAccessibilityService.perform(
+                    this,
+                    args?.get("direction")?.toString() ?: "up",
+                )
                 "lock" -> mapOf(
                     "ok" to false,
                     "message" to "I can't lock the screen from an app — use the power button.",
@@ -1247,7 +1766,7 @@ class MainActivity : FlutterActivity() {
                 else -> mapOf("ok" to false, "message" to "Not available on this device.")
             }
         } catch (e: Exception) {
-            Log.e(TAG, "$method failed", e)
+            Log.e(TAG, "$method failed" + " ($e.javaClass.simpleName)")
             mapOf("ok" to false, "message" to "That didn't work: ${e.message ?: method}")
         }
     }
@@ -1293,7 +1812,7 @@ class MainActivity : FlutterActivity() {
                 "message" to if (all) "Dismissed every alarm." else "Dismissed the alarm.",
             )
         } catch (e: Exception) {
-            Log.e(TAG, "dismissAlarm failed", e)
+            Log.e(TAG, "dismissAlarm failed" + " ($e.javaClass.simpleName)")
             mapOf("ok" to false, "message" to "Could not reach the clock app.")
         }
     }
@@ -1324,7 +1843,7 @@ class MainActivity : FlutterActivity() {
                     "can only be stopped in the Clock app.",
             )
         } catch (e: Exception) {
-            Log.e(TAG, "dismissTimer failed", e)
+            Log.e(TAG, "dismissTimer failed" + " ($e.javaClass.simpleName)")
             mapOf("ok" to false, "message" to "Could not reach the clock app.")
         }
     }
@@ -1350,7 +1869,7 @@ class MainActivity : FlutterActivity() {
                 "message" to if (timers) "Opened your timers." else "Opened your alarms.",
             )
         } catch (e: Exception) {
-            Log.e(TAG, "showClock failed", e)
+            Log.e(TAG, "showClock failed" + " ($e.javaClass.simpleName)")
             mapOf("ok" to false, "message" to "Could not reach the clock app.")
         }
     }
@@ -1400,8 +1919,145 @@ class MainActivity : FlutterActivity() {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         startActivity(chooser)
-        Log.i(TAG, "$done ($title)")
+        Log.i(TAG, "action chooser opened")
         return mapOf("ok" to true, "message" to done.replaceFirstChar { it.uppercase() } + ".")
+    }
+
+    /// "open music file" / "open my music" / "open music folder": the Music
+    /// folder if it exists and a file manager can show it, otherwise the
+    /// system audio-file picker. Never launches a specific song.
+    private fun openMusicFolder(): Map<String, Any?> {
+        val music = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
+            "",
+        )
+        if (music.isDirectory) {
+            try {
+                val docUri = DocumentsContract.buildDocumentUri(
+                    "com.android.externalstorage.documents",
+                    "primary:Music",
+                )
+                val view = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(docUri, DocumentsContract.Document.MIME_TYPE_DIR)
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+                if (view.resolveActivity(packageManager) != null) {
+                    startActivity(view)
+                    return mapOf("ok" to true, "message" to "Opened your music folder.")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "openMusicFolder: folder view failed" + " ($e.javaClass.simpleName)")
+            }
+        }
+        val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "audio/*"
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (packageManager.queryIntentActivities(picker, 0).isEmpty()) {
+            return mapOf("ok" to false, "message" to "I couldn't open your music files.")
+        }
+        return try {
+            startActivity(picker)
+            mapOf("ok" to true, "message" to "Opened your audio files.")
+        } catch (e: Exception) {
+            Log.e(TAG, "openMusicFolder: picker failed" + " ($e.javaClass.simpleName)")
+            mapOf("ok" to false, "message" to "I couldn't open your music files.")
+        }
+    }
+
+    /// Asks for the audio-read permission when needed, then matches the name.
+    private fun requestAudioFile(query: String, result: MethodChannel.Result) {
+        val read = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            Manifest.permission.READ_MEDIA_AUDIO
+        else Manifest.permission.READ_EXTERNAL_STORAGE
+        if (hasAllFilesAccess() ||
+            ContextCompat.checkSelfPermission(this, read) == PackageManager.PERMISSION_GRANTED
+        ) {
+            result.success(findAndOpenAudio(query))
+            return
+        }
+        pendingAudioQuery = query
+        pendingAudioResult = result
+        requestPermissions(arrayOf(read), REQUEST_AUDIO_PERMISSIONS)
+    }
+
+    /// Finds the best local audio file for [query] and opens it in the default
+    /// music player. A miss (or a refused permission) is the same plain line:
+    /// "I didn't get that.", never a guessed track.
+    private fun findAndOpenAudio(query: String): Map<String, Any?> {
+        val q = contactMatchKey(query)
+        val notFound = mapOf("ok" to false, "message" to "I didn't get that.")
+        if (q.isEmpty()) return notFound
+        val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        val projection = arrayOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.DISPLAY_NAME,
+            MediaStore.Audio.Media.TITLE,
+        )
+        var bestId = -1L
+        var bestLabel = ""
+        var bestScore = 0
+        try {
+            contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
+                val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                while (cursor.moveToNext()) {
+                    val id = cursor.getLong(idCol)
+                    val name = cursor.getString(nameCol) ?: ""
+                    val title = cursor.getString(titleCol) ?: ""
+                    val keys = listOf(
+                        contactMatchKey(name),
+                        contactMatchKey(name.substringBeforeLast('.', name)),
+                        contactMatchKey(title),
+                    ).filter { it.isNotEmpty() }
+                    var score = 0
+                    for (key in keys) {
+                        score = maxOf(score, when {
+                            key == q -> 4
+                            key.startsWith(q) -> 3
+                            key.contains(q) -> 2
+                            q.length >= 4 && editDistanceAtMostOne(key, q) -> 1
+                            else -> 0
+                        })
+                    }
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestId = id
+                        bestLabel = if (title.isNotBlank()) title else name
+                    }
+                }
+            }
+        } catch (e: SecurityException) {
+            Log.w(TAG, "findAndOpenAudio: permission denied" + " ($e.javaClass.simpleName)")
+            return notFound
+        } catch (e: Exception) {
+            Log.w(TAG, "findAndOpenAudio: query failed" + " ($e.javaClass.simpleName)")
+            return notFound
+        }
+        if (bestId < 0) return notFound
+        val contentUri = ContentUris.withAppendedId(uri, bestId)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(contentUri, "audio/*")
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        }
+        return try {
+            startActivity(intent)
+            mapOf("ok" to true, "message" to "Opening $bestLabel.")
+        } catch (e: ActivityNotFoundException) {
+            Log.w(TAG, "findAndOpenAudio: no music player" + " ($e.javaClass.simpleName)")
+            mapOf("ok" to false, "message" to "I couldn't open a music player.")
+        } catch (e: Exception) {
+            Log.e(TAG, "findAndOpenAudio: could not open" + " ($e.javaClass.simpleName)")
+            mapOf("ok" to false, "message" to "I couldn't open that file.")
+        }
     }
 
     /// ACTION_VIEW on a file this device holds, through the FileProvider, so
@@ -1458,7 +2114,7 @@ class MainActivity : FlutterActivity() {
             Uri.fromFile(file)
         }
     } catch (e: Exception) {
-        Log.e(TAG, "localFileUri failed for ${file.path}: $e")
+        Log.e(TAG, "localFileUri failed (${e.javaClass.simpleName})")
         null
     }
 
@@ -1541,7 +2197,7 @@ class MainActivity : FlutterActivity() {
             cm.registerTorchCallback(callback, Handler(Looper.getMainLooper()))
         } catch (e: Exception) {
             torchCallback = null
-            Log.w(TAG, "torch callback registration failed: ${e.message}")
+            Log.w(TAG, "torch callback registration failed: ${e.javaClass.simpleName}")
         }
     }
 
@@ -1619,7 +2275,7 @@ class MainActivity : FlutterActivity() {
             val reply = try {
                 setTorch(cm, requested)
             } catch (e: Exception) {
-                Log.e(TAG, "torch failed", e)
+                Log.e(TAG, "torch failed" + " ($e.javaClass.simpleName)")
                 mapOf(
                     "ok" to false,
                     "message" to "That didn't work: ${e.message ?: "torch"}",
@@ -1730,6 +2386,35 @@ class MainActivity : FlutterActivity() {
         return torchReply(confirmed ?: target)
     }
 
+    /// The next alarm the system knows about. Android has no public list of
+    /// timers, so timers are answered in Dart with a plain line.
+    private fun alarmsStatus(): Map<String, Any?> {
+        return try {
+            val am = getSystemService(AlarmManager::class.java)
+            val next = am.nextAlarmClock
+                ?: return mapOf("ok" to true, "message" to "No alarm is set.")
+            val cal = Calendar.getInstance().apply { timeInMillis = next.triggerTime }
+            val now = Calendar.getInstance()
+            val hh = if (cal.get(Calendar.HOUR_OF_DAY) < 10) "0${cal.get(Calendar.HOUR_OF_DAY)}" else "${cal.get(Calendar.HOUR_OF_DAY)}"
+            val mm = if (cal.get(Calendar.MINUTE) < 10) "0${cal.get(Calendar.MINUTE)}" else "${cal.get(Calendar.MINUTE)}"
+            val tomorrow = (now.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 1) }
+            val day = when {
+                cal.get(Calendar.YEAR) == now.get(Calendar.YEAR) &&
+                    cal.get(Calendar.DAY_OF_YEAR) == now.get(Calendar.DAY_OF_YEAR) -> "today"
+                cal.get(Calendar.YEAR) == tomorrow.get(Calendar.YEAR) &&
+                    cal.get(Calendar.DAY_OF_YEAR) == tomorrow.get(Calendar.DAY_OF_YEAR) -> "tomorrow"
+                else -> SimpleDateFormat("EEEE", Locale.getDefault()).format(cal.time)
+            }
+            mapOf(
+                "ok" to true,
+                "message" to "Your next alarm is at $hh:$mm $day.",
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "alarmsStatus failed" + " ($e.javaClass.simpleName)")
+            mapOf("ok" to false, "message" to "I can't check your alarms right now.")
+        }
+    }
+
     private fun batteryStatus(): Map<String, Any?> {
         val bm = getSystemService(BatteryManager::class.java)
         val level = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
@@ -1788,11 +2473,23 @@ class MainActivity : FlutterActivity() {
         hint?.trim()?.takeIf { it.isNotEmpty() }?.let { pkg ->
             if (tryLaunch(pkg)) return mapOf("ok" to true, "message" to "Opened $query.")
         }
-        val q = contactMatchKey(query)
+        // The words around an app name are not part of it: "my music app",
+        // "the Musify application". Strip them before matching.
+        var cleaned = query.trim()
+        var previous = ""
+        while (cleaned != previous) {
+            previous = cleaned
+            cleaned = cleaned
+                .replace(Regex("^(?:the|my)\\s+", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("\\s+(?:app|application)$", RegexOption.IGNORE_CASE), "")
+                .trim()
+        }
+        val q = contactMatchKey(cleaned)
         if (q.isEmpty()) {
             return mapOf("ok" to false, "message" to "What app should I open?")
         }
-        // 2) Fuzzy-match display names of every launchable app.
+        // 2) Fuzzy-match display names of every launchable app. A one-letter
+        // typo still matches a name of four letters or more ("musify").
         val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val hits = packageManager
             .queryIntentActivities(launcher, 0)
@@ -1806,6 +2503,7 @@ class MainActivity : FlutterActivity() {
                     labelKey.startsWith(q) -> 2
                     pkgKey.contains(q) && q.length >= 2 -> 3
                     labelKey.contains(q) && q.length >= 2 -> 1
+                    q.length >= 4 && editDistanceAtMostOne(labelKey, q) -> 2
                     else -> return@mapNotNull null
                 }
                 Triple(ri, label, score)
@@ -1825,8 +2523,24 @@ class MainActivity : FlutterActivity() {
                 startActivity(direct)
                 mapOf("ok" to true, "message" to "Opened $label.")
             } catch (e: Exception) {
-                Log.e(TAG, "direct launch of $label failed", e)
+                Log.e(TAG, "direct launch failed" + " ($e.javaClass.simpleName)")
                 mapOf("ok" to false, "message" to "Could not open \"$query\".")
+            }
+        }
+        // 3) "open my music app" with no app literally called Music: the
+        // user's installed music player is the sensible target.
+        if (q == "music" || q == "musify") {
+            for (pkg in listOf("com.gokadzev.musify", "com.spotify.music")) {
+                if (tryLaunch(pkg)) {
+                    val label = try {
+                        packageManager.getApplicationLabel(
+                            packageManager.getApplicationInfo(pkg, 0),
+                        ).toString()
+                    } catch (_: Exception) {
+                        pkg
+                    }
+                    return mapOf("ok" to true, "message" to "Opened $label.")
+                }
             }
         }
         val suggestions = hits.take(3).joinToString { it.second }
@@ -1839,6 +2553,35 @@ class MainActivity : FlutterActivity() {
         )
     }
 
+    /// True when [a] and [b] differ by at most one inserted, deleted or swapped
+    /// character. Used only for short app-name typos.
+    private fun editDistanceAtMostOne(a: String, b: String): Boolean {
+        if (a == b) return true
+        if (Math.abs(a.length - b.length) > 1) return false
+        var i = 0
+        var j = 0
+        var edits = 0
+        while (i < a.length && j < b.length) {
+            if (a[i] == b[j]) {
+                i++
+                j++
+                continue
+            }
+            edits++
+            if (edits > 1) return false
+            if (a.length > b.length) {
+                i++
+            } else if (b.length > a.length) {
+                j++
+            } else {
+                i++
+                j++
+            }
+        }
+        if (i < a.length || j < b.length) edits++
+        return edits <= 1
+    }
+
     /// Returns true when [pkg] has a launcher entry and the launch succeeded.
     private fun tryLaunch(pkg: String): Boolean {
         val intent = packageManager.getLaunchIntentForPackage(pkg) ?: return false
@@ -1846,7 +2589,7 @@ class MainActivity : FlutterActivity() {
             startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             true
         } catch (e: Exception) {
-            Log.e(TAG, "launch $pkg failed", e)
+            Log.e(TAG, "launch failed" + " ($e.javaClass.simpleName)")
             false
         }
     }
@@ -1985,7 +2728,7 @@ class MainActivity : FlutterActivity() {
                 Looper.getMainLooper(),
             )
         } catch (e: Exception) {
-            Log.e(TAG, "location resolve failed", e)
+            Log.e(TAG, "location resolve failed" + " ($e.javaClass.simpleName)")
             result.success(null)
         }
     }
@@ -2170,7 +2913,7 @@ class MainActivity : FlutterActivity() {
                 ),
             )
         } catch (e: Exception) {
-            Log.e(TAG, "calendar read failed", e)
+            Log.e(TAG, "calendar read failed" + " ($e.javaClass.simpleName)")
             result.success(
                 mapOf(
                     "ok" to false,
@@ -2255,7 +2998,7 @@ class MainActivity : FlutterActivity() {
         startActivity(intent)
         mapOf("ok" to true, "message" to "Opened an email to $name — ready to send.")
     } catch (e: Exception) {
-        Log.e(TAG, "could not open the mail composer", e)
+        Log.e(TAG, "could not open the mail composer" + " ($e.javaClass.simpleName)")
         mapOf("ok" to false, "message" to "Could not open your mail app.")
     }
 
@@ -2293,7 +3036,7 @@ class MainActivity : FlutterActivity() {
                 Triple(address, matched, ranked)
             } ?: Triple(null, null, emptyList())
         } catch (e: Exception) {
-            Log.e(TAG, "email lookup failed", e)
+            Log.e(TAG, "email lookup failed" + " ($e.javaClass.simpleName)")
             Triple(null, null, emptyList())
         }
     }
@@ -2337,6 +3080,14 @@ class MainActivity : FlutterActivity() {
     /// be null if Dart never listened; then there is no engine to score,
     /// so starting answers false instead of capturing for nobody.
     private fun beginWakeLoop(result: MethodChannel.Result) {
+        // With background listening on, WakeWordService owns the microphone.
+        // The visible app only connects to it, so a second AudioRecord must
+        // never compete for the same mic.
+        if (WakeWordService.running) {
+            Log.i(TAG, "wake: background service owns the microphone")
+            result.success(false)
+            return
+        }
         NexusSyncService.start(this)
         val sink = wakeSink
         if (sink == null) {
@@ -2345,6 +3096,42 @@ class MainActivity : FlutterActivity() {
             return
         }
         result.success(WakeWordAudio.start(this, sink))
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        return try {
+            val pm = getSystemService(PowerManager::class.java)
+            pm.isIgnoringBatteryOptimizations(packageName)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /// One-time Android dialog asking to exempt Nexus from battery optimization
+    /// so the microphone foreground service keeps running with the screen off.
+    private fun requestBatteryExemption(): Boolean {
+        if (isIgnoringBatteryOptimizations()) return true
+        return try {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                .setData(Uri.parse("package:$packageName"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "wake: battery exemption dialog unavailable" + " ($e.javaClass.simpleName)")
+            false
+        }
+    }
+
+    private fun openBatterySettings() {
+        try {
+            val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+        } catch (e: Exception) {
+            Log.w(TAG, "wake: battery settings unavailable" + " ($e.javaClass.simpleName)")
+            openAppSettings()
+        }
     }
 
     /// Shows the Listening state on detection. Best-effort: when the app is
@@ -2359,7 +3146,7 @@ class MainActivity : FlutterActivity() {
             startActivity(intent)
             true
         } catch (e: Exception) {
-            Log.w(TAG, "wake: bringToFront refused", e)
+            Log.w(TAG, "wake: bringToFront refused" + " ($e.javaClass.simpleName)")
             false
         }
     }
@@ -2388,6 +3175,7 @@ class MainActivity : FlutterActivity() {
             result.success(true)
             return
         }
+        beginSpeechDuck()
         val engine = tts
         if (engine != null && !ttsInitPending) {
             val queued = engine.speak(
@@ -2396,6 +3184,7 @@ class MainActivity : FlutterActivity() {
                 null,
                 "nexus-${System.currentTimeMillis()}",
             )
+            if (queued == TextToSpeech.ERROR) endSpeechDuck()
             result.success(queued != TextToSpeech.ERROR)
             return
         }
@@ -2416,6 +3205,7 @@ class MainActivity : FlutterActivity() {
             val e = tts
             if (status == TextToSpeech.SUCCESS && e != null) configureTts(e)
             if (status != TextToSpeech.SUCCESS || e == null || r == null || t == null) {
+                endSpeechDuck()
                 r?.success(false) // no speech engine — stay on the card
                 return@TextToSpeech
             }
@@ -2425,8 +3215,12 @@ class MainActivity : FlutterActivity() {
                 null,
                 "nexus-${System.currentTimeMillis()}",
             )
-            if (queued == TextToSpeech.ERROR) r.success(false)
-            else r.success(true)
+            if (queued == TextToSpeech.ERROR) {
+                endSpeechDuck()
+                r.success(false)
+            } else {
+                r.success(true)
+            }
         }
     }
 
@@ -2454,6 +3248,22 @@ class MainActivity : FlutterActivity() {
     /// completion callback live conversation waits on.
     private fun configureTts(engine: TextToSpeech) {
         engine.language = java.util.Locale.forLanguageTag(ttsLocale)
+        // Assistant speech is its own audio usage where the phone has one, so
+        // the reply is not mixed into the music stream it just ducked. On
+        // older phones the media stream is the one that exists.
+        try {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                        AudioAttributes.USAGE_ASSISTANT
+                    else AudioAttributes.USAGE_MEDIA,
+                )
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            engine.setAudioAttributes(attrs)
+        } catch (e: Exception) {
+            Log.w(TAG, "tts: could not set audio attributes" + " ($e.javaClass.simpleName)")
+        }
         // `done` is what lets the live page reopen the microphone after the
         // AI has finished speaking. The callbacks arrive on a binder thread,
         // and a MethodChannel is only safe to call from the UI one.
@@ -2461,12 +3271,18 @@ class MainActivity : FlutterActivity() {
             override fun onStart(utteranceId: String?) {}
 
             override fun onDone(utteranceId: String?) {
-                runOnUiThread { speechOutChannel?.invokeMethod("done", null) }
+                runOnUiThread {
+                    endSpeechDuck()
+                    speechOutChannel?.invokeMethod("done", null)
+                }
             }
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
-                runOnUiThread { speechOutChannel?.invokeMethod("done", null) }
+                runOnUiThread {
+                    endSpeechDuck()
+                    speechOutChannel?.invokeMethod("done", null)
+                }
             }
         })
     }
@@ -2523,84 +3339,6 @@ class MainActivity : FlutterActivity() {
         result.success(dial.plus("ok" to (dial["launched"] == true)))
     }
 
-    /// Asks the system to duck whatever is playing while Nexus listens.
-    ///
-    /// `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK` is the claim that means "I need the
-    /// microphone for a moment, and the music may keep going quietly": Android
-    /// lowers the stream itself and restores it when the focus is abandoned, so
-    /// nothing here writes a volume level and nothing can leave the user's
-    /// music permanently quiet. `setWillPauseWhenDucked(false)` is the same
-    /// promise to players that prefer pausing to ducking — a podcast that stops
-    /// when the user says "set a timer" is not what this is for.
-    ///
-    /// Never throws: a phone that refuses the focus (another app holds it, or
-    /// an OEM has no duck policy) is a quieter session, not a failed one.
-    private fun duckForListening() {
-        if (listeningDucked) return
-        try {
-            val am = getSystemService(AudioManager::class.java)
-            val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val request = AudioFocusRequest.Builder(
-                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
-                )
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build(),
-                    )
-                    .setWillPauseWhenDucked(false)
-                    .setOnAudioFocusChangeListener(listeningFocusChange)
-                    .build()
-                listeningFocusRequest = request
-                am.requestAudioFocus(request)
-            } else {
-                @Suppress("DEPRECATION")
-                am.requestAudioFocus(
-                    listeningFocusChange,
-                    AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
-                )
-            }
-            listeningDucked = granted == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-            // A refused claim was never held: keeping the request object would
-            // make the release path abandon something the system never gave.
-            if (!listeningDucked) listeningFocusRequest = null
-            Log.i(
-                TAG,
-                "audio: duck ${if (listeningDucked) "granted" else "refused"} for listening",
-            )
-        } catch (e: Exception) {
-            listeningDucked = false
-            listeningFocusRequest = null
-            Log.w(TAG, "audio: could not duck for listening", e)
-        }
-    }
-
-    /// Gives the focus back, which is what restores the music's volume.
-    ///
-    /// Idempotent and safe to call from every ending path — a result, an error,
-    /// a cancel, a destroyed activity — because a session that was never
-    /// granted anything has nothing to give back and says nothing.
-    private fun unduckAfterListening() {
-        if (!listeningDucked && listeningFocusRequest == null) return
-        try {
-            val am = getSystemService(AudioManager::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                listeningFocusRequest?.let { am.abandonAudioFocusRequest(it) }
-            } else {
-                @Suppress("DEPRECATION")
-                am.abandonAudioFocus(listeningFocusChange)
-            }
-            Log.i(TAG, "audio: duck released, music restored")
-        } catch (e: Exception) {
-            // The engine going away is not a reason to fail a listen call.
-            Log.w(TAG, "audio: could not release the duck", e)
-        }
-        listeningFocusRequest = null
-        listeningDucked = false
-    }
-
     /// One utterance, decoded on the phone.
     ///
     /// The on-device recognizer is tried first whenever the ROM reports one:
@@ -2613,6 +3351,77 @@ class MainActivity : FlutterActivity() {
     ///
     /// Which engine ran is logged, because "it worked in airplane mode" is the
     /// claim, and the log is how that claim is checked.
+    /// Plays the short, soft listening cue: a quiet two-note chime about
+    /// 180 ms long. Synthesized here so it needs no asset and follows the
+    /// phone's own media volume, which is already ducked while listening.
+    private fun playCue() {
+        WakeCue.play { diag("speech: played listening cue") }
+    }
+
+    /// Plays a short 16 kHz mono PCM clip on the media stream. Voice training
+    /// records a line, then plays it back while the system recognizer listens,
+    /// so the recognizer is the quality gate for the sample.
+    private fun playClip(call: MethodCall, result: MethodChannel.Result) {
+        val pcm = call.argument<ByteArray>("pcm")
+        val sampleRate = call.argument<Int>("sampleRate") ?: 16000
+        if (pcm == null || pcm.isEmpty() || sampleRate <= 0 ||
+            pcm.size > 32_000_000 || sampleRate > 192_000) {
+            result.success(false)
+            return
+        }
+        Thread({
+            var track: AudioTrack? = null
+            var ok = false
+            try {
+                val minBuf = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                )
+                val builder = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(maxOf(minBuf * 2, 8192))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                val t = builder.build()
+                track = t
+                t.play()
+                var offset = 0
+                while (offset < pcm.size) {
+                    val n = t.write(pcm, offset, minOf(4096, pcm.size - offset))
+                    if (n <= 0) break
+                    offset += n
+                }
+                val frames = pcm.size / 2
+                val limitMs = frames.toLong() * 1000L / sampleRate + 1000L
+                var waited = 0L
+                while (t.playbackHeadPosition < frames && waited < limitMs) {
+                    Thread.sleep(20)
+                    waited += 20
+                }
+                ok = true
+                Log.i(TAG, "speech: played clip (${frames} frames at $sampleRate Hz)")
+            } catch (e: Exception) {
+                Log.w(TAG, "speech: playClip failed" + " ($e.javaClass.simpleName)")
+            } finally {
+                runCatching { track?.stop() }
+                runCatching { track?.release() }
+            }
+            Handler(Looper.getMainLooper()).post { result.success(ok) }
+        }, "nexus-play-clip").start()
+    }
+
     private fun startSpeech(result: MethodChannel.Result) {
         // One session at a time: a second tap while the first is still
         // listening must not leave two recognizers holding the microphone.
@@ -2647,8 +3456,8 @@ class MainActivity : FlutterActivity() {
         } catch (e: Exception) {
             Log.w(
                 TAG,
-                "speech: could not create the ${if (onDevice) "on-device" else "system"} recognizer",
-                e,
+                "speech: could not create the ${if (onDevice) "on-device" else "system"} recognizer" +
+                    " (${e.javaClass.simpleName})",
             )
             return false
         }
@@ -2670,7 +3479,7 @@ class MainActivity : FlutterActivity() {
                 val text = results
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
-                Log.i(TAG, "speech: heard \"${text ?: ""}\" (peak ${peakDb}dB)")
+                Log.i(TAG, "speech: heard ${(text ?: "").length} chars (peak ${peakDb}dB)")
                 if (!releaseRecognizerIf(recognizer)) return
                 result.success(text)
             }
@@ -2720,7 +3529,7 @@ class MainActivity : FlutterActivity() {
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
                 if (partial.isNullOrBlank()) return
-                Log.i(TAG, "speech: …$partial")
+                Log.i(TAG, "speech: partial ${partial.length} chars")
                 // Only the session that still owns the microphone may speak for
                 // it: a callback arriving after a stop belongs to nobody.
                 if (activeRecognizer !== recognizer) return
@@ -2764,6 +3573,12 @@ class MainActivity : FlutterActivity() {
             // seeing words arrive before the result is what tells a device run
             // that the recognizer was listening to speech at all.
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            // Be patient: wait about 1.5 s of quiet after speech before the
+            // recognizer decides the sentence is over, so a breath mid-sentence
+            // does not cut the user off. Dart still caps the whole phrase.
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1300L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 4000L)
             // The on-device engine never leaves the phone whatever this says.
             // The system fallback, by contrast, is allowed to use its default
             // route (which may be the network) — that is the point of having a
@@ -2785,13 +3600,13 @@ class MainActivity : FlutterActivity() {
             recognizer.startListening(intent)
             // Only once the microphone is really open: a recognizer that would
             // not start has no business quietening the user's music.
-            duckForListening()
+            duckMusic()
             true
         } catch (e: Exception) {
             // A recognizer that exists but will not start (busy service, no
             // activity to bind) is the same dead end as a missing one: release
             // it and let the caller try the system engine or answer null.
-            Log.e(TAG, "speech: startListening failed", e)
+            Log.e(TAG, "speech: startListening failed" + " ($e.javaClass.simpleName)")
             if (activeRecognizer === recognizer) releaseRecognizerIf(recognizer)
             false
         }
@@ -2828,7 +3643,7 @@ class MainActivity : FlutterActivity() {
             runCatching { it.cancel() }
             runCatching { it.destroy() }
         }
-        unduckAfterListening()
+        unduckMusic()
         result.success(null)
     }
 
@@ -2841,7 +3656,7 @@ class MainActivity : FlutterActivity() {
             runCatching { it.cancel() }
             runCatching { it.destroy() }
         }
-        unduckAfterListening()
+        unduckMusic()
     }
 
     /// Releases the session unless it was already replaced (a stop, or a
@@ -2857,7 +3672,7 @@ class MainActivity : FlutterActivity() {
         // The session that owned the microphone is over, so its duck goes with
         // it. A replaced session (the branch above) leaves the focus alone: the
         // newer recognizer is listening with it.
-        unduckAfterListening()
+        unduckMusic()
         return true
     }
 
@@ -2919,7 +3734,7 @@ class MainActivity : FlutterActivity() {
                     "message" to "Opened ${displayAppName(app)} with $name — tap the video icon to start the call.",
                 )
             } catch (e: Exception) {
-                Log.e(TAG, "could not open $app for $name", e)
+                Log.e(TAG, "could not open contact app" + " ($e.javaClass.simpleName)")
                 mapOf("ok" to false, "message" to "Could not open ${displayAppName(app)}.")
             }
         }
@@ -2987,7 +3802,7 @@ class MainActivity : FlutterActivity() {
         startActivity(intent)
         mapOf("ok" to true, "message" to "Opened a text to $name — ready to send.")
     } catch (e: Exception) {
-        Log.e(TAG, "could not open the SMS composer", e)
+        Log.e(TAG, "could not open the SMS composer" + " ($e.javaClass.simpleName)")
         mapOf("ok" to false, "message" to "Could not open messaging.")
     }
 
@@ -3206,7 +4021,7 @@ class MainActivity : FlutterActivity() {
             // is not known yet when this line is written.
             mapOf("ok" to true, "message" to "Which app should play it?")
         } catch (e: Exception) {
-            Log.e(TAG, "playMusic: the player could not be opened", e)
+            Log.e(TAG, "playMusic: the player could not be opened" + " ($e.javaClass.simpleName)")
             failure
         }
     }
@@ -3287,7 +4102,7 @@ class MainActivity : FlutterActivity() {
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "preview playback failed", e)
+            Log.e(TAG, "preview playback failed" + " ($e.javaClass.simpleName)")
             previewPlayer?.release()
             previewPlayer = null
             previewReady = false
@@ -3300,7 +4115,7 @@ class MainActivity : FlutterActivity() {
         startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         mapOf("ok" to true, "message" to done)
     } catch (e: Exception) {
-        Log.e(TAG, "$action unavailable", e)
+        Log.e(TAG, "$action unavailable" + " ($e.javaClass.simpleName)")
         mapOf("ok" to false, "message" to "That setting isn't available on this device.")
     }
 
@@ -3326,7 +4141,7 @@ class MainActivity : FlutterActivity() {
             try {
                 wifi.isWifiEnabled = want
             } catch (e: SecurityException) {
-                Log.i(TAG, "setWifiEnabled refused: ${e.message}")
+                Log.i(TAG, "setWifiEnabled refused: ${e.javaClass.simpleName}")
             }
             if (wifi.isWifiEnabled == want) {
                 return mapOf(
@@ -3368,7 +4183,7 @@ class MainActivity : FlutterActivity() {
             try {
                 if (want) adapter.enable() else adapter.disable()
             } catch (e: SecurityException) {
-                Log.i(TAG, "bluetooth enable($want) refused: ${e.message}")
+                Log.i(TAG, "bluetooth enable($want) refused: ${e.javaClass.simpleName}")
             }
             if (adapter.isEnabled == want) {
                 return mapOf(
@@ -3411,7 +4226,7 @@ class MainActivity : FlutterActivity() {
                         "brightness — I opened the switch for Nexus. Turn it on and ask me again.",
                 )
             } catch (e: Exception) {
-                Log.e(TAG, "write settings unavailable", e)
+                Log.e(TAG, "write settings unavailable" + " ($e.javaClass.simpleName)")
                 openSettingsPanel(
                     Settings.ACTION_DISPLAY_SETTINGS,
                     "I need the \"modify system settings\" access to set brightness — " +
@@ -3540,11 +4355,11 @@ class MainActivity : FlutterActivity() {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         startActivity(intent)
-        Log.i(TAG, "calling $name ($number)")
+        Log.i(TAG, "calling contact")
         mapOf("placed" to true, "launched" to false, "candidates" to emptyList<String>(),
             "number" to number, "message" to "Calling $name ($number).")
     } catch (e: Exception) {
-        Log.e(TAG, "direct call failed — falling back to the dialer", e)
+        Log.e(TAG, "direct call failed — falling back to the dialer" + " ($e.javaClass.simpleName)")
         openDialer(name, number)
     }
 
@@ -3554,11 +4369,11 @@ class MainActivity : FlutterActivity() {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         startActivity(intent)
-        Log.i(TAG, "opened dialer for $name ($number)")
+        Log.i(TAG, "opened dialer for contact")
         mapOf("placed" to false, "launched" to true, "candidates" to emptyList<String>(),
             "number" to number, "message" to "Opened the dialer for $name ($number) — press call.")
     } catch (e: Exception) {
-        Log.e(TAG, "could not open the dialer", e)
+        Log.e(TAG, "could not open the dialer" + " ($e.javaClass.simpleName)")
         mapOf("placed" to false, "launched" to false, "candidates" to emptyList<String>(),
             "message" to "Could not open the dialer.")
     }
@@ -3609,7 +4424,7 @@ class MainActivity : FlutterActivity() {
                 Triple(number, matched, ranked)
             } ?: Triple(null, null, emptyList())
         } catch (e: Exception) {
-            Log.e(TAG, "contact lookup failed", e)
+            Log.e(TAG, "contact lookup failed" + " ($e.javaClass.simpleName)")
             Triple(null, null, emptyList())
         }
     }
@@ -3642,7 +4457,7 @@ class MainActivity : FlutterActivity() {
         try {
             startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_SCREEN_CAPTURE)
         } catch (e: Exception) {
-            Log.e(TAG_SCREEN, "projection dialog failed", e)
+            Log.e(TAG_SCREEN, "projection dialog failed" + " ($e.javaClass.simpleName)")
             pendingScreenResult = null
             ScreenCaptureService.onCaptured = null
             result.error("UNAVAILABLE", "Screen capture is not available on this device.", null)
@@ -3679,11 +4494,38 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    /// True only when Android's active network has the Wi-Fi transport (not
+    /// mobile data, and not airplane mode).
+    private fun isOnWifiTransport(): Boolean {
+        return try {
+            val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            val network = manager.activeNetwork ?: return false
+            val caps = manager.getNetworkCapabilities(network) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /// Free bytes on the app's own storage, or 0 when it cannot be read.
+    private fun freeAppStorageBytes(): Long {
+        return try {
+            val stat = StatFs(filesDir.path)
+            stat.availableBytes
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    /// Hands the checked APK to Android's PackageInstaller screen through an
+    /// intent. The same signing key upgrades the app in place, so its data
+    /// stays; the user confirms once with "Install".
     private fun launchInstaller(path: String): Boolean {
         return try {
             val source = File(path)
             if (!source.exists()) {
-                Log.e(TAG, "APK not found at $path")
+                Log.e(TAG, "APK not found")
                 return false
             }
 
@@ -3695,7 +4537,7 @@ class MainActivity : FlutterActivity() {
             // FileProvider's startsWith check fail.
             val target = File(cacheDir, "nexus-update.apk")
             source.copyTo(target, overwrite = true)
-            Log.i(TAG, "copied $path -> ${target.canonicalPath} (${target.length()} bytes)")
+            Log.i(TAG, "copied helper (${target.length()} bytes)")
 
             val uri: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 FileProvider.getUriForFile(
@@ -3715,7 +4557,7 @@ class MainActivity : FlutterActivity() {
             startActivity(intent)
             true
         } catch (e: Exception) {
-            Log.e(TAG, "launchInstaller failed", e)
+            Log.e(TAG, "launchInstaller failed" + " ($e.javaClass.simpleName)")
             false
         }
     }
